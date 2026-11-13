@@ -1,10 +1,12 @@
 #include "check.h"
 #include "fgpl/database.h"
+#include "fgpl/database_recovery.h"
 
 #include <chrono>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -43,6 +45,18 @@ void RemoveAll(const fs::path &path) {
 
 [[nodiscard]] std::string CodeOf(const Result<std::vector<SqlResult>, SqlError> &result) {
 	return result.ok() ? std::string() : result.error().code;
+}
+
+[[nodiscard]] std::string ReadText(const fs::path &path) {
+	auto stream = std::ifstream(path, std::ios::binary);
+	return std::string(
+		std::istreambuf_iterator<char>(stream),
+		std::istreambuf_iterator<char>());
+}
+
+void WriteText(const fs::path &path, const std::string &text) {
+	auto stream = std::ofstream(path, std::ios::binary);
+	stream << text;
 }
 
 void TestRowsAndParameters() {
@@ -271,6 +285,119 @@ void TestPersistsAndRecovers() {
 	RemoveAll(directory);
 }
 
+void TestSqliteDataIsPlaintextAtRest() {
+	const auto directory = TempDirectory("fgpl-sql-plaintext-policy");
+	const auto file = directory / "store.sqlite";
+	const auto canary = std::string("synthetic-sensitive-value-fgpl-plain-at-rest");
+	{
+		auto database = SqliteDatabase(file);
+		CHECK(Run(database, "CREATE TABLE plugin_data (v TEXT)").ok());
+		CHECK(Run(
+			database,
+			"INSERT INTO plugin_data VALUES (?)",
+			{ Text(canary) }).ok());
+	}
+	const auto main = ReadText(file);
+	const auto wal = ReadText(fs::path(file.string() + "-wal"));
+	CHECK(main.find(canary) != std::string::npos
+		|| wal.find(canary) != std::string::npos);
+	RemoveAll(directory);
+}
+
+void TestRenameFailurePreservesWal() {
+	const auto directory = TempDirectory("fgpl-sql-rename-failure");
+	fs::create_directories(directory);
+	const auto file = directory / "a.sqlite";
+	const auto walPath = fs::path(file.string() + "-wal");
+	const auto shmPath = fs::path(file.string() + "-shm");
+	const auto mainBytes = std::string("synthetic database bytes");
+	const auto walBytes = std::string("synthetic committed WAL bytes");
+	const auto shmBytes = std::string("synthetic WAL index bytes");
+	WriteText(file, mainBytes);
+	WriteText(walPath, walBytes);
+	WriteText(shmPath, shmBytes);
+	auto error = std::error_code();
+	const auto renamed = database_internal::QuarantineDamagedDatabase(
+		file,
+		[](const fs::path &,
+				const fs::path &,
+				std::error_code &failure) {
+			failure = std::make_error_code(std::errc::permission_denied);
+		},
+		error);
+	CHECK(!renamed && error == std::errc::permission_denied);
+	CHECK(ReadText(file) == mainBytes);
+	CHECK(ReadText(walPath) == walBytes);
+	CHECK(ReadText(shmPath) == shmBytes);
+	CHECK(!fs::exists(file.string() + ".corrupt"));
+	RemoveAll(directory);
+}
+
+void TestQuarantineMovesRecoverySet() {
+	const auto directory = TempDirectory("fgpl-sql-quarantine-set");
+	fs::create_directories(directory);
+	const auto file = directory / "a.sqlite";
+	const auto mainBytes = std::string("synthetic database bytes");
+	const auto walBytes = std::string("synthetic committed WAL bytes");
+	const auto shmBytes = std::string("synthetic WAL index bytes");
+	WriteText(file, mainBytes);
+	WriteText(file.string() + "-wal", walBytes);
+	WriteText(file.string() + "-shm", shmBytes);
+	auto error = std::error_code();
+	const auto quarantined = database_internal::QuarantineDamagedDatabase(
+		file,
+		[](const fs::path &from,
+				const fs::path &to,
+				std::error_code &failure) {
+			fs::rename(from, to, failure);
+		},
+		error);
+	const auto corrupt = fs::path(file.string() + ".corrupt");
+	CHECK(quarantined && !error);
+	CHECK(ReadText(corrupt) == mainBytes);
+	CHECK(ReadText(corrupt.string() + "-wal") == walBytes);
+	CHECK(ReadText(corrupt.string() + "-shm") == shmBytes);
+	CHECK(!fs::exists(file));
+	CHECK(!database_internal::HasOrphanRecoveryFiles(file, error) && !error);
+	RemoveAll(directory);
+}
+
+void TestPartialQuarantineBlocksOrphanSidecars() {
+	const auto directory = TempDirectory("fgpl-sql-partial-quarantine");
+	fs::create_directories(directory);
+	const auto file = directory / "a.sqlite";
+	const auto mainBytes = std::string("synthetic database bytes");
+	const auto walBytes = std::string("synthetic committed WAL bytes");
+	const auto shmBytes = std::string("synthetic WAL index bytes");
+	WriteText(file, mainBytes);
+	WriteText(file.string() + "-wal", walBytes);
+	WriteText(file.string() + "-shm", shmBytes);
+	auto renames = 0;
+	auto error = std::error_code();
+	const auto quarantined = database_internal::QuarantineDamagedDatabase(
+		file,
+		[&](const fs::path &from,
+				const fs::path &to,
+				std::error_code &failure) {
+		if (++renames == 3) {
+			failure = std::make_error_code(std::errc::permission_denied);
+		} else {
+			fs::rename(from, to, failure);
+		}
+		},
+		error);
+	CHECK(!quarantined && error == std::errc::permission_denied);
+	CHECK(!fs::exists(file));
+	CHECK(ReadText(file.string() + ".corrupt") == mainBytes);
+	CHECK(ReadText(file.string() + ".corrupt-wal") == walBytes);
+	CHECK(ReadText(file.string() + "-shm") == shmBytes);
+	CHECK(database_internal::HasOrphanRecoveryFiles(file, error) && !error);
+	auto database = SqliteDatabase(file);
+	CHECK(!Run(database, "SELECT 1").ok());
+	CHECK(!fs::exists(file));
+	RemoveAll(directory);
+}
+
 } // namespace
 
 int main() try {
@@ -283,7 +410,15 @@ int main() try {
 	TestCloseInterrupts();
 	TestFullTextSearch();
 	TestPersistsAndRecovers();
-	return Failures() ? 1 : 0;
+	TestSqliteDataIsPlaintextAtRest();
+	TestRenameFailurePreservesWal();
+	TestQuarantineMovesRecoverySet();
+	TestPartialQuarantineBlocksOrphanSidecars();
+	if (Failures()) {
+		return 1;
+	}
+	std::puts("DATABASE TESTS: OK");
+	return 0;
 } catch (const std::exception &e) {
 	std::fprintf(stderr, "uncaught exception: %s\n", e.what());
 	return 1;

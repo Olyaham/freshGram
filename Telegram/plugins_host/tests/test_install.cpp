@@ -73,6 +73,37 @@ void TestPermissions() {
 	for (const auto &id : KnownPermissions()) {
 		CHECK(PermissionDanger(id) <= Danger::High);
 	}
+
+	auto scoped = Manifest();
+	scoped.id = "com.example.scoped";
+	auto local = PermissionRequest();
+	local.id = "net.local";
+	local.ports = { { 8080, 65535 } };
+	auto folder = PermissionRequest();
+	folder.id = "fs.folder";
+	folder.mode = "write";
+	scoped.permissions = { local, folder };
+	auto approved = GrantDecision();
+	approved.granted = { "net.local", "fs.folder" };
+	approved.localPorts = { { 8080, 8080 } };
+	approved.folder = "/plugins/scoped";
+	const auto limited = MakeGrants(scoped, approved);
+	const auto onePort = std::vector<std::pair<int, int>>{ { 8080, 8080 } };
+	CHECK(limited.permissions.contains("net.local"));
+	CHECK(limited.localPorts == onePort);
+	CHECK(limited.folderWritable == false);
+
+	const auto escalation = NewRequests(scoped, scoped, approved);
+	CHECK(std::find(escalation.begin(), escalation.end(), "net.local:ports")
+		!= escalation.end());
+	CHECK(std::find(escalation.begin(), escalation.end(), "fs.folder:write")
+		!= escalation.end());
+	approved.localPorts = local.ports;
+	approved.folderWritable = true;
+	approved.approvedScopes = { "net.local:ports", "fs.folder:write" };
+	const auto expanded = MakeGrants(scoped, approved);
+	CHECK(expanded.localPorts == local.ports);
+	CHECK(expanded.folderWritable);
 }
 
 void TestReservedNames() {

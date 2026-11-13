@@ -833,15 +833,22 @@ constexpr auto kCacheMaximum = qint64(128) * 1024 * 1024;
 void setupConnection(sqlite3 *db) {
 	MemoryHandle = db;
 	const auto exec = [&](const char *sql) {
-		sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
+		char *error = nullptr;
+		if (sqlite3_exec(db, sql, nullptr, nullptr, &error) != SQLITE_OK) {
+			const auto message = error ? std::string(error) : std::string(sqlite3_errmsg(db));
+			sqlite3_free(error);
+			throw std::runtime_error(message);
+		}
 	};
 	// The page size and the reserved bytes are fixed when the file is created.
 	exec("PRAGMA page_size = 4096");
 	auto reserve = FreshEncryptedVfs::kReserveBytes;
-	sqlite3_file_control(db, "main", SQLITE_FCNTL_RESERVE_BYTES, &reserve);
+	if (sqlite3_file_control(db, "main", SQLITE_FCNTL_RESERVE_BYTES, &reserve) != SQLITE_OK) {
+		throw std::runtime_error("The database reserve cannot be set.");
+	}
 	exec("PRAGMA auto_vacuum = INCREMENTAL");
 	exec("PRAGMA journal_mode = TRUNCATE");
-	exec("PRAGMA synchronous = NORMAL");
+	exec("PRAGMA synchronous = FULL");
 	exec("PRAGMA locking_mode = EXCLUSIVE");
 	exec("PRAGMA mmap_size = 0");
 	exec("PRAGMA secure_delete = ON");
@@ -994,28 +1001,6 @@ void importLegacyFile() {
 	FinishLegacyMigrationPending = true;
 }
 
-// An import that fails must not leave the database unusable in every session:
-// the old file is kept aside untouched and the new one starts empty. A damaged
-// file is still reported to the caller, which restores a backup.
-template <typename Import>
-void importOrKeepAside(Import &&import, const QString &path) {
-	try {
-		import();
-	} catch (const std::system_error &) {
-		throw;
-	} catch (const std::exception &ex) {
-		const auto aside = QString("./tdata/freshdata_import_failed_%1.%2")
-			.arg(base::unixtime::now())
-			.arg(QFileInfo(path).suffix());
-		LOG(("[freshGram] Database: failed to import %1, it is kept as %2: %3")
-			.arg(path, aside, QString::fromUtf8(ex.what())));
-		if (!QFile::rename(path, aside)) {
-			throw;
-		}
-		storage.insert(SchemaVersion{1, kLatestVersion});
-	}
-}
-
 void prepareStorage() {
 	registerEncryptedFiles();
 	if (!storage.is_opened()) {
@@ -1042,9 +1027,9 @@ void prepareStorage() {
 	}
 	if (fresh) {
 		if (QFile::exists(snapshotPath())) {
-			importOrKeepAside(importSnapshot, snapshotPath());
+			importSnapshot();
 		} else if (QFile::exists(legacyPath())) {
-			importOrKeepAside(importLegacyFile, legacyPath());
+			importLegacyFile();
 		} else {
 			storage.insert(SchemaVersion{1, kLatestVersion});
 		}

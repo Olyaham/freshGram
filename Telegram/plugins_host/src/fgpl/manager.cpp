@@ -200,6 +200,19 @@ cbor::Value PluginManager::stateDocument() const {
 			if (!grant.second.folder.empty()) {
 				entry.push_back({ "folder", Text(grant.second.folder) });
 			}
+			if (grant.second.folderWritable) {
+				entry.push_back({ "folderWrite", cbor::Value::FromBool(true) });
+			}
+			if (!grant.second.localPorts.empty()) {
+				auto ports = cbor::Array();
+				for (const auto &[low, high] : grant.second.localPorts) {
+					ports.push_back(cbor::Value::FromArray({
+						cbor::Value::FromInt(low),
+						cbor::Value::FromInt(high),
+					}));
+				}
+				entry.push_back({ "ports", cbor::Value::FromArray(std::move(ports)) });
+			}
 			const auto list = [](const std::set<int64_t> &chats) {
 				auto result = cbor::Array();
 				for (const auto chat : chats) {
@@ -225,7 +238,9 @@ cbor::Value PluginManager::stateDocument() const {
 			{ "current", Text(record.current) },
 			{ "previous", Text(record.previous) },
 			{ "pending", cbor::Value::FromBool(record.pendingUpdate) },
+			{ "publisherChanged", cbor::Value::FromBool(record.pendingPublisherChange) },
 			{ "publisher", Text(record.publisher) },
+			{ "previousPublisher", Text(record.previousPublisher) },
 			{ "archive", Text(record.archiveHash) },
 			{ "previousArchive", Text(record.previousArchiveHash) },
 			{ "reason", Text(record.disabledReason) },
@@ -330,25 +345,30 @@ std::vector<std::string> PluginManager::peers(
 	return result;
 }
 
-bool PluginManager::enqueue(Instance &instance, Record &record, const cbor::Value &event) {
+QueueInsertResult PluginManager::enqueue(
+		Instance &instance,
+		Record &record,
+		cbor::Value event) {
 	const auto size = EncodedSize(event);
+	auto result = QueueInsertResult();
 	{
 		const auto lock = std::scoped_lock(instance.mutex);
 		if (instance.closing || instance.finished) {
-			return false;
+			return result;
 		}
-		while (!instance.queue.empty()
-			&& (instance.queue.size() >= _config.maxQueuedEvents
-				|| instance.queuedBytes + size > _config.maxQueuedBytes)) {
-			instance.queuedBytes -= instance.queue.front().second;
-			instance.queue.pop_front();
-			++record.stats.dropped;
-		}
-		instance.queue.emplace_back(event, size);
-		instance.queuedBytes += size;
+		result = TryEnqueueEvent(
+			instance.queue,
+			instance.queuedBytes,
+			std::move(event),
+			size,
+			_config.maxQueuedEvents,
+			_config.maxQueuedBytes);
+		record.stats.dropped += result.evicted + (result.rejected ? 1 : 0);
 	}
-	instance.wake.notify_one();
-	return true;
+	if (result.accepted) {
+		instance.wake.notify_one();
+	}
+	return result;
 }
 
 bool PluginManager::mailAllowed(
@@ -508,6 +528,7 @@ void PluginManager::loadState() {
 		record.current = text(entry.value, "current");
 		record.previous = text(entry.value, "previous");
 		record.publisher = text(entry.value, "publisher");
+		record.previousPublisher = text(entry.value, "previousPublisher");
 		record.archiveHash = text(entry.value, "archive");
 		record.previousArchiveHash = text(entry.value, "previousArchive");
 		record.disabledReason = text(entry.value, "reason");
@@ -527,6 +548,10 @@ void PluginManager::loadState() {
 			record.enabled = enabled && enabled->asBool().value_or(false);
 			const auto pending = entry.value.find("pending");
 			record.pendingUpdate = pending && pending->asBool().value_or(false);
+			const auto publisherChanged = entry.value.find("publisherChanged");
+			record.pendingPublisherChange = publisherChanged
+				? publisherChanged->asBool().value_or(record.pendingUpdate)
+				: record.pendingUpdate;
 			const auto grants = entry.value.find("grants");
 			auto merged = std::optional<StoredGrant>();
 			for (const auto &grant : (grants && grants->asMap()) ? *grants->asMap() : cbor::Map()) {
@@ -545,6 +570,24 @@ void PluginManager::loadState() {
 				if (const auto folder = grant.value.find("folder")) {
 					if (const auto text = folder->asText()) {
 						stored.folder = *text;
+					}
+				}
+				if (const auto write = grant.value.find("folderWrite")) {
+					stored.folderWritable = write->asBool().value_or(false);
+				}
+				if (const auto ports = grant.value.find("ports")) {
+					for (const auto &item : ports->asArray() ? *ports->asArray() : cbor::Array()) {
+						const auto range = item.asArray();
+						if (!range || range->size() != 2
+							|| !(*range)[0].asInt()
+							|| !(*range)[1].asInt()) {
+							continue;
+						}
+						const auto low = *(*range)[0].asInt();
+						const auto high = *(*range)[1].asInt();
+						if (low >= 1 && low <= high && high <= 65535) {
+							stored.localPorts.emplace_back(int(low), int(high));
+						}
 					}
 				}
 				const auto ids = [](const cbor::Value &value) {
@@ -583,6 +626,14 @@ void PluginManager::loadState() {
 				if (stored.folder != merged->folder) {
 					merged->granted.erase("fs.folder");
 					merged->folder.clear();
+					merged->folderWritable = false;
+				}
+				merged->folderWritable = merged->folderWritable && stored.folderWritable;
+				merged->localPorts = IntersectPorts(
+					merged->localPorts,
+					stored.localPorts);
+				if (merged->localPorts.empty()) {
+					merged->granted.erase("net.local");
 				}
 				std::erase_if(merged->granted, [&](const std::string &id) {
 					return !stored.granted.contains(id);
@@ -820,6 +871,9 @@ Result<InstallReport, InstallFailure> PluginManager::install(
 	report.publisher = package.publisher;
 
 	const auto existing = _records.find(manifest.id);
+	const auto publisherChanged = existing != _records.end()
+		&& (existing->second.publisher.empty()
+			|| existing->second.publisher != package.publisher);
 	auto previousManifest = std::optional<Manifest>();
 	if (existing != _records.end()) {
 		const auto current = ParseVersion(existing->second.current);
@@ -869,14 +923,30 @@ Result<InstallReport, InstallFailure> PluginManager::install(
 			fs::remove_all(versionDirectory(record.id, record.previous), error);
 		}
 		record.previous = record.current;
+		record.previousPublisher = record.publisher;
 		record.previousArchiveHash = record.archiveHash;
 		record.current = report.version;
 		record.archiveHash = HashText(archive);
 		record.pendingUpdate = true;
+		record.pendingPublisherChange = publisherChanged;
 		record.publisher = package.publisher;
 		record.name = manifest.name.get("default");
 		record.disabledReason.clear();
 		record.failures.clear();
+		report.updated = true;
+		if (publisherChanged) {
+			record.grants.clear();
+			for (const auto &request : manifest.permissions) {
+				report.newRequests.push_back(request.id);
+			}
+		} else if (previousManifest) {
+			auto approved = GrantDecision();
+			if (const auto grant = record.grants.find(kAllAccounts);
+				grant != record.grants.end()) {
+				approved = grant->second.decisionFor(kAllAccounts);
+			}
+			report.newRequests = NewRequests(*previousManifest, manifest, approved);
+		}
 		auto requested = std::set<std::string>();
 		for (const auto &request : manifest.permissions) {
 			requested.insert(request.id);
@@ -885,10 +955,45 @@ Result<InstallReport, InstallFailure> PluginManager::install(
 			std::erase_if(grant.second.granted, [&](const std::string &id) {
 				return !requested.contains(id);
 			});
-		}
-		report.updated = true;
-		if (previousManifest) {
-			report.newRequests = NewRequests(*previousManifest, manifest);
+			if (previousManifest) {
+				const auto oldRead = std::find_if(
+					previousManifest->permissions.begin(),
+					previousManifest->permissions.end(),
+					[](const PermissionRequest &request) {
+						return request.id == "messages.read";
+					});
+				const auto newRead = std::find_if(
+					manifest.permissions.begin(),
+					manifest.permissions.end(),
+					[](const PermissionRequest &request) {
+						return request.id == "messages.read";
+					});
+				if (oldRead != previousManifest->permissions.end()
+					&& oldRead->scope == "selected"
+					&& newRead != manifest.permissions.end()
+					&& newRead->scope == "all"
+					&& grant.second.granted.contains("messages.read")
+					&& !grant.second.selectedChats) {
+					grant.second.selectedChats = true;
+					grant.second.chats.clear();
+					grant.second.unclaimedChats.reset();
+				}
+			}
+			for (const auto &request : manifest.permissions) {
+				if (request.id == "net.local"
+					&& grant.second.granted.contains(request.id)) {
+					grant.second.localPorts = IntersectPorts(
+						grant.second.localPorts,
+						request.ports);
+					if (grant.second.localPorts.empty()) {
+						grant.second.granted.erase(request.id);
+					}
+				} else if (request.id == "fs.folder"
+					&& grant.second.granted.contains(request.id)) {
+					grant.second.folderWritable = grant.second.folderWritable
+						&& (request.mode == "write");
+				}
+			}
 		}
 	}
 	saveState();
@@ -993,20 +1098,63 @@ bool PluginManager::grant(
 	if (!opened.ok()) {
 		return false;
 	}
+	const auto previous = record.grants.find(kAllAccounts);
 	auto stored = StoredGrant();
 	for (const auto &request : opened.value().manifest.permissions) {
-		if (decision.granted.contains(request.id)) {
-			stored.granted.insert(request.id);
+		if (!decision.granted.contains(request.id)) {
+			continue;
+		} else if (request.scope == "selected" && !decision.chats) {
+			continue;
+		} else if (request.id == "net.local") {
+			auto ports = IntersectPorts(decision.localPorts, request.ports);
+			if (previous != record.grants.end()
+				&& previous->second.granted.contains(request.id)
+				&& !decision.approvedScopes.contains("net.local:ports")) {
+				ports = IntersectPorts(previous->second.localPorts, ports);
+			}
+			if (ports.empty()) {
+				continue;
+			}
+			stored.localPorts = std::move(ports);
+		} else if (request.id == "fs.folder") {
+			const auto wasGranted = previous != record.grants.end()
+				&& previous->second.granted.contains(request.id);
+			const auto wasWritable = wasGranted
+				&& previous->second.folderWritable;
+			stored.folderWritable = decision.folderWritable
+				&& (request.mode == "write")
+				&& (!wasGranted
+					|| wasWritable
+					|| decision.approvedScopes.contains("fs.folder:write"));
+		}
+		stored.granted.insert(request.id);
+	}
+	auto selectedChats = decision.chats;
+	if (previous != record.grants.end() && previous->second.selectedChats) {
+		const auto approved = previous->second.chatsOf(account).value_or(
+			std::set<int64_t>());
+		if (!selectedChats
+			&& !decision.approvedScopes.contains("chats:all")) {
+			selectedChats = approved;
+		} else if (selectedChats
+			&& !decision.approvedScopes.contains("chats:selected")) {
+			auto intersection = std::set<int64_t>();
+			std::set_intersection(
+				approved.begin(),
+				approved.end(),
+				selectedChats->begin(),
+				selectedChats->end(),
+				std::inserter(intersection, intersection.end()));
+			selectedChats = std::move(intersection);
 		}
 	}
-	if (decision.chats) {
-		const auto previous = record.grants.find(kAllAccounts);
+	if (selectedChats) {
 		if (previous != record.grants.end()) {
 			stored.chats = previous->second.chats;
 			stored.unclaimedChats = previous->second.unclaimedChats;
 		}
 		stored.selectedChats = true;
-		stored.chats[account] = *decision.chats;
+		stored.chats[account] = *selectedChats;
 	}
 	if (stored.granted.contains("fs.folder")) {
 		const auto checked = folder::CheckRoot(decision.folder);
@@ -1015,6 +1163,7 @@ bool PluginManager::grant(
 			stored.folder = checked.value();
 		} else {
 			stored.granted.erase("fs.folder");
+			stored.folderWritable = false;
 		}
 	}
 	record.grants.clear();
@@ -1253,7 +1402,14 @@ bool StoredGrant::allowsAnywhere(int64_t chat) const {
 }
 
 GrantDecision StoredGrant::decisionFor(const std::string &account) const {
-	return GrantDecision{ granted, chatsOf(account), folder };
+	return GrantDecision{
+		granted,
+		chatsOf(account),
+		folder,
+		localPorts,
+		folderWritable,
+		{},
+	};
 }
 
 std::optional<GrantDecision> ManagerSnapshot::grantsOf(
@@ -1547,24 +1703,7 @@ bool PluginManager::send(
 	}
 	instance->broker->noteUserAction(*type, text("window"));
 	const auto filtered = instance->broker->filterTargeted(event);
-	const auto size = EncodedSize(filtered);
-	{
-		const auto lock = std::scoped_lock(instance->mutex);
-		if (instance->closing || instance->finished) {
-			return false;
-		}
-		while (!instance->queue.empty()
-			&& (instance->queue.size() >= _config.maxQueuedEvents
-				|| instance->queuedBytes + size > _config.maxQueuedBytes)) {
-			instance->queuedBytes -= instance->queue.front().second;
-			instance->queue.pop_front();
-			++record.stats.dropped;
-		}
-		instance->queue.emplace_back(filtered, size);
-		instance->queuedBytes += size;
-	}
-	instance->wake.notify_one();
-	return true;
+	return enqueue(*instance, record, filtered).accepted;
 }
 
 bool PluginManager::pythonAvailable() const {
@@ -2355,6 +2494,12 @@ void PluginManager::noteFailure(
 		auto error = std::error_code();
 		fs::remove_all(versionDirectory(record.id, record.current), error);
 		record.current = record.previous;
+		if (record.pendingPublisherChange) {
+			record.publisher = record.previousPublisher;
+			record.grants.clear();
+		}
+		record.pendingPublisherChange = false;
+		record.previousPublisher.clear();
 		record.archiveHash = record.previousArchiveHash;
 		record.previous.clear();
 		record.previousArchiveHash.clear();
@@ -2376,11 +2521,13 @@ void PluginManager::commitUpdate(Record &record) {
 		return;
 	}
 	record.pendingUpdate = false;
+	record.pendingPublisherChange = false;
 	if (!record.previous.empty()) {
 		auto error = std::error_code();
 		fs::remove_all(versionDirectory(record.id, record.previous), error);
 	}
 	record.previous.clear();
+	record.previousPublisher.clear();
 	record.previousArchiveHash.clear();
 	saveState();
 }
@@ -2561,26 +2708,13 @@ DispatchReport PluginManager::dispatch(
 			++report.skipped;
 			continue;
 		}
-		const auto size = EncodedSize(*filtered);
-		{
-			const auto lock = std::scoped_lock(instance->mutex);
-			if (instance->closing || instance->finished) {
-				++report.skipped;
-				continue;
-			}
-			while (!instance->queue.empty()
-				&& (instance->queue.size() >= _config.maxQueuedEvents
-					|| instance->queuedBytes + size > _config.maxQueuedBytes)) {
-				instance->queuedBytes -= instance->queue.front().second;
-				instance->queue.pop_front();
-				++record.stats.dropped;
-				++report.dropped;
-			}
-			instance->queue.emplace_back(*filtered, size);
-			instance->queuedBytes += size;
+		const auto queued = enqueue(*instance, record, *filtered);
+		report.dropped += queued.evicted + (queued.rejected ? 1 : 0);
+		if (queued.accepted) {
+			++report.queued;
+		} else {
+			++report.skipped;
 		}
-		instance->wake.notify_one();
-		++report.queued;
 	}
 	return report;
 }
@@ -3202,21 +3336,10 @@ void PluginManager::translateAsync(
 		{ "format", Text("plain") },
 		{ "items", cbor::Value::FromArray(std::move(items)) },
 	});
-	const auto size = EncodedSize(event);
-	auto queued = false;
-	{
-		const auto lock = std::scoped_lock(instance->mutex);
-		if (!instance->closing && !instance->finished) {
-			instance->queue.emplace_back(event, size);
-			instance->queuedBytes += size;
-			queued = true;
-		}
-	}
-	if (!queued) {
+	if (!enqueue(*instance, record, event).accepted) {
 		failTranslations(plugin, account, "unavailable");
 		return;
 	}
-	instance->wake.notify_one();
 }
 
 std::string PluginManager::acceptTranslation(
@@ -3378,21 +3501,10 @@ int64_t PluginManager::aiAsync(
 		fields.push_back({ "prompt", Text(request.prompt) });
 	}
 	const auto event = cbor::Value::FromMap(std::move(fields));
-	const auto size = EncodedSize(event);
-	auto queued = false;
-	{
-		const auto lock = std::scoped_lock(instance->mutex);
-		if (!instance->closing && !instance->finished) {
-			instance->queue.emplace_back(event, size);
-			instance->queuedBytes += size;
-			queued = true;
-		}
-	}
-	if (!queued) {
+	if (!enqueue(*instance, record, event).accepted) {
 		failAi(plugin, account, "unavailable");
 		return 0;
 	}
-	instance->wake.notify_one();
 	return ticket;
 }
 
@@ -3542,21 +3654,10 @@ int64_t PluginManager::transcribeAsync(
 		{ "duration", cbor::Value::FromInt(request.duration) },
 		{ "video", cbor::Value::FromBool(request.video) },
 	});
-	const auto size = EncodedSize(event);
-	auto queued = false;
-	{
-		const auto lock = std::scoped_lock(instance->mutex);
-		if (!instance->closing && !instance->finished) {
-			instance->queue.emplace_back(event, size);
-			instance->queuedBytes += size;
-			queued = true;
-		}
-	}
-	if (!queued) {
+	if (!enqueue(*instance, record, event).accepted) {
 		failTranscribes(plugin, account, "unavailable");
 		return 0;
 	}
-	instance->wake.notify_one();
 	return ticket;
 }
 

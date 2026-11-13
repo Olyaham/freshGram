@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -41,6 +42,12 @@ enum class Kind {
 
 using Key = std::array<unsigned char, 32>;
 
+enum class PageResult {
+	Ok,
+	Auth,
+	Error,
+};
+
 struct File {
 	sqlite3_file base;
 	sqlite3_file *real = nullptr;
@@ -65,41 +72,60 @@ bool Registered = false;
 	return reinterpret_cast<File*>(file);
 }
 
-[[nodiscard]] Key Derive(const char *label, const unsigned char *extra, size_t extraSize) {
+[[nodiscard]] bool Derive(
+		const char *label,
+		const unsigned char *extra,
+		size_t extraSize,
+		Key &result) {
+	if (extraSize && !extra) {
+		return false;
+	}
 	auto data = std::vector<unsigned char>(label, label + std::strlen(label));
-	data.insert(data.end(), extra, extra + extraSize);
-	auto result = Key();
+	if (extraSize) {
+		data.insert(data.end(), extra, extra + extraSize);
+	}
 	auto size = 0U;
-	HMAC(
-		EVP_sha256(),
-		MasterKey.data(),
-		int(MasterKey.size()),
-		data.data(),
-		data.size(),
-		result.data(),
-		&size);
-	return result;
+	if (!HMAC(
+			EVP_sha256(),
+			MasterKey.data(),
+			int(MasterKey.size()),
+			data.data(),
+			data.size(),
+			result.data(),
+			&size)
+		|| size != result.size()) {
+		OPENSSL_cleanse(result.data(), result.size());
+		return false;
+	}
+	return true;
 }
 
-void RandomBytes(unsigned char *data, size_t size) {
-	if (RAND_bytes(data, int(size)) != 1) {
-		std::memset(data, 0, size);
-	}
+[[nodiscard]] bool RandomBytes(unsigned char *data, size_t size) {
+	return size <= size_t(std::numeric_limits<int>::max())
+		&& RAND_bytes(data, int(size)) == 1;
 }
 
 // Keystream of AES-256 in the counter mode, the counter is the offset in the file.
-void XorStream(
+[[nodiscard]] bool XorStream(
 		const Key &key,
 		const unsigned char *nonce,
 		sqlite3_int64 offset,
 		unsigned char *data,
 		size_t size) {
 	if (!size) {
-		return;
+		return true;
+	}
+	if (offset < 0
+		|| size > size_t(std::numeric_limits<int>::max())
+		|| size > size_t(std::numeric_limits<int>::max()) - 16) {
+		return false;
 	}
 	const auto skip = size_t(offset % 16);
 	const auto first = uint64_t(offset / 16);
 	const auto blocks = (skip + size + 15) / 16;
+	if (blocks > size_t(std::numeric_limits<int>::max()) / 16) {
+		return false;
+	}
 	auto counters = std::vector<unsigned char>(blocks * 16);
 	for (auto i = size_t(0); i != blocks; ++i) {
 		auto block = counters.data() + i * 16;
@@ -114,18 +140,19 @@ void XorStream(
 	auto stream = std::vector<unsigned char>(blocks * 16 + 16);
 	const auto context = EVP_CIPHER_CTX_new();
 	auto length = 0;
-	if (!context
-		|| EVP_EncryptInit_ex(context, EVP_aes_256_ecb(), nullptr, key.data(), nullptr) != 1
-		|| EVP_CIPHER_CTX_set_padding(context, 0) != 1
-		|| EVP_EncryptUpdate(context, stream.data(), &length, counters.data(), int(counters.size())) != 1) {
-		EVP_CIPHER_CTX_free(context);
-		std::memset(data, 0, size);
-		return;
-	}
+	const auto ok = context
+		&& EVP_EncryptInit_ex(context, EVP_aes_256_ecb(), nullptr, key.data(), nullptr) == 1
+		&& EVP_CIPHER_CTX_set_padding(context, 0) == 1
+		&& EVP_EncryptUpdate(context, stream.data(), &length, counters.data(), int(counters.size())) == 1
+		&& length == int(counters.size());
 	EVP_CIPHER_CTX_free(context);
+	if (!ok) {
+		return false;
+	}
 	for (auto i = size_t(0); i != size; ++i) {
 		data[i] ^= stream[skip + i];
 	}
+	return true;
 }
 
 [[nodiscard]] bool EncryptPage(
@@ -136,7 +163,9 @@ void XorStream(
 		unsigned char *out) {
 	unsigned char *nonce = out + kContentSize;
 	unsigned char *tag = nonce + kNonceSize;
-	RandomBytes(nonce, kNonceSize);
+	if (!RandomBytes(nonce, kNonceSize)) {
+		return false;
+	}
 	std::memset(tag + kTagSize, 0, kReserveBytes - kNonceSize - kTagSize);
 	unsigned char aad[20];
 	std::memcpy(aad, &pageNo, 4);
@@ -155,7 +184,7 @@ void XorStream(
 	return ok;
 }
 
-[[nodiscard]] bool DecryptPage(
+[[nodiscard]] PageResult DecryptPage(
 		const Key &key,
 		const unsigned char *salt,
 		uint32_t pageNo,
@@ -168,18 +197,27 @@ void XorStream(
 	std::memcpy(aad, &pageNo, 4);
 	std::memcpy(aad + 4, salt, 16);
 	const auto context = EVP_CIPHER_CTX_new();
+	if (!context) {
+		return PageResult::Error;
+	}
 	auto length = 0;
-	auto ok = context
-		&& EVP_DecryptInit_ex(context, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
+	const auto ok = EVP_DecryptInit_ex(context, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1
 		&& EVP_CIPHER_CTX_ctrl(context, EVP_CTRL_GCM_SET_IVLEN, kNonceSize, nullptr) == 1
 		&& EVP_DecryptInit_ex(context, nullptr, nullptr, key.data(), nonce) == 1
 		&& EVP_DecryptUpdate(context, nullptr, &length, aad, sizeof(aad)) == 1
 		&& EVP_DecryptUpdate(context, plain, &length, in, kContentSize) == 1
-		&& EVP_CIPHER_CTX_ctrl(context, EVP_CTRL_GCM_SET_TAG, kTagSize, tag) == 1
-		&& EVP_DecryptFinal_ex(context, plain + length, &length) == 1;
+		&& EVP_CIPHER_CTX_ctrl(context, EVP_CTRL_GCM_SET_TAG, kTagSize, tag) == 1;
+	if (!ok) {
+		EVP_CIPHER_CTX_free(context);
+		return PageResult::Error;
+	}
+	const auto authentic = EVP_DecryptFinal_ex(context, plain + length, &length) == 1;
 	EVP_CIPHER_CTX_free(context);
+	if (!authentic) {
+		return PageResult::Auth;
+	}
 	std::memset(plain + kContentSize, 0, kReserveBytes);
-	return ok;
+	return PageResult::Ok;
 }
 
 [[nodiscard]] bool AllZero(const unsigned char *data, size_t size) {
@@ -284,16 +322,22 @@ void CheckJournal(File &file) {
 }
 
 // The header of the main file: magic, version, salt and the check of the key.
-void MakeMainHeader(File &file, unsigned char *header) {
+[[nodiscard]] bool MakeMainHeader(File &file, unsigned char *header) {
 	std::memset(header, 0, kHeaderSize);
 	std::memcpy(header, kMainMagic, 8);
 	const auto version = uint32_t(1);
 	std::memcpy(header + 8, &version, 4);
-	RandomBytes(file.salt.data(), 16);
+	if (!RandomBytes(file.salt.data(), file.salt.size())) {
+		return false;
+	}
 	std::memcpy(header + 16, file.salt.data(), 16);
-	const auto check = Derive("check-v1", file.salt.data(), 16);
+	auto check = Key();
+	if (!Derive("check-v1", file.salt.data(), 16, check)) {
+		return false;
+	}
 	std::memcpy(header + 32, check.data(), 16);
-	file.key = Derive("page-v1", file.salt.data(), 16);
+	OPENSSL_cleanse(check.data(), check.size());
+	return Derive("page-v1", file.salt.data(), 16, file.key);
 }
 
 [[nodiscard]] int ReadHeader(File &file) {
@@ -305,12 +349,24 @@ void MakeMainHeader(File &file, unsigned char *header) {
 	if (std::memcmp(header, kMainMagic, 8) != 0) {
 		return SQLITE_NOTADB;
 	}
-	std::memcpy(file.salt.data(), header + 16, 16);
-	const auto check = Derive("check-v1", file.salt.data(), 16);
-	if (std::memcmp(header + 32, check.data(), 16) != 0) {
+	auto version = uint32_t();
+	std::memcpy(&version, header + 8, 4);
+	if (version != 1) {
 		return SQLITE_NOTADB;
 	}
-	file.key = Derive("page-v1", file.salt.data(), 16);
+	std::memcpy(file.salt.data(), header + 16, 16);
+	auto check = Key();
+	if (!Derive("check-v1", file.salt.data(), 16, check)) {
+		return SQLITE_IOERR_READ;
+	}
+	const auto valid = CRYPTO_memcmp(check.data(), header + 32, 16) == 0;
+	OPENSSL_cleanse(check.data(), check.size());
+	if (!valid) {
+		return SQLITE_NOTADB;
+	}
+	if (!Derive("page-v1", file.salt.data(), 16, file.key)) {
+		return SQLITE_IOERR_READ;
+	}
 	file.headerReady = true;
 	return SQLITE_OK;
 }
@@ -320,7 +376,9 @@ void MakeMainHeader(File &file, unsigned char *header) {
 		return SQLITE_OK;
 	}
 	unsigned char header[kHeaderSize];
-	MakeMainHeader(file, header);
+	if (!MakeMainHeader(file, header)) {
+		return SQLITE_IOERR_WRITE;
+	}
 	const auto rc = file.real->pMethods->xWrite(file.real, header, kHeaderSize, 0);
 	if (rc == SQLITE_OK) {
 		file.headerReady = true;
@@ -335,13 +393,20 @@ void MakeMainHeader(File &file, unsigned char *header) {
 	if (rc != SQLITE_OK) {
 		return rc;
 	}
+	// WHY: an all-zero page has no GCM tag, so treating it as a legal hole
+	// would let an attacker erase a page without detection.
 	if (AllZero(physical, kPageSize)) {
-		std::memset(plain, 0, kPageSize);
-		return SQLITE_OK;
+		return SQLITE_CORRUPT;
 	}
-	return DecryptPage(file.key, file.salt.data(), pageNo, physical, plain)
-		? SQLITE_OK
-		: SQLITE_CORRUPT;
+	switch (DecryptPage(file.key, file.salt.data(), pageNo, physical, plain)) {
+	case PageResult::Ok:
+		return SQLITE_OK;
+	case PageResult::Auth:
+		return SQLITE_CORRUPT;
+	case PageResult::Error:
+		return SQLITE_IOERR_READ;
+	}
+	return SQLITE_IOERR_READ;
 }
 
 [[nodiscard]] int WritePage(File &file, uint32_t pageNo, const unsigned char *plain) {
@@ -427,7 +492,9 @@ int Read(sqlite3_file *file, void *buffer, int amount, sqlite3_int64 offset) {
 		self->headerReady = true;
 	}
 	const auto nonce = self->salt.data();
-	XorStream(self->key, nonce, offset, static_cast<unsigned char*>(buffer), got);
+	if (!XorStream(self->key, nonce, offset, static_cast<unsigned char*>(buffer), got)) {
+		return SQLITE_IOERR_READ;
+	}
 	if (got < size_t(amount)) {
 		std::memset(static_cast<unsigned char*>(buffer) + got, 0, amount - got);
 		return SQLITE_IOERR_SHORT_READ;
@@ -493,7 +560,9 @@ int Write(sqlite3_file *file, const void *buffer, int amount, sqlite3_int64 offs
 			// A new journal gets a new nonce, the keystream is never reused for a new file.
 			unsigned char header[kJournalHeaderSize] = {};
 			std::memcpy(header, kJournalMagic, 8);
-			RandomBytes(header + kJournalNonceOffset, 16);
+			if (!RandomBytes(header + kJournalNonceOffset, 16)) {
+				return SQLITE_IOERR_WRITE;
+			}
 			if (const auto rc = self->real->pMethods->xWrite(self->real, header, sizeof(header), 0); rc != SQLITE_OK) {
 				return rc;
 			}
@@ -512,7 +581,9 @@ int Write(sqlite3_file *file, const void *buffer, int amount, sqlite3_int64 offs
 		}
 	}
 	const auto nonce = self->salt.data();
-	XorStream(self->key, nonce, offset, data.data(), data.size());
+	if (!XorStream(self->key, nonce, offset, data.data(), data.size())) {
+		return SQLITE_IOERR_WRITE;
+	}
 	return self->real->pMethods->xWrite(self->real, data.data(), amount, offset + shift);
 }
 
@@ -526,6 +597,7 @@ int Truncate(sqlite3_file *file, sqlite3_int64 size) {
 			self->headerReady = false;
 			self->rejected = false;
 			self->verify = false;
+			self->written = false;
 		}
 		return self->real->pMethods->xTruncate(self->real, size ? size + kJournalHeaderSize : 0);
 	default:
@@ -536,6 +608,10 @@ int Truncate(sqlite3_file *file, sqlite3_int64 size) {
 int Sync(sqlite3_file *file, int flags) {
 	auto self = Self(file);
 	if (self->kind == Kind::Journal && self->written && self->headerReady) {
+		// WHY: the MAC must never reach the disk before the content it covers.
+		if (const auto rc = self->real->pMethods->xSync(self->real, flags); rc != SQLITE_OK) {
+			return rc;
+		}
 		if (const auto rc = UpdateJournalMac(*self); rc != SQLITE_OK) {
 			return rc;
 		}
@@ -647,8 +723,14 @@ int Open(sqlite3_vfs *, const char *name, sqlite3_file *file, int flags, int *ou
 		if (status == SQLITE_OK) {
 			if (size == 0) {
 				self->headerReady = false;
-				RandomBytes(self->salt.data(), 16);
-				self->key = Derive("page-v1", self->salt.data(), 16);
+				if (!RandomBytes(self->salt.data(), self->salt.size())
+					|| !Derive("page-v1", self->salt.data(), 16, self->key)) {
+					status = SQLITE_IOERR_WRITE;
+				}
+			} else if (size < kHeaderSize + kPageSize) {
+				// WHY: a header without a whole first page is a torn creation,
+				// not an empty database; opening it would overwrite the remains.
+				status = SQLITE_NOTADB;
 			} else {
 				status = ReadHeader(*self);
 			}
@@ -658,14 +740,20 @@ int Open(sqlite3_vfs *, const char *name, sqlite3_file *file, int flags, int *ou
 			return status;
 		}
 	} else if (kind == Kind::Journal) {
-		self->key = Derive("journal-v1", nullptr, 0);
-		self->macKey = Derive("journal-mac-v1", nullptr, 0);
+		if (!Derive("journal-v1", nullptr, 0, self->key)
+			|| !Derive("journal-mac-v1", nullptr, 0, self->macKey)) {
+			self->real->pMethods->xClose(self->real);
+			return SQLITE_IOERR_READ;
+		}
 		auto size = sqlite3_int64();
 		self->verify = (self->real->pMethods->xFileSize(self->real, &size) == SQLITE_OK)
 			&& (size > 0);
 	} else if (kind == Kind::Temp) {
-		RandomBytes(self->key.data(), self->key.size());
-		RandomBytes(self->salt.data(), 16);
+		if (!RandomBytes(self->key.data(), self->key.size())
+			|| !RandomBytes(self->salt.data(), self->salt.size())) {
+			self->real->pMethods->xClose(self->real);
+			return SQLITE_IOERR_WRITE;
+		}
 	}
 	self->base.pMethods = &Methods;
 	return SQLITE_OK;

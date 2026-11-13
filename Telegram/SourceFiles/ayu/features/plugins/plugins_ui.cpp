@@ -2154,12 +2154,21 @@ void FillPermissionsBox(
 		lt_plugin,
 		Utf8(parsed->name.get(Language())))));
 	box->setWidth(st::boxWideWidth);
+	const auto current = snapshot->grantsOf(plugin, account);
+	auto added = current
+		? fgpl::NewRequests(*parsed, *parsed, *current)
+		: std::vector<std::string>();
+	if (!current) {
+		for (const auto &request : parsed->permissions) {
+			added.push_back(request.id);
+		}
+	}
 	const auto decision = AddPermissionsEditor(
 		box,
 		controller,
 		*parsed,
-		snapshot->grantsOf(plugin, account),
-		{});
+		current,
+		added);
 	box->addButton(tr::fresh_PluginApply(), [=] {
 		const auto chosen = decision();
 		if (!chosen) {
@@ -3370,6 +3379,7 @@ Fn<std::optional<fgpl::GrantDecision>()> AddPermissionsEditor(
 	const auto granted = box->lifetime().make_state<
 		rpl::variable<std::set<std::string>>>();
 	auto initial = std::set<std::string>();
+	auto approvedScopes = std::make_shared<std::set<std::string>>();
 	auto checks = std::make_shared<std::vector<std::pair<std::string, DetailedSettingsButton*>>>();
 
 	if (manifest.permissions.empty()) {
@@ -3400,10 +3410,7 @@ Fn<std::optional<fgpl::GrantDecision>()> AddPermissionsEditor(
 			return (id == request->id)
 				|| id.starts_with(request->id + ':');
 		});
-		const auto checked = request->required
-			|| !current
-			|| fresh
-			|| current->granted.contains(request->id);
+		const auto checked = current && current->granted.contains(request->id);
 		if (checked) {
 			initial.insert(request->id);
 		}
@@ -3413,6 +3420,9 @@ Fn<std::optional<fgpl::GrantDecision>()> AddPermissionsEditor(
 		}
 		const auto reason = Utf8(request->reason.get(Language()));
 		about.push_back(reason.isEmpty() ? Utf8(request->id) : reason);
+		if (request->id == "storage.sql") {
+			about.push_back(tr::fresh_PluginSqlStorageAtRest(tr::now));
+		}
 		if (!request->ports.empty()) {
 			auto ports = QStringList();
 			for (const auto &[low, high] : request->ports) {
@@ -3444,12 +3454,44 @@ Fn<std::optional<fgpl::GrantDecision>()> AddPermissionsEditor(
 				? st::pluginPermissionButtonStyleMedium
 				: st::pluginPermissionButtonStyleLow);
 		button->setIconColor(&st::settingsIconFg);
-		if (request->required) {
-			button->setToggleHidden(true);
-		}
 		button->finishAnimating();
 		button->toggledChanges() | rpl::on_next(refresh, button->lifetime());
 		checks->emplace_back(request->id, button.get());
+		const auto addScopeApproval = [&](const QString &label, const std::string &key) {
+			Ui::AddSkip(container, st::defaultVerticalListSkip / 2);
+			const auto checkbox = box->addRow(
+				object_ptr<Ui::Checkbox>(box, label, false, st::defaultBoxCheckbox),
+				st::boxRowPadding + QMargins(0, 0, 0, st::boxLittleSkip));
+			checkbox->checkedChanges() | rpl::on_next([=](bool checked) {
+				if (checked) {
+					approvedScopes->insert(key);
+				} else {
+					approvedScopes->erase(key);
+				}
+			}, checkbox->lifetime());
+		};
+		if (current && current->granted.contains(request->id)
+			&& request->id == "net.local"
+			&& ranges::contains(added, "net.local:ports")) {
+			auto ports = QStringList();
+			for (const auto &[low, high] : request->ports) {
+				ports.push_back((low == high)
+					? QString::number(low)
+					: QString::number(low) + QChar(0x2013) + QString::number(high));
+			}
+			addScopeApproval(
+				tr::fresh_PluginPermissionApprovePorts(
+					tr::now,
+					lt_ports,
+					ports.join(u", "_q)),
+				"net.local:ports");
+		} else if (current && current->granted.contains(request->id)
+			&& request->id == "fs.folder"
+			&& ranges::contains(added, "fs.folder:write")) {
+			addScopeApproval(
+				tr::fresh_PluginPermissionApproveFolderWrite(tr::now),
+				"fs.folder:write");
+		}
 	};
 	auto required = std::vector<const fgpl::PermissionRequest*>();
 	auto optional = std::vector<const fgpl::PermissionRequest*>();
@@ -3488,14 +3530,16 @@ Fn<std::optional<fgpl::GrantDecision>()> AddPermissionsEditor(
 	}
 	*granted = std::move(initial);
 
+	const auto needsChatReauthorization = ranges::contains(
+		added,
+		"messages.read:all");
+	const auto selectedByDefault = (current && current->chats)
+		|| needsChatReauthorization
+		|| ranges::any_of(manifest.permissions, [](const auto &request) {
+			return request.scope == "selected";
+		});
 	const auto chatsMode = std::make_shared<Ui::RadiobuttonGroup>(
-		(current && current->chats)
-			? 1
-			: ranges::any_of(manifest.permissions, [](const auto &request) {
-				return request.scope == "selected";
-			})
-			? 1
-			: 0);
+		selectedByDefault ? 1 : 0);
 	const auto chats = std::make_shared<std::set<int64_t>>(
 		(current && current->chats) ? *current->chats : std::set<int64_t>());
 	const auto chatsShown = SeesChats(manifest);
@@ -3627,9 +3671,29 @@ Fn<std::optional<fgpl::GrantDecision>()> AddPermissionsEditor(
 
 	return [=]() -> std::optional<fgpl::GrantDecision> {
 		auto result = fgpl::GrantDecision();
+		result.approvedScopes = *approvedScopes;
 		for (const auto &[id, button] : *checks) {
 			if (button->toggled()) {
 				result.granted.insert(id);
+			}
+		}
+		for (const auto &request : manifest.permissions) {
+			if (!result.granted.contains(request.id)) {
+				continue;
+			} else if (request.id == "net.local") {
+				const auto previous = current
+					&& current->granted.contains(request.id);
+				result.localPorts = (!previous
+						|| approvedScopes->contains("net.local:ports"))
+					? request.ports
+					: fgpl::IntersectPorts(current->localPorts, request.ports);
+			} else if (request.id == "fs.folder") {
+				const auto previous = current
+					&& current->granted.contains(request.id);
+				result.folderWritable = (request.mode == "write")
+					&& (!previous
+						|| current->folderWritable
+						|| approvedScopes->contains("fs.folder:write"));
 			}
 		}
 		if (folderShown && result.granted.contains("fs.folder")) {
@@ -3645,6 +3709,21 @@ Fn<std::optional<fgpl::GrantDecision>()> AddPermissionsEditor(
 				return std::nullopt;
 			}
 			result.chats = *chats;
+		}
+		const auto previousChats = (current && current->chats)
+			? *current->chats
+			: std::set<int64_t>();
+		if ((current && current->chats) || needsChatReauthorization) {
+			if (chatsShown && chatsMode->current() == 0) {
+				result.approvedScopes.insert("chats:all");
+			} else if (chatsShown && std::any_of(
+					chats->begin(),
+					chats->end(),
+					[&](int64_t chat) {
+						return !previousChats.contains(chat);
+					})) {
+				result.approvedScopes.insert("chats:selected");
+			}
 		}
 		return result;
 	};

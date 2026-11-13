@@ -9049,6 +9049,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 "fresh_PluginPermissionRequiredShort" = "Required";
 "fresh_PluginPermissionOptionalShort" = "Optional";
 "fresh_PluginPermissionNewShort" = "New";
+"fresh_PluginPermissionApprovePorts" = "Allow access to the listed local ports: {ports}";
+"fresh_PluginPermissionApproveFolderWrite" = "Allow changing files in the selected folder";
+"fresh_PluginSqlStorageAtRest" = "Stored as a regular SQLite file, not encrypted by FreshGram. Avoid saving sensitive data.";
 "fresh_PluginLogTabAll" = "All";
 "fresh_PluginLogTabProblems" = "Problems";
 "fresh_PluginLogSearch" = "Search";

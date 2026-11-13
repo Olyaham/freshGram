@@ -189,14 +189,43 @@ void FillInstallBox(
 	const auto previous = (installed && snapshot)
 		? snapshot->manifest(manifest.id)
 		: nullptr;
-	const auto granted = (installed && snapshot)
+	const auto publisherChanged = installed
+		&& (installed->publisher.empty()
+			|| installed->publisher != package->publisher);
+	const auto granted = (installed && snapshot && !publisherChanged)
 		? snapshot->grantsOf(
 			manifest.id,
 			FreshPlugins::AccountId(&controller->session()).toStdString())
 		: std::nullopt;
-	const auto added = previous
-		? fgpl::NewRequests(*previous, manifest)
+	auto added = previous
+		? fgpl::NewRequests(
+			*previous,
+			manifest,
+			granted.value_or(fgpl::GrantDecision()))
 		: std::vector<std::string>();
+	if (publisherChanged) {
+		for (const auto &request : manifest.permissions) {
+			if (std::find(added.begin(), added.end(), request.id) == added.end()) {
+				added.push_back(request.id);
+			}
+		}
+	}
+	if (installed && !previous && !publisherChanged) {
+		for (const auto &request : manifest.permissions) {
+			added.push_back(request.id);
+		}
+		if (granted) {
+			const auto missingScopes = fgpl::NewRequests(
+				manifest,
+				manifest,
+				*granted);
+			for (const auto &request : missingScopes) {
+				if (std::find(added.begin(), added.end(), request) == added.end()) {
+					added.push_back(request);
+				}
+			}
+		}
+	}
 	box->setTitle((!installed || order < 0)
 		? tr::fresh_PluginInstallTitle()
 		: (order > 0)

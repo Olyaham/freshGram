@@ -653,7 +653,10 @@ void TestLocalPorts() {
 	}
 	const auto &ports = parsed.value().permissions.back().ports;
 	CHECK(ports.size() == 2 && ports[0] == std::pair(8080, 8080) && ports[1] == std::pair(9000, 9100));
-	const auto grants = MakeGrants(parsed.value(), { { "net.local" }, std::nullopt });
+	auto decision = GrantDecision();
+	decision.granted.insert("net.local");
+	decision.localPorts = ports;
+	const auto grants = MakeGrants(parsed.value(), decision);
 	CHECK(grants.permissions.contains("net.local") && grants.localPorts == ports);
 	CHECK(MakeGrants(parsed.value(), { {}, std::nullopt }).localPorts.empty());
 	CHECK(HostFeatures().contains("net.local"));
@@ -702,7 +705,11 @@ void TestFolderPermission() {
 			return;
 		}
 		const auto writable = (std::string(mode) == "write");
-		const auto chosen = MakeGrants(parsed.value(), { { "fs.folder" }, std::nullopt, "/some/dir" });
+		auto approved = GrantDecision();
+		approved.granted.insert("fs.folder");
+		approved.folder = "/some/dir";
+		approved.folderWritable = writable;
+		const auto chosen = MakeGrants(parsed.value(), approved);
 		CHECK(chosen.permissions.contains("fs.folder"));
 		CHECK(chosen.folder == "/some/dir" && chosen.folderWritable == writable);
 		const auto unset = MakeGrants(parsed.value(), { { "fs.folder" }, std::nullopt, "" });

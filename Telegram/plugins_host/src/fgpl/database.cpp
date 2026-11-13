@@ -1,4 +1,5 @@
 #include "fgpl/database.h"
+#include "fgpl/database_recovery.h"
 
 #include "fgpl/broker.h"
 
@@ -300,6 +301,20 @@ bool SqliteDatabase::open(SqlError &error) {
 		return false;
 	}
 	auto filesystemError = std::error_code();
+	if (database_internal::HasOrphanRecoveryFiles(_file, filesystemError)) {
+		error = {
+			api::error::kFailed,
+			"the database has orphaned recovery sidecars",
+		};
+		return false;
+	} else if (filesystemError) {
+		error = {
+			api::error::kFailed,
+			"cannot inspect database recovery files: "
+				+ filesystemError.message(),
+		};
+		return false;
+	}
 	std::filesystem::create_directories(_file.parent_path(), filesystemError);
 	for (auto attempt = 0; attempt != 2; ++attempt) {
 		const auto code = sqlite3_open_v2(
@@ -345,12 +360,22 @@ bool SqliteDatabase::open(SqlError &error) {
 		if (!damaged || attempt) {
 			return false;
 		}
-		std::filesystem::rename(
-			_file,
-			std::filesystem::path(_file) += ".corrupt",
-			filesystemError);
-		std::filesystem::remove(std::filesystem::path(_file) += "-wal", filesystemError);
-		std::filesystem::remove(std::filesystem::path(_file) += "-shm", filesystemError);
+		filesystemError.clear();
+		if (!database_internal::QuarantineDamagedDatabase(
+				_file,
+				[](const std::filesystem::path &from,
+						const std::filesystem::path &to,
+						std::error_code &error) {
+					std::filesystem::rename(from, to, error);
+				},
+				filesystemError)) {
+			error = {
+				api::error::kFailed,
+				"cannot preserve the damaged database and recovery files: "
+					+ filesystemError.message(),
+			};
+			return false;
+		}
 	}
 	return false;
 }

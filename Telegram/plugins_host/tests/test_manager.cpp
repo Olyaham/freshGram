@@ -276,7 +276,17 @@ void TestInstallPolicy() {
 	CHECK(!stranger.ok() && stranger.error().error == InstallError::PublisherChanged);
 	InstallOptions trust;
 	trust.acceptNewPublisher = true;
-	CHECK(manager.install(CounterArchive("com.example.policy", "1.2.0", 2), trust).ok());
+	CHECK(manager.grant("com.example.policy", "A", Everything()));
+	const auto changedPublisher = manager.install(
+		CounterArchive("com.example.policy", "1.2.0", 2),
+		trust);
+	const auto requestedAgain = std::vector<std::string>{
+		"messages.read",
+		"storage.private",
+	};
+	CHECK(changedPublisher.ok()
+		&& changedPublisher.value().newRequests == requestedAgain);
+	CHECK(!manager.grants("com.example.policy", "A").has_value());
 
 	InstallOptions loose;
 	loose.acceptUnsigned = true;
@@ -322,6 +332,206 @@ void TestInstallPolicy() {
 	manager.onLock();
 	const auto locked = manager.install(CounterArchive("com.example.later", "1.0.0"));
 	CHECK(!locked.ok() && locked.error().error == InstallError::Locked);
+#endif
+}
+
+void TestScopedGrantUpdate() {
+#ifdef FGPL_COUNTER_WASM
+	auto lab = Lab("fgpl-manager-scoped-grant");
+	auto manager = PluginManager(lab.config());
+	const auto id = std::string("com.example.scoped");
+	const auto key = Seed(1);
+	const auto archive = [&](
+			const std::string &pluginId,
+			const std::string &version,
+			cbor::Value ports,
+			const std::string &mode,
+			const std::string &chatScope) {
+		auto document = Document(pluginId, version, {});
+		Set(document, "permissions.required", cbor::Value::FromArray({
+			cbor::Value::FromMap({
+				{ "id", Text("net.local") },
+				{ "reason", Text("Talk to the local service.") },
+				{ "ports", cbor::Value::FromArray({ std::move(ports) }) },
+			}),
+			cbor::Value::FromMap({
+				{ "id", Text("fs.folder") },
+				{ "reason", Text("Use the selected folder.") },
+				{ "mode", Text(mode) },
+			}),
+			cbor::Value::FromMap({
+				{ "id", Text("messages.read") },
+				{ "reason", Text("Read messages in chats.") },
+				{ "scope", Text(chatScope) },
+			}),
+		}));
+		return Build(
+			document,
+			{ { "plugin.wasm", ReadFile(FGPL_COUNTER_WASM) } },
+			&key).archive;
+	};
+	CHECK(manager.install(archive(
+		"com.example.scoped",
+		"1.0.0",
+		Int(8080),
+		"read",
+		"selected")).ok());
+	const auto folder = lab.root / "approved-folder";
+	fs::create_directories(folder);
+	auto approved = GrantDecision();
+	approved.granted = { "net.local", "fs.folder", "messages.read" };
+	approved.localPorts = { { 8080, 8080 } };
+	approved.folder = os::PathToUtf8(fs::canonical(folder));
+	approved.chats = std::set<int64_t>{ 4242001 };
+	CHECK(manager.grant(id, "A", approved));
+	CHECK(manager.setEnabled(id, true));
+
+	const auto update = manager.install(archive(
+		"com.example.scoped",
+		"1.1.0",
+		Text("8080-65535"),
+		"write",
+		"all"));
+	const auto expandedRequests = std::vector<std::string>{
+		"net.local:ports",
+		"fs.folder:write",
+		"messages.read:all",
+	};
+	CHECK(update.ok() && update.value().newRequests == expandedRequests);
+	const auto noChatId = std::string("com.example.scoped-no-chat");
+	CHECK(manager.install(archive(
+		noChatId,
+		"1.0.0",
+		Int(8080),
+		"read",
+		"selected")).ok());
+	auto noChatApproval = GrantDecision();
+	noChatApproval.granted.insert("messages.read");
+	CHECK(manager.grant(noChatId, "A", noChatApproval));
+	const auto noChatUpdate = manager.install(archive(
+		noChatId,
+		"1.1.0",
+		Int(8080),
+		"read",
+		"all"));
+	CHECK(noChatUpdate.ok()
+		&& noChatUpdate.value().newRequests
+			== std::vector<std::string>{ "messages.read:all" });
+	const auto noChatGrant = manager.grants(noChatId, "A");
+	CHECK(noChatGrant.has_value()
+		&& !noChatGrant->granted.contains("messages.read"));
+	const auto updatedWithoutConsent = manager.grants(id, "A");
+	CHECK(updatedWithoutConsent.has_value());
+	if (updatedWithoutConsent) {
+		const auto effective = MakeGrants(
+			*manager.manifest(id),
+			*updatedWithoutConsent);
+		const auto onePort = std::vector<std::pair<int, int>>{ { 8080, 8080 } };
+		CHECK(effective.localPorts == onePort);
+		CHECK(!effective.folderWritable);
+		CHECK(updatedWithoutConsent->chats
+			&& updatedWithoutConsent->chats->size() == 1
+			&& updatedWithoutConsent->chats->contains(4242001));
+	}
+	auto staleDecision = approved;
+	staleDecision.localPorts = { { 8080, 65535 } };
+	staleDecision.folderWritable = true;
+	staleDecision.chats.reset();
+	CHECK(manager.grant(id, "A", staleDecision));
+	const auto retained = manager.grants(id, "A");
+	CHECK(retained.has_value());
+	if (retained) {
+		const auto effective = MakeGrants(*manager.manifest(id), *retained);
+		const auto onePort = std::vector<std::pair<int, int>>{ { 8080, 8080 } };
+		CHECK(effective.localPorts == onePort);
+		CHECK(!effective.folderWritable);
+		CHECK(retained->chats
+			&& retained->chats->size() == 1
+			&& retained->chats->contains(4242001));
+	}
+
+	approved.localPorts = { { 8080, 65535 } };
+	approved.folderWritable = true;
+	approved.chats.reset();
+	approved.approvedScopes = {
+		"net.local:ports",
+		"fs.folder:write",
+		"chats:all",
+	};
+	CHECK(manager.grant(id, "A", approved));
+	const auto reauthorized = manager.grants(id, "A");
+	CHECK(reauthorized.has_value());
+	if (reauthorized) {
+		const auto effective = MakeGrants(*manager.manifest(id), *reauthorized);
+		CHECK(effective.localPorts == approved.localPorts);
+		CHECK(effective.folderWritable);
+		CHECK(!reauthorized->chats);
+	}
+	manager.shutdown();
+	auto reopened = PluginManager(lab.config());
+	const auto persisted = reopened.grants(id, "A");
+	CHECK(persisted.has_value());
+	if (persisted) {
+		CHECK(persisted->localPorts == approved.localPorts);
+		CHECK(persisted->folderWritable);
+	}
+	const auto narrower = reopened.install(archive(
+		"com.example.scoped",
+		"1.2.0",
+		Int(8080),
+		"read",
+		"all"));
+	CHECK(narrower.ok() && narrower.value().newRequests.empty());
+	const auto downgraded = reopened.grants(id, "A");
+	CHECK(downgraded.has_value());
+	if (downgraded) {
+		const auto effective = MakeGrants(*reopened.manifest(id), *downgraded);
+		const auto onePort = std::vector<std::pair<int, int>>{ { 8080, 8080 } };
+		CHECK(effective.localPorts == onePort);
+		CHECK(!effective.folderWritable);
+	}
+	const auto started = reopened.startEnabled("A");
+	CHECK(started.started == 1);
+	CHECK(!reopened.list()[0].pendingUpdate);
+	InstallOptions allowDowngrade;
+	allowDowngrade.allowDowngrade = true;
+	const auto broadenedDowngrade = reopened.install(
+		archive(
+			"com.example.scoped",
+			"1.1.0",
+			Text("8080-65535"),
+			"write",
+			"all"),
+		allowDowngrade);
+	const auto widenedScopes = std::vector<std::string>{
+		"net.local:ports",
+		"fs.folder:write",
+	};
+	CHECK(broadenedDowngrade.ok()
+		&& broadenedDowngrade.value().newRequests == widenedScopes);
+	const auto afterDowngrade = reopened.grants(id, "A");
+	CHECK(afterDowngrade.has_value());
+	if (afterDowngrade) {
+		const auto effective = MakeGrants(
+			*reopened.manifest(id),
+			*afterDowngrade);
+		const auto onePort = std::vector<std::pair<int, int>>{ { 8080, 8080 } };
+		CHECK(effective.localPorts == onePort);
+		CHECK(!effective.folderWritable);
+		auto revoked = *afterDowngrade;
+		revoked.granted.erase("net.local");
+		CHECK(reopened.grant(id, "A", revoked));
+		const auto afterRevoke = reopened.grants(id, "A");
+		CHECK(afterRevoke.has_value());
+		if (afterRevoke) {
+			const auto withoutNetwork = MakeGrants(
+				*reopened.manifest(id),
+				*afterRevoke);
+			CHECK(!withoutNetwork.permissions.contains("net.local"));
+			CHECK(withoutNetwork.localPorts.empty());
+		}
+	}
+	reopened.shutdown();
 #endif
 }
 
@@ -859,6 +1069,19 @@ void TestQueueOverflowDropsTheOldest() {
 	CHECK(info.stats.dropped >= 20);
 	CHECK(info.stats.events <= 12);
 	CHECK(info.stats.events >= 5);
+}
+
+void TestQueueByteBudgetRejectsOversized() {
+	auto lab = Lab("fgpl-manager-byte-budget");
+	auto config = lab.config();
+	config.maxQueuedBytes = 1;
+	auto manager = PluginManager(config);
+	const auto id = std::string("com.example.byte-budget");
+	CHECK(manager.install(CounterArchive(id, "1.0.0")).ok());
+	Prepare(manager, id);
+	const auto report = manager.dispatch("A", Event());
+	CHECK(report.queued == 0 && report.skipped == 1 && report.dropped == 1);
+	CHECK(manager.list()[0].stats.dropped >= 1);
 }
 
 void TestLockIsPromptWhileBusy() {
@@ -2281,6 +2504,7 @@ int main(int argc, char **argv) {
 	};
 	run("life", TestLifecycleAndPersistence);
 	run("policy", TestInstallPolicy);
+	run("scoped-grant", TestScopedGrantUpdate);
 	run("update", TestUpdatesAndRollback);
 	run("crash", TestCrashLoopDisablesThePlugin);
 	run("lock", TestLockHiddenAndLogout);
@@ -2291,6 +2515,7 @@ int main(int argc, char **argv) {
 	run("order", TestDispatchDoesNotBlockAndKeepsOrder);
 	run("fair", TestSlowPluginDoesNotDelayOthers);
 	run("overflow", TestQueueOverflowDropsTheOldest);
+	run("byte-budget", TestQueueByteBudgetRejectsOversized);
 	run("busylock", TestLockIsPromptWhileBusy);
 	run("timers", TestTimersWakeThePlugin);
 	run("manual", TestManualStartOfLazyPlugin);

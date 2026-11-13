@@ -616,11 +616,29 @@ private:
 		} else {
 			_granted.erase(tokens[1].text);
 		}
-		if (!_manager.grant(_id, _options.account, { _granted, std::nullopt, _options.folder })) {
+		if (!_manager.grant(_id, _options.account, grantDecision())) {
 			return fail("the grant was refused");
 		}
 		settle();
 		return Result::Ok;
+	}
+
+	[[nodiscard]] GrantDecision grantDecision() const {
+		auto result = GrantDecision();
+		result.granted = _granted;
+		result.folder = _options.folder;
+		if (const auto manifest = _manager.manifest(_id)) {
+			for (const auto &request : manifest->permissions) {
+				if (!_granted.contains(request.id)) {
+					continue;
+				} else if (request.id == "net.local") {
+					result.localPorts = request.ports;
+				} else if (request.id == "fs.folder") {
+					result.folderWritable = (request.mode == "write");
+				}
+			}
+		}
+		return result;
 	}
 
 	[[nodiscard]] Result storage() {
@@ -903,8 +921,22 @@ int Run(const RunOptions &options) {
 		+ ", account " + options.account);
 	say("[run] granted: " + (granted.empty() ? std::string("nothing") : Joined(
 		std::vector<std::string>(granted.begin(), granted.end()), 0)));
+	auto decision = GrantDecision();
+	decision.granted = granted;
+	decision.folder = options.folder;
+	if (const auto parsed = manager.manifest(id)) {
+		for (const auto &request : parsed->permissions) {
+			if (!granted.contains(request.id)) {
+				continue;
+			} else if (request.id == "net.local") {
+				decision.localPorts = request.ports;
+			} else if (request.id == "fs.folder") {
+				decision.folderWritable = (request.mode == "write");
+			}
+		}
+	}
 	if (!manager.setEnabled(id, true)
-		|| !manager.grant(id, options.account, { granted, std::nullopt, options.folder })) {
+		|| !manager.grant(id, options.account, decision)) {
 		std::fprintf(stderr, "cannot enable the plugin\n");
 		manager.shutdown();
 		cleanup();

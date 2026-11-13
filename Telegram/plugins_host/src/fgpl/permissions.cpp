@@ -34,14 +34,20 @@ const auto kLowPermissions = std::set<std::string>{
 	"notifications", "messages.ids",
 };
 
-[[nodiscard]] bool PortsCovered(
+} // namespace
+
+bool PortsCovered(
 		const std::vector<std::pair<int, int>> &allowed,
 		const std::vector<std::pair<int, int>> &wanted) {
 	for (const auto &[low, high] : wanted) {
+		if (low < 1 || low > high || high > 65535) {
+			return false;
+		}
 		for (auto port = low; port <= high;) {
 			auto reach = port - 1;
 			for (const auto &[from, till] : allowed) {
-				if (from <= port && port <= till) {
+				if (from >= 1 && from <= till && till <= 65535
+					&& from <= port && port <= till) {
 					reach = std::max(reach, till);
 				}
 			}
@@ -54,7 +60,36 @@ const auto kLowPermissions = std::set<std::string>{
 	return true;
 }
 
-} // namespace
+std::vector<std::pair<int, int>> IntersectPorts(
+		const std::vector<std::pair<int, int>> &approved,
+		const std::vector<std::pair<int, int>> &requested) {
+	auto result = std::vector<std::pair<int, int>>();
+	for (const auto &[low, high] : requested) {
+		if (low < 1 || low > high || high > 65535) {
+			continue;
+		}
+		for (const auto &[from, till] : approved) {
+			if (from < 1 || from > till || till > 65535) {
+				continue;
+			}
+			const auto first = std::max(low, from);
+			const auto last = std::min(high, till);
+			if (first <= last) {
+				result.emplace_back(first, last);
+			}
+		}
+	}
+	std::sort(result.begin(), result.end());
+	auto merged = std::vector<std::pair<int, int>>();
+	for (const auto &[low, high] : result) {
+		if (!merged.empty() && low <= merged.back().second + 1) {
+			merged.back().second = std::max(merged.back().second, high);
+		} else {
+			merged.emplace_back(low, high);
+		}
+	}
+	return merged;
+}
 
 Danger PermissionDanger(const std::string &id, const std::string &scope) {
 	if (kHighPermissions.contains(id)
@@ -76,15 +111,24 @@ Grants MakeGrants(const Manifest &manifest, const GrantDecision &decision) {
 			continue;
 		} else if (request.scope == "selected" && !decision.chats) {
 			continue;
-		} else if (request.id == "fs.folder" && decision.folder.empty()) {
-			continue;
 		}
-		grants.permissions.insert(request.id);
-		if (request.id == "net.local") {
-			grants.localPorts = request.ports;
-		} else if (request.id == "fs.folder") {
+		if (request.id == "fs.folder") {
+			if (decision.folder.empty()) {
+				continue;
+			}
+			grants.permissions.insert(request.id);
 			grants.folder = decision.folder;
-			grants.folderWritable = (request.mode == "write");
+			grants.folderWritable = decision.folderWritable
+				&& (request.mode == "write");
+		} else if (request.id == "net.local") {
+			auto ports = IntersectPorts(decision.localPorts, request.ports);
+			if (ports.empty()) {
+				continue;
+			}
+			grants.permissions.insert(request.id);
+			grants.localPorts = std::move(ports);
+		} else {
+			grants.permissions.insert(request.id);
 		}
 	}
 	return grants;
@@ -199,6 +243,32 @@ std::vector<std::string> NewRequests(
 		if (request.id == "net.local"
 			&& !PortsCovered(old->ports, request.ports)) {
 			result.push_back("net.local:ports");
+		}
+	}
+	return result;
+}
+
+std::vector<std::string> NewRequests(
+		const Manifest &previous,
+		const Manifest &next,
+		const GrantDecision &approved) {
+	auto result = NewRequests(previous, next);
+	const auto add = [&](const std::string &id) {
+		if (std::find(result.begin(), result.end(), id) == result.end()) {
+			result.push_back(id);
+		}
+	};
+	for (const auto &request : next.permissions) {
+		if (!approved.granted.contains(request.id)) {
+			continue;
+		}
+		if (request.id == "net.local"
+			&& !PortsCovered(approved.localPorts, request.ports)) {
+			add("net.local:ports");
+		} else if (request.id == "fs.folder"
+			&& request.mode == "write"
+			&& !approved.folderWritable) {
+			add("fs.folder:write");
 		}
 	}
 	return result;

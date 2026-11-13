@@ -4,6 +4,7 @@
 #include "fgpl/broker.h"
 #include "fgpl/cached_load.h"
 #include "fgpl/database.h"
+#include "fgpl/event_queue.h"
 #include "fgpl/file_storage.h"
 #include "fgpl/host_client.h"
 #include "fgpl/manifest.h"
@@ -22,6 +23,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace fgpl {
@@ -337,6 +339,8 @@ struct StoredGrant {
 	std::map<std::string, std::set<int64_t>> chats;
 	std::optional<std::set<int64_t>> unclaimedChats;
 	std::string folder;
+	std::vector<std::pair<int, int>> localPorts;
+	bool folderWritable = false;
 
 	[[nodiscard]] std::optional<std::set<int64_t>> chatsOf(
 		const std::string &account) const;
@@ -525,7 +529,9 @@ private:
 		std::string current;
 		std::string previous;
 		bool pendingUpdate = false;
+		bool pendingPublisherChange = false;
 		std::string publisher;
+		std::string previousPublisher;
 		std::string archiveHash;
 		std::string previousArchiveHash;
 		std::string disabledReason;
@@ -750,7 +756,10 @@ private:
 	[[nodiscard]] bool advanceIncoming(
 		OutgoingChain &chain,
 		std::chrono::steady_clock::time_point now);
-	bool enqueue(Instance &instance, Record &record, const cbor::Value &event);
+	QueueInsertResult enqueue(
+		Instance &instance,
+		Record &record,
+		cbor::Value event);
 	[[nodiscard]] bool mayRun() const;
 
 	[[nodiscard]] Result<LoadRequest, std::string> buildRequest(

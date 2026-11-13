@@ -5,15 +5,17 @@
 #include "fgpl/net_policy.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
-#include <tuple>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -2848,6 +2850,74 @@ void TestEvents() {
 	return request;
 }
 
+class SelfDestructTransport final : public Transport {
+public:
+	Result<FetchResponse, FetchError> fetch(const FetchRequest &) override;
+	Result<int64_t, FetchError> open(
+			const NetOwner &,
+			const SocketRequest &) override;
+	void close(int64_t) override;
+	[[nodiscard]] bool waitClosed();
+
+private:
+	std::mutex _mutex;
+	std::condition_variable _wake;
+	bool _closed = false;
+
+};
+
+Result<FetchResponse, FetchError> SelfDestructTransport::fetch(
+		const FetchRequest &) {
+	return FetchError{ "unused", "unused" };
+}
+
+Result<int64_t, FetchError> SelfDestructTransport::open(
+		const NetOwner &,
+		const SocketRequest &) {
+	return int64_t(1);
+}
+
+void SelfDestructTransport::close(int64_t) {
+	{
+		const auto lock = std::scoped_lock(_mutex);
+		_closed = true;
+	}
+	_wake.notify_all();
+}
+
+bool SelfDestructTransport::waitClosed() {
+	auto lock = std::unique_lock(_mutex);
+	return _wake.wait_for(
+		lock,
+		std::chrono::seconds(2),
+		[&] { return _closed; });
+}
+
+void TestSocketWorkerSelfDestruction() {
+	for (auto i = 0; i != 32; ++i) {
+		auto transport = std::make_shared<SelfDestructTransport>();
+		auto grants = Grants();
+		grants.pluginId = "com.example.socket-lifetime";
+		grants.account = "acc";
+		grants.permissions.insert("net.tcp");
+		auto services = BrokerServices();
+		services.transport = transport.get();
+		services.keepAlive = transport;
+		services.post = [](std::function<void()>) {};
+		services.after = [](int64_t, std::function<void()>) {};
+		services.complete = [](int64_t, cbor::Value) {};
+		auto broker = std::make_shared<Broker>(grants, services);
+		const auto weak = std::weak_ptr<Broker>(broker);
+		CHECK(IsOk(broker->call(Awaited("net.tcp.connect", {
+			{ "host", Text("8.8.8.8") },
+			{ "port", Int(443) },
+		}))));
+		broker.reset();
+		CHECK(transport->waitClosed());
+		CHECK(weak.expired());
+	}
+}
+
 void RunQueued(std::vector<std::function<void()>> &queued) {
 	for (auto i = size_t(0); i != queued.size(); ++i) {
 		const auto work = queued[i];
@@ -3736,6 +3806,7 @@ int main() {
 	TestImageCalls();
 	TestToastActions();
 	TestAwaitableCalls();
+	TestSocketWorkerSelfDestruction();
 	TestPoolShare();
 	TestRateLimits();
 	TestClosedBrokerDropsAwaitedWork();
