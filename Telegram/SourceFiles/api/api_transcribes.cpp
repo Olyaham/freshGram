@@ -13,6 +13,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ayu/ayu_settings.h"
 #include "ayu/features/plugins/plugins_transcribe.h"
 #include "ayu/features/recognition/local_transcribe.h"
+#include "ayu/features/recognition/transcription_backend.h"
+#include "crl/crl_on_main.h"
 #include "ui/toast/toast.h"
 #include "api/api_text_entities.h"
 #include "data/data_channel.h"
@@ -33,6 +35,20 @@ namespace Api {
 Transcribes::Transcribes(not_null<ApiWrap*> api)
 : _session(&api->session())
 , _api(&api->instance()) {
+	crl::on_main(_session, [=] {
+		_session->data().itemRemoved() | rpl::on_next([=](
+				not_null<const HistoryItem*> item) {
+			AyuRecognition::CancelBackendTranscription(item);
+			const auto i = _map.find(item->fullId());
+			if (i != _map.end()) {
+				_map.erase(i);
+			}
+		}, _lifetime);
+	});
+}
+
+Transcribes::~Transcribes() {
+	AyuRecognition::CancelBackendTranscriptions(_session);
 }
 
 bool Transcribes::isRated(not_null<HistoryItem*> item) const {
@@ -121,7 +137,17 @@ void Transcribes::toggle(not_null<HistoryItem*> item) {
 	if (i == _map.end()) {
 		load(item);
 		_session->data().requestItemResize(item);
+	} else if (i->second.failed && i->second.backend) {
+		_map.erase(i);
+		load(item);
+		_session->data().requestItemResize(item);
 	} else if (!i->second.requestId) {
+		if (i->second.pending && i->second.backend) {
+			AyuRecognition::CancelBackendTranscription(item);
+			_map.erase(i);
+			_session->data().requestItemResize(item);
+			return;
+		}
 		i->second.shown = !i->second.shown;
 		if (i->second.roundview) {
 			_session->data().requestItemViewRefresh(item);
@@ -184,7 +210,7 @@ void Transcribes::apply(const MTPDupdateTranscribedAudio &update) {
 	}
 }
 
-void Transcribes::loadLocal(not_null<HistoryItem*> item) {
+void Transcribes::loadLocal(not_null<HistoryItem*> item, bool plugin) {
 	const auto id = item->fullId();
 	auto &entry = _map.emplace(id).first->second;
 	entry.requestId = 0;
@@ -242,23 +268,97 @@ void Transcribes::loadLocal(not_null<HistoryItem*> item) {
 			_session->data().requestItemResize(item);
 		}
 	};
-	const auto &settings = AyuSettings::getInstance();
-	if (settings.transcriptionProvider() == TranscriptionProvider::Plugin) {
+	if (plugin) {
 		FreshPlugins::TranscribeByPlugin(
 			item,
-			settings.transcriptionPlugin(),
+			AyuSettings::getInstance().transcriptionPlugin(),
 			finish);
 	} else {
 		FreshRecognition::TranscribeLocally(item, finish);
 	}
 }
 
+void Transcribes::loadBackend(
+		not_null<HistoryItem*> item,
+		AyuRecognition::EngineProvider engine) {
+	const auto id = item->fullId();
+	auto &entry = _map.emplace(id).first->second;
+	entry.requestId = 0;
+	entry.shown = true;
+	entry.failed = false;
+	entry.toolong = false;
+	entry.pending = true;
+	entry.local = true;
+	entry.backend = true;
+	entry.result = QString();
+	entry.backendDetails = QString();
+	if (const auto media = item->media()) {
+		if (const auto document = media->document()) {
+			if (document->isVideoMessage()) {
+				entry.roundview = true;
+				document->owner().requestItemViewRefresh(item);
+			}
+		}
+	}
+	AyuRecognition::TranscribeWithBackend(item, engine, [=](
+			AyuRecognition::LocalTranscript transcript) {
+		using Status = AyuRecognition::LocalTranscribeStatus;
+		const auto i = _map.find(id);
+		if (i == _map.end()) {
+			return;
+		}
+		auto &entry = i->second;
+		entry.pending = false;
+		if (transcript.status == Status::Done) {
+			entry.backendDetails = transcript.details;
+			entry.result = transcript.text.isEmpty()
+				? tr::fresh_TranscribeNoSpeech(tr::now)
+				: transcript.text;
+		} else if (transcript.status == Status::NoModel) {
+			_map.erase(i);
+			Ui::Toast::Show(tr::fresh_TranscribeNoModel(tr::now));
+		} else {
+			entry.failed = true;
+			if (!transcript.error.isEmpty()) {
+				LOG(("Transcribe Error: %1").arg(transcript.error));
+				Ui::Toast::Show(tr::fresh_TranscribeFailed(
+					tr::now,
+					lt_error,
+					transcript.error));
+			}
+		}
+		if (const auto item = _session->data().message(id)) {
+			if (const auto media = item->media()) {
+				if (const auto document = media->document()) {
+					if (document->isVideoMessage()) {
+						_session->data().requestItemViewRefresh(item);
+					}
+				}
+			}
+			_session->data().requestItemResize(item);
+		}
+	});
+}
+
 void Transcribes::load(not_null<HistoryItem*> item) {
-	if (!item->isHistoryEntry() || item->isLocal()) {
+	if (!item->isHistoryEntry()) {
 		return;
 	}
-	if (FreshRecognition::LocalTranscriptionEnabled()) {
-		loadLocal(item);
+	const auto route = AyuRecognition::ResolveTranscription(item);
+	switch (route.destination) {
+	case AyuRecognition::BackendDestination::Plugin:
+		loadLocal(item, true);
+		return;
+	case AyuRecognition::BackendDestination::StaticLocal:
+		loadLocal(item, false);
+		return;
+	case AyuRecognition::BackendDestination::Engine:
+		loadBackend(item, route.engine);
+		return;
+	case AyuRecognition::BackendDestination::Server:
+		break;
+	}
+	if (item->isLocal()) {
 		return;
 	}
 	const auto toggleRound = [](not_null<HistoryItem*> item, Entry &entry) {

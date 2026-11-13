@@ -19,11 +19,15 @@
 #include "ayu/data/kept_dialogs.h"
 #include "ayu/data/fresh_database_backup.h"
 #include "ayu/features/recognition/text_translation.h"
+#include "ayu/features/recognition/transcription_secrets.h"
 #include "ayu/features/streamer_mode/streamer_mode.h"
 #include "ayu/ui/ayu_logo.h"
 #include "core/application.h"
 #include "features/filters/filters_cache_controller.h"
 #include "features/translator/ayu_translator.h"
+#include "data/data_session.h"
+#include "history/history_item.h"
+#include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
 #include "platform/platform_translate_provider.h"
@@ -65,6 +69,21 @@ std::filesystem::path getSettingsPath() {
 void repaintApp() {
 	for (QWidget *widget : QApplication::allWidgets()) {
 		widget->update();
+	}
+}
+
+void resizeVisibleHistoryViews() {
+	const auto &domain = Core::App().domain();
+	if (!domain.started()) {
+		return;
+	}
+	for (const auto &entry : domain.accounts()) {
+		const auto &account = entry.account;
+		if (!account->sessionExists()) {
+			continue;
+		}
+		account->session().data().requestViewsResize(
+			[](not_null<const HistoryItem*>) { return true; });
 	}
 }
 
@@ -722,7 +741,10 @@ void AyuSettings::validate() {
 	validateEnum(_showAddFilterInContextMenu, defaults._showAddFilterInContextMenu);
 
 	validateEnum(_translationProvider, defaults._translationProvider, 5);
-	validateEnum(_transcriptionProvider, defaults._transcriptionProvider, 2);
+	validateEnum(_transcriptionProvider, defaults._transcriptionProvider, 7);
+	validateEnum(_transcriptionProviderChats, defaults._transcriptionProviderChats, 7);
+	validateEnum(_transcriptionProviderSecret, defaults._transcriptionProviderSecret, 7);
+	validateEnum(_transcriptionProviderPersonal, defaults._transcriptionProviderPersonal, 7);
 	if (((_translationProvider.current() == TranslationProvider::Native)
 			&& !Platform::IsTranslateProviderAvailable())
 		|| ((_translationProvider.current() == TranslationProvider::Local)
@@ -1002,6 +1024,148 @@ void AyuSettings::setWhisperModel(const QString &val) {
 	save();
 }
 
+void AyuSettings::setTranscriptionGroqKey(const QString &val) {
+	if (transcriptionGroqKey() == val
+		&& (!val.isEmpty() || _transcriptionGroqSealed.isEmpty())) {
+		return;
+	}
+	_transcriptionGroqSealed.clear();
+	_transcriptionGroqKey = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionGeminiKey(const QString &val) {
+	if (transcriptionGeminiKey() == val
+		&& (!val.isEmpty() || _transcriptionGeminiSealed.isEmpty())) {
+		return;
+	}
+	_transcriptionGeminiSealed.clear();
+	_transcriptionGeminiKey = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionCustomKey(const QString &val) {
+	if (transcriptionCustomKey() == val
+		&& (!val.isEmpty() || _transcriptionCustomSealed.isEmpty())) {
+		return;
+	}
+	_transcriptionCustomSealed.clear();
+	_transcriptionCustomKey = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionGroqModel(const QString &val) {
+	if (_transcriptionGroqModel.current() == val) return;
+	_transcriptionGroqModel = val;
+	save();
+}
+
+const QString &AyuSettings::transcriptionGroqKey() const {
+	if (_transcriptionGroqKey.current().isEmpty()
+		&& !_transcriptionGroqSealed.isEmpty()) {
+		_transcriptionGroqKey = AyuRecognition::OpenTranscriptionSecret(
+			_transcriptionGroqSealed,
+			"freshgram/asr/groq-key/v1");
+	}
+	return _transcriptionGroqKey.current();
+}
+
+const QString &AyuSettings::transcriptionGeminiKey() const {
+	if (_transcriptionGeminiKey.current().isEmpty()
+		&& !_transcriptionGeminiSealed.isEmpty()) {
+		_transcriptionGeminiKey = AyuRecognition::OpenTranscriptionSecret(
+			_transcriptionGeminiSealed,
+			"freshgram/asr/gemini-key/v1");
+	}
+	return _transcriptionGeminiKey.current();
+}
+
+const QString &AyuSettings::transcriptionCustomKey() const {
+	if (_transcriptionCustomKey.current().isEmpty()
+		&& !_transcriptionCustomSealed.isEmpty()) {
+		_transcriptionCustomKey = AyuRecognition::OpenTranscriptionSecret(
+			_transcriptionCustomSealed,
+			"freshgram/asr/custom-key/v1");
+	}
+	return _transcriptionCustomKey.current();
+}
+
+void AyuSettings::setTranscriptionGeminiModel(const QString &val) {
+	if (_transcriptionGeminiModel.current() == val) return;
+	_transcriptionGeminiModel = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionCustomBase(const QString &val) {
+	if (_transcriptionCustomBase.current() == val) return;
+	_transcriptionCustomBase = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionCustomModel(const QString &val) {
+	if (_transcriptionCustomModel.current() == val) return;
+	_transcriptionCustomModel = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionLanguage(const QString &val) {
+	if (_transcriptionLanguage.current() == val) return;
+	_transcriptionLanguage = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionPrompt(const QString &val) {
+	if (_transcriptionPrompt.current() == val) return;
+	_transcriptionPrompt = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionEnginePath(const QString &val) {
+	if (_transcriptionEnginePath.current() == val) return;
+	_transcriptionEnginePath = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionLocalEnginePath(const QString &val) {
+	if (_transcriptionLocalEnginePath.current() == val) return;
+	_transcriptionLocalEnginePath = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionLocalUseGpu(bool val) {
+	if (_transcriptionLocalUseGpu.current() == val) return;
+	_transcriptionLocalUseGpu = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionShadowProvider(int val) {
+	if (val != 0 && val != int(TranscriptionProvider::Groq)
+		&& val != int(TranscriptionProvider::Gemini)
+		&& val != int(TranscriptionProvider::Custom)) {
+		return;
+	}
+	if (_transcriptionShadowProvider.current() == val) return;
+	_transcriptionShadowProvider = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionCleanupProvider(int val) {
+	if (val != 0 && val != int(TranscriptionProvider::Groq)
+		&& val != int(TranscriptionProvider::Gemini)
+		&& val != int(TranscriptionProvider::Custom)) {
+		return;
+	}
+	if (_transcriptionCleanupProvider.current() == val) return;
+	_transcriptionCleanupProvider = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionCleanupModel(const QString &val) {
+	if (_transcriptionCleanupModel.current() == val) return;
+	_transcriptionCleanupModel = val;
+	save();
+}
+
 void AyuSettings::setOcrLanguages(const QString &val) {
 	if (_ocrLanguages.current() == val) return;
 	_ocrLanguages = val;
@@ -1092,6 +1256,12 @@ void AyuSettings::setLocalPremium(bool val) {
 	save();
 }
 
+void AyuSettings::setFramelessWindow(bool val) {
+	if (_framelessWindow.current() == val) return;
+	_framelessWindow = val;
+	save();
+}
+
 void AyuSettings::setShowChannelReactions(bool val) {
 	if (_showChannelReactions.current() == val) return;
 	_showChannelReactions = val;
@@ -1107,6 +1277,20 @@ void AyuSettings::setShowGroupReactions(bool val) {
 void AyuSettings::setShowPrivateChatReactions(bool val) {
 	if (_showPrivateChatReactions.current() == val) return;
 	_showPrivateChatReactions = val;
+	save();
+}
+
+void AyuSettings::setShowChosenReactionMark(bool val) {
+	if (_showChosenReactionMark.current() == val) return;
+	_showChosenReactionMark = val;
+	resizeVisibleHistoryViews();
+	save();
+}
+
+void AyuSettings::setShowServiceTimeBadge(bool val) {
+	if (_showServiceTimeBadge.current() == val) return;
+	_showServiceTimeBadge = val;
+	resizeVisibleHistoryViews();
 	save();
 }
 
@@ -1794,6 +1978,24 @@ void AyuSettings::setTranscriptionProvider(TranscriptionProvider val) {
 	save();
 }
 
+void AyuSettings::setTranscriptionProviderChats(TranscriptionProvider val) {
+	if (_transcriptionProviderChats.current() == val) return;
+	_transcriptionProviderChats = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionProviderSecret(TranscriptionProvider val) {
+	if (_transcriptionProviderSecret.current() == val) return;
+	_transcriptionProviderSecret = val;
+	save();
+}
+
+void AyuSettings::setTranscriptionProviderPersonal(TranscriptionProvider val) {
+	if (_transcriptionProviderPersonal.current() == val) return;
+	_transcriptionProviderPersonal = val;
+	save();
+}
+
 void AyuSettings::setTranslationProvider(TranslationProvider val) {
 	if (((val == TranslationProvider::Native)
 			&& !Platform::IsTranslateProviderAvailable())
@@ -2019,6 +2221,21 @@ void to_json(nlohmann::json &j, const AyuSettings &s) {
 		{"iconSet", s._iconSet.current()},
 		{"designStyle", s._designStyle.current()},
 		{"whisperModel", s._whisperModel.current()},
+		{"transcriptionGroqKey", AyuRecognition::SealTranscriptionSecret(s._transcriptionGroqKey.current(), s._transcriptionGroqSealed, "freshgram/asr/groq-key/v1")},
+		{"transcriptionGeminiKey", AyuRecognition::SealTranscriptionSecret(s._transcriptionGeminiKey.current(), s._transcriptionGeminiSealed, "freshgram/asr/gemini-key/v1")},
+		{"transcriptionCustomKey", AyuRecognition::SealTranscriptionSecret(s._transcriptionCustomKey.current(), s._transcriptionCustomSealed, "freshgram/asr/custom-key/v1")},
+		{"transcriptionGroqModel", s._transcriptionGroqModel.current()},
+		{"transcriptionGeminiModel", s._transcriptionGeminiModel.current()},
+		{"transcriptionCustomBase", s._transcriptionCustomBase.current()},
+		{"transcriptionCustomModel", s._transcriptionCustomModel.current()},
+		{"transcriptionLanguage", s._transcriptionLanguage.current()},
+		{"transcriptionPrompt", s._transcriptionPrompt.current()},
+		{"transcriptionEnginePath", s._transcriptionEnginePath.current()},
+		{"transcriptionLocalEnginePath", s._transcriptionLocalEnginePath.current()},
+		{"transcriptionLocalUseGpu", s._transcriptionLocalUseGpu.current()},
+		{"transcriptionShadowProvider", s._transcriptionShadowProvider.current()},
+		{"transcriptionCleanupProvider", s._transcriptionCleanupProvider.current()},
+		{"transcriptionCleanupModel", s._transcriptionCleanupModel.current()},
 		{"ocrLanguages", s._ocrLanguages.current()},
 		{"maxEditRevisions", s._maxEditRevisions.current()},
 		{"deletedRestoreLimit", s._deletedRestoreLimit.current()},
@@ -2032,9 +2249,12 @@ void to_json(nlohmann::json &j, const AyuSettings &s) {
 		{"reactionBackgroundOpacity", s._reactionBackgroundOpacity.current()},
 		{"disableNotificationsDelay", s._disableNotificationsDelay.current()},
 		{"localPremium", s._localPremium.current()},
+		{"framelessWindow", s._framelessWindow.current()},
 		{"showChannelReactions", s._showChannelReactions.current()},
 		{"showGroupReactions", s._showGroupReactions.current()},
 		{"showPrivateChatReactions", s._showPrivateChatReactions.current()},
+		{"showChosenReactionMark", s._showChosenReactionMark.current()},
+		{"showServiceTimeBadge", s._showServiceTimeBadge.current()},
 		{"appIcon", s._appIcon.current()},
 		{"simpleQuotesAndReplies", s._simpleQuotesAndReplies.current()},
 		{"hideFastShare", s._hideFastShare.current()},
@@ -2143,6 +2363,9 @@ void to_json(nlohmann::json &j, const AyuSettings &s) {
 		{"roundConfirmation", s._roundConfirmation.current()},
 		{"translationProvider", s._translationProvider.current()},
 		{"transcriptionProvider", s._transcriptionProvider.current()},
+		{"transcriptionProviderChats", s._transcriptionProviderChats.current()},
+		{"transcriptionProviderSecret", s._transcriptionProviderSecret.current()},
+		{"transcriptionProviderPersonal", s._transcriptionProviderPersonal.current()},
 		{"adaptiveCoverColor", s._adaptiveCoverColor.current()},
 		{"improveLinkPreviews", s._improveLinkPreviews.current()},
 		{"crashReporting", s._crashReporting.current()},
@@ -2214,6 +2437,31 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 	s._materialBubbles = j.value("materialBubbles", defaults._materialBubbles.current());
 	s._designStyle = j.value("designStyle", defaults._designStyle.current());
 	s._whisperModel = j.value("whisperModel", defaults._whisperModel.current());
+	s._transcriptionGroqSealed = j.value("transcriptionGroqKey", QString());
+	s._transcriptionGeminiSealed = j.value("transcriptionGeminiKey", QString());
+	s._transcriptionCustomSealed = j.value("transcriptionCustomKey", QString());
+	s._transcriptionGroqKey = QString();
+	s._transcriptionGeminiKey = QString();
+	s._transcriptionCustomKey = QString();
+	s._transcriptionGroqModel = j.value("transcriptionGroqModel", defaults._transcriptionGroqModel.current());
+	s._transcriptionGeminiModel = j.value("transcriptionGeminiModel", defaults._transcriptionGeminiModel.current());
+	s._transcriptionCustomBase = j.value("transcriptionCustomBase", defaults._transcriptionCustomBase.current());
+	s._transcriptionCustomModel = j.value("transcriptionCustomModel", defaults._transcriptionCustomModel.current());
+	s._transcriptionLanguage = j.value("transcriptionLanguage", defaults._transcriptionLanguage.current());
+	s._transcriptionPrompt = j.value("transcriptionPrompt", defaults._transcriptionPrompt.current());
+	s._transcriptionEnginePath = j.value("transcriptionEnginePath", defaults._transcriptionEnginePath.current());
+	s._transcriptionLocalEnginePath = j.value("transcriptionLocalEnginePath", defaults._transcriptionLocalEnginePath.current());
+	s._transcriptionLocalUseGpu = j.value("transcriptionLocalUseGpu", defaults._transcriptionLocalUseGpu.current());
+	const auto pipelineProvider = [](int value) {
+		return (value == int(TranscriptionProvider::Groq)
+			|| value == int(TranscriptionProvider::Gemini)
+			|| value == int(TranscriptionProvider::Custom)) ? value : 0;
+	};
+	s._transcriptionShadowProvider = pipelineProvider(
+		j.value("transcriptionShadowProvider", 0));
+	s._transcriptionCleanupProvider = pipelineProvider(
+		j.value("transcriptionCleanupProvider", 0));
+	s._transcriptionCleanupModel = j.value("transcriptionCleanupModel", defaults._transcriptionCleanupModel.current());
 	s._ocrLanguages = j.value("ocrLanguages", defaults._ocrLanguages.current());
 	s._iconSet = j.contains("iconSet")
 		? j.value("iconSet", defaults._iconSet.current())
@@ -2232,9 +2480,12 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 	s._reactionBackgroundOpacity = j.value("reactionBackgroundOpacity", defaults._reactionBackgroundOpacity.current());
 	s._disableNotificationsDelay = j.value("disableNotificationsDelay", defaults._disableNotificationsDelay.current());
 	s._localPremium = j.value("localPremium", defaults._localPremium.current());
+	s._framelessWindow = j.value("framelessWindow", defaults._framelessWindow.current());
 	s._showChannelReactions = j.value("showChannelReactions", defaults._showChannelReactions.current());
 	s._showGroupReactions = j.value("showGroupReactions", defaults._showGroupReactions.current());
 	s._showPrivateChatReactions = j.value("showPrivateChatReactions", defaults._showPrivateChatReactions.current());
+	s._showChosenReactionMark = j.value("showChosenReactionMark", defaults._showChosenReactionMark.current());
+	s._showServiceTimeBadge = j.value("showServiceTimeBadge", defaults._showServiceTimeBadge.current());
 	s._appIcon = j.value("appIcon", defaults._appIcon.current());
 	s._simpleQuotesAndReplies = j.value("simpleQuotesAndReplies", defaults._simpleQuotesAndReplies.current());
 	s._hideFastShare = j.value("hideFastShare", defaults._hideFastShare.current());
@@ -2343,6 +2594,9 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 	s._roundConfirmation = j.value("roundConfirmation", defaults._roundConfirmation.current());
 	s._translationProvider = j.value("translationProvider", defaults._translationProvider.current());
 	s._transcriptionProvider = j.value("transcriptionProvider", defaults._transcriptionProvider.current());
+	s._transcriptionProviderChats = j.value("transcriptionProviderChats", defaults._transcriptionProviderChats.current());
+	s._transcriptionProviderSecret = j.value("transcriptionProviderSecret", defaults._transcriptionProviderSecret.current());
+	s._transcriptionProviderPersonal = j.value("transcriptionProviderPersonal", defaults._transcriptionProviderPersonal.current());
 	s._adaptiveCoverColor = j.value("adaptiveCoverColor", defaults._adaptiveCoverColor.current());
 	s._improveLinkPreviews = j.value("improveLinkPreviews", defaults._improveLinkPreviews.current());
 	s._crashReporting = j.value("crashReporting", defaults._crashReporting.current());

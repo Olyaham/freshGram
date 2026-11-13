@@ -33,6 +33,7 @@ include(cmake/lib_tgcalls.cmake)
 include(cmake/lib_whisper.cmake)
 include(cmake/lib_tesseract.cmake)
 include(cmake/lib_translate_local.cmake)
+include(cmake/voice_asr.cmake)
 include(cmake/lib_prisma.cmake)
 include(cmake/lib_fido2.cmake)
 include(cmake/lib_zxcvbn.cmake)
@@ -225,6 +226,14 @@ set(ayugram_files
         ayu/features/recognition/recognition_audio.h
         ayu/features/recognition/recognition_models.cpp
         ayu/features/recognition/recognition_models.h
+        ayu/features/recognition/transcription_backend.cpp
+        ayu/features/recognition/transcription_backend.h
+        ayu/features/recognition/transcription_config.cpp
+        ayu/features/recognition/transcription_config.h
+        ayu/features/recognition/transcription_secrets.cpp
+        ayu/features/recognition/transcription_secrets.h
+        ayu/features/recognition/voice_asr_engine.cpp
+        ayu/features/recognition/voice_asr_engine.h
         ayu/features/recognition/speech_recognition.cpp
         ayu/features/recognition/text_recognition.cpp
         ayu/features/recognition/text_recognition.h
@@ -3272,6 +3281,7 @@ target_sources(Telegram PRIVATE ${entitlement_sources})
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR}/Telegram PREFIX Resources FILES ${entitlement_sources})
 
 target_include_directories(Telegram PRIVATE ${src_loc})
+target_include_directories(Telegram PRIVATE ${third_party_loc}/voice-asr/include)
 
 # The database report reads the page usage of every table from dbstat.
 set_source_files_properties(
@@ -3492,6 +3502,11 @@ if (LINUX AND DESKTOP_APP_USE_PACKAGED)
     configure_file("../lib/xdg/io.github.snowy_fluffy.freshgram.metainfo.xml" "${CMAKE_CURRENT_BINARY_DIR}/io.github.snowy_fluffy.freshgram.metainfo.xml" @ONLY)
     generate_appstream_changelog(Telegram "${CMAKE_SOURCE_DIR}/changelog.txt" "${CMAKE_CURRENT_BINARY_DIR}/io.github.snowy_fluffy.freshgram.metainfo.xml")
     install(TARGETS Telegram RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" BUNDLE DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    if (FRESHGRAM_BUNDLE_CLOUD_ASR)
+        install(DIRECTORY "$<TARGET_FILE_DIR:Telegram>/voice-asr/cloud/"
+            DESTINATION "${CMAKE_INSTALL_BINDIR}/voice-asr/cloud"
+            OPTIONAL)
+    endif()
     install(FILES "Resources/art/icon16.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/16x16/apps" RENAME "io.github.snowy_fluffy.freshgram.png")
     install(FILES "Resources/art/icon16@2x.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/16x16@2/apps" RENAME "io.github.snowy_fluffy.freshgram.png")
     install(FILES "Resources/art/icon32.png" DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/32x32/apps" RENAME "io.github.snowy_fluffy.freshgram.png")

@@ -12,6 +12,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 class ApiWrap;
 
+namespace AyuRecognition {
+enum class EngineProvider;
+} // namespace AyuRecognition
+
 namespace Main {
 class Session;
 } // namespace Main
@@ -30,15 +34,18 @@ struct SummaryEntry {
 class Transcribes final {
 public:
 	explicit Transcribes(not_null<ApiWrap*> api);
+	~Transcribes();
 
 	struct Entry {
 		QString result;
+		QString backendDetails;
 		bool shown = false;
 		bool failed = false;
 		bool toolong = false;
 		bool pending = false;
 		bool roundview = false;
 		bool local = false;
+		bool backend = false;
 		mtpRequestId requestId = 0;
 	};
 
@@ -63,7 +70,10 @@ public:
 
 private:
 	void load(not_null<HistoryItem*> item);
-	void loadLocal(not_null<HistoryItem*> item);
+	void loadLocal(not_null<HistoryItem*> item, bool plugin);
+	void loadBackend(
+		not_null<HistoryItem*> item,
+		AyuRecognition::EngineProvider engine);
 	void summarize(not_null<HistoryItem*> item);
 
 	const not_null<Main::Session*> _session;
@@ -77,6 +87,7 @@ private:
 	base::flat_map<uint64, FullMsgId> _ids;
 
 	base::flat_map<FullMsgId, SummaryEntry> _summaries;
+	rpl::lifetime _lifetime;
 
 };
 

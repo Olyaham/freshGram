@@ -23,7 +23,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/painter.h"
 #include "ui/rect.h"
 #include "api/api_transcribes.h"
-#include "ayu/features/recognition/local_transcribe.h"
+#include "ayu/features/recognition/transcription_backend.h"
 #include "apiwrap.h"
 #include "styles/style_chat.h"
 #include "window/window_session_controller.h"
@@ -333,7 +333,7 @@ void TranscribeButton::paint(
 bool TranscribeButton::hasLock() const {
 	const auto session = &_item->history()->session();
 	if (session->premium()
-		|| (!_summarize && FreshRecognition::LocalTranscriptionEnabled())) {
+		|| (!_summarize && AyuRecognition::UsesClientTranscription(_item))) {
 		return false;
 	}
 	const auto transcribes = &session->api().transcribes();
@@ -381,7 +381,7 @@ ClickHandlerPtr TranscribeButton::link() {
 			return;
 		}
 		if (session->premium()
-			|| (!summarize && FreshRecognition::LocalTranscriptionEnabled())) {
+			|| (!summarize && AyuRecognition::UsesClientTranscription(item))) {
 			auto &transcribes = session->api().transcribes();
 			return summarize
 				? transcribes.toggleSummary(item)

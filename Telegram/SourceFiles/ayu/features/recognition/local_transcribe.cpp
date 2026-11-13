@@ -273,6 +273,13 @@ bool LocalTranscriptionEnabled() {
 		return SpeechRecognitionAvailable();
 	case TranscriptionProvider::Plugin:
 		return true;
+	case TranscriptionProvider::Groq:
+	case TranscriptionProvider::Gemini:
+	case TranscriptionProvider::Custom:
+	case TranscriptionProvider::Auto:
+	case TranscriptionProvider::Default:
+	case TranscriptionProvider::Telegram:
+		return false;
 	}
 	return false;
 }

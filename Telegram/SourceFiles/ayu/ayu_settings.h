@@ -87,6 +87,11 @@ enum class TranscriptionProvider {
 	Telegram = 0,
 	WhisperLocal = 1,
 	Plugin = 2,
+	Groq = 3,
+	Gemini = 4,
+	Custom = 5,
+	Auto = 6,
+	Default = 7,
 };
 
 enum class SendWithoutSoundOption {
@@ -126,6 +131,11 @@ NLOHMANN_JSON_SERIALIZE_ENUM(TranscriptionProvider, {
 	{TranscriptionProvider::Telegram, "telegram"},
 	{TranscriptionProvider::WhisperLocal, "whisper"},
 	{TranscriptionProvider::Plugin, "plugin"},
+	{TranscriptionProvider::Groq, "groq"},
+	{TranscriptionProvider::Gemini, "gemini"},
+	{TranscriptionProvider::Custom, "custom"},
+	{TranscriptionProvider::Auto, "auto"},
+	{TranscriptionProvider::Default, "default"},
 })
 
 NLOHMANN_JSON_SERIALIZE_ENUM(SendWithoutSoundOption, {
@@ -394,6 +404,24 @@ public:
 	[[nodiscard]] int iconSet() const { return _iconSet.current(); }
 	[[nodiscard]] int designStyle() const { return _designStyle.current(); }
 	[[nodiscard]] const QString &whisperModel() const { return _whisperModel.current(); }
+	[[nodiscard]] const QString &transcriptionGroqKey() const;
+	[[nodiscard]] const QString &transcriptionGeminiKey() const;
+	[[nodiscard]] const QString &transcriptionCustomKey() const;
+	[[nodiscard]] const QString &transcriptionGroqModel() const { return _transcriptionGroqModel.current(); }
+	[[nodiscard]] const QString &transcriptionGeminiModel() const { return _transcriptionGeminiModel.current(); }
+	[[nodiscard]] const QString &transcriptionCustomBase() const { return _transcriptionCustomBase.current(); }
+	[[nodiscard]] const QString &transcriptionCustomModel() const { return _transcriptionCustomModel.current(); }
+	[[nodiscard]] const QString &transcriptionLanguage() const { return _transcriptionLanguage.current(); }
+	[[nodiscard]] const QString &transcriptionPrompt() const { return _transcriptionPrompt.current(); }
+	[[nodiscard]] const QString &transcriptionEnginePath() const { return _transcriptionEnginePath.current(); }
+	[[nodiscard]] const QString &transcriptionLocalEnginePath() const { return _transcriptionLocalEnginePath.current(); }
+	[[nodiscard]] bool transcriptionLocalUseGpu() const { return _transcriptionLocalUseGpu.current(); }
+	[[nodiscard]] int transcriptionShadowProvider() const { return _transcriptionShadowProvider.current(); }
+	[[nodiscard]] int transcriptionCleanupProvider() const { return _transcriptionCleanupProvider.current(); }
+	[[nodiscard]] const QString &transcriptionCleanupModel() const { return _transcriptionCleanupModel.current(); }
+	[[nodiscard]] rpl::producer<QString> transcriptionCleanupModelValue() const { return _transcriptionCleanupModel.value(); }
+	[[nodiscard]] rpl::producer<int> transcriptionShadowProviderValue() const { return _transcriptionShadowProvider.value(); }
+	[[nodiscard]] rpl::producer<int> transcriptionCleanupProviderValue() const { return _transcriptionCleanupProvider.value(); }
 	[[nodiscard]] const QString &ocrLanguages() const { return _ocrLanguages.current(); }
 	[[nodiscard]] int maxEditRevisions() const { return _maxEditRevisions.current(); }
 	[[nodiscard]] int deletedRestoreLimit() const { return _deletedRestoreLimit.current(); }
@@ -407,9 +435,12 @@ public:
 	[[nodiscard]] int reactionBackgroundOpacity() const { return _reactionBackgroundOpacity.current(); }
 	[[nodiscard]] bool disableNotificationsDelay() const { return _disableNotificationsDelay.current(); }
 	[[nodiscard]] bool localPremium() const { return _localPremium.current(); }
+	[[nodiscard]] bool framelessWindow() const { return _framelessWindow.current(); }
 	[[nodiscard]] bool showChannelReactions() const { return _showChannelReactions.current(); }
 	[[nodiscard]] bool showGroupReactions() const { return _showGroupReactions.current(); }
 	[[nodiscard]] bool showPrivateChatReactions() const { return _showPrivateChatReactions.current(); }
+	[[nodiscard]] bool showChosenReactionMark() const { return _showChosenReactionMark.current(); }
+	[[nodiscard]] bool showServiceTimeBadge() const { return _showServiceTimeBadge.current(); }
 	[[nodiscard]] const QString &appIcon() const { return _appIcon.current(); }
 	[[nodiscard]] bool simpleQuotesAndReplies() const { return _simpleQuotesAndReplies.current(); }
 	[[nodiscard]] bool hideFastShare() const { return _hideFastShare.current(); }
@@ -534,6 +565,9 @@ public:
 	[[nodiscard]] const QString &aiPlugin() const { return _aiPlugin.current(); }
 	[[nodiscard]] rpl::producer<QString> aiPluginValue() const { return _aiPlugin.value(); }
 	[[nodiscard]] TranscriptionProvider transcriptionProvider() const { return _transcriptionProvider.current(); }
+	[[nodiscard]] TranscriptionProvider transcriptionProviderChats() const { return _transcriptionProviderChats.current(); }
+	[[nodiscard]] TranscriptionProvider transcriptionProviderSecret() const { return _transcriptionProviderSecret.current(); }
+	[[nodiscard]] TranscriptionProvider transcriptionProviderPersonal() const { return _transcriptionProviderPersonal.current(); }
 	[[nodiscard]] bool adaptiveCoverColor() const { return _adaptiveCoverColor.current(); }
 	[[nodiscard]] bool improveLinkPreviews() const { return _improveLinkPreviews.current(); }
 	[[nodiscard]] bool crashReporting() const { return _crashReporting.current(); }
@@ -588,6 +622,21 @@ public:
 	void setIconSet(int val);
 	void setDesignStyle(int val);
 	void setWhisperModel(const QString &val);
+	void setTranscriptionGroqKey(const QString &val);
+	void setTranscriptionGeminiKey(const QString &val);
+	void setTranscriptionCustomKey(const QString &val);
+	void setTranscriptionGroqModel(const QString &val);
+	void setTranscriptionGeminiModel(const QString &val);
+	void setTranscriptionCustomBase(const QString &val);
+	void setTranscriptionCustomModel(const QString &val);
+	void setTranscriptionLanguage(const QString &val);
+	void setTranscriptionPrompt(const QString &val);
+	void setTranscriptionEnginePath(const QString &val);
+	void setTranscriptionLocalEnginePath(const QString &val);
+	void setTranscriptionLocalUseGpu(bool val);
+	void setTranscriptionShadowProvider(int val);
+	void setTranscriptionCleanupProvider(int val);
+	void setTranscriptionCleanupModel(const QString &val);
 	void setOcrLanguages(const QString &val);
 	void setMaxEditRevisions(int val);
 	void setDeletedRestoreLimit(int val);
@@ -601,9 +650,12 @@ public:
 	void setReactionBackgroundOpacity(int val);
 	void setDisableNotificationsDelay(bool val);
 	void setLocalPremium(bool val);
+	void setFramelessWindow(bool val);
 	void setShowChannelReactions(bool val);
 	void setShowGroupReactions(bool val);
 	void setShowPrivateChatReactions(bool val);
+	void setShowChosenReactionMark(bool val);
+	void setShowServiceTimeBadge(bool val);
 	void setAppIcon(const QString &val);
 	void setSimpleQuotesAndReplies(bool val);
 	void setHideFastShare(bool val);
@@ -712,6 +764,9 @@ public:
 	void setTranscriptionPlugin(const QString &id);
 	void setAiPlugin(const QString &id);
 	void setTranscriptionProvider(TranscriptionProvider val);
+	void setTranscriptionProviderChats(TranscriptionProvider val);
+	void setTranscriptionProviderSecret(TranscriptionProvider val);
+	void setTranscriptionProviderPersonal(TranscriptionProvider val);
 	void setAdaptiveCoverColor(bool val);
 	void setImproveLinkPreviews(bool val);
 	void setCrashReporting(bool val);
@@ -786,12 +841,16 @@ public:
 	[[nodiscard]] rpl::producer<bool> disableNotificationsDelayChanges() const { return _disableNotificationsDelay.changes(); }
 	[[nodiscard]] rpl::producer<bool> localPremiumValue() const { return _localPremium.value(); }
 	[[nodiscard]] rpl::producer<bool> localPremiumChanges() const { return _localPremium.changes(); }
+	[[nodiscard]] rpl::producer<bool> framelessWindowValue() const { return _framelessWindow.value(); }
+	[[nodiscard]] rpl::producer<bool> framelessWindowChanges() const { return _framelessWindow.changes(); }
 	[[nodiscard]] rpl::producer<bool> showChannelReactionsValue() const { return _showChannelReactions.value(); }
 	[[nodiscard]] rpl::producer<bool> showChannelReactionsChanges() const { return _showChannelReactions.changes(); }
 	[[nodiscard]] rpl::producer<bool> showGroupReactionsValue() const { return _showGroupReactions.value(); }
 	[[nodiscard]] rpl::producer<bool> showGroupReactionsChanges() const { return _showGroupReactions.changes(); }
 	[[nodiscard]] rpl::producer<bool> showPrivateChatReactionsValue() const { return _showPrivateChatReactions.value(); }
 	[[nodiscard]] rpl::producer<bool> showPrivateChatReactionsChanges() const { return _showPrivateChatReactions.changes(); }
+	[[nodiscard]] rpl::producer<bool> showChosenReactionMarkChanges() const { return _showChosenReactionMark.changes(); }
+	[[nodiscard]] rpl::producer<bool> showServiceTimeBadgeChanges() const { return _showServiceTimeBadge.changes(); }
 	[[nodiscard]] rpl::producer<QString> appIconValue() const { return _appIcon.value(); }
 	[[nodiscard]] rpl::producer<QString> appIconChanges() const { return _appIcon.changes(); }
 	[[nodiscard]] rpl::producer<bool> simpleQuotesAndRepliesValue() const { return _simpleQuotesAndReplies.value(); }
@@ -950,6 +1009,9 @@ public:
 	[[nodiscard]] rpl::producer<QString> translationPluginValue() const { return _translationPlugin.value(); }
 	[[nodiscard]] rpl::producer<QString> transcriptionPluginValue() const { return _transcriptionPlugin.value(); }
 	[[nodiscard]] rpl::producer<TranscriptionProvider> transcriptionProviderValue() const { return _transcriptionProvider.value(); }
+	[[nodiscard]] rpl::producer<TranscriptionProvider> transcriptionProviderChatsValue() const { return _transcriptionProviderChats.value(); }
+	[[nodiscard]] rpl::producer<TranscriptionProvider> transcriptionProviderSecretValue() const { return _transcriptionProviderSecret.value(); }
+	[[nodiscard]] rpl::producer<TranscriptionProvider> transcriptionProviderPersonalValue() const { return _transcriptionProviderPersonal.value(); }
 	[[nodiscard]] rpl::producer<bool> adaptiveCoverColorValue() const { return _adaptiveCoverColor.value(); }
 	[[nodiscard]] rpl::producer<bool> adaptiveCoverColorChanges() const { return _adaptiveCoverColor.changes(); }
 	[[nodiscard]] rpl::producer<bool> improveLinkPreviewsValue() const { return _improveLinkPreviews.value(); }
@@ -1017,6 +1079,24 @@ private:
 	rpl::variable<int> _iconSet = 1;
 	rpl::variable<int> _designStyle = 1;
 	rpl::variable<QString> _whisperModel;
+	mutable rpl::variable<QString> _transcriptionGroqKey;
+	mutable rpl::variable<QString> _transcriptionGeminiKey;
+	mutable rpl::variable<QString> _transcriptionCustomKey;
+	mutable QString _transcriptionGroqSealed;
+	mutable QString _transcriptionGeminiSealed;
+	mutable QString _transcriptionCustomSealed;
+	rpl::variable<QString> _transcriptionGroqModel = QString(u"whisper-large-v3-turbo"_q);
+	rpl::variable<QString> _transcriptionGeminiModel = QString(u"gemini-3.5-transcribe"_q);
+	rpl::variable<QString> _transcriptionCustomBase;
+	rpl::variable<QString> _transcriptionCustomModel = QString(u"whisper-large-v3-turbo"_q);
+	rpl::variable<QString> _transcriptionLanguage = QString(u"auto"_q);
+	rpl::variable<QString> _transcriptionPrompt;
+	rpl::variable<QString> _transcriptionEnginePath;
+	rpl::variable<QString> _transcriptionLocalEnginePath;
+	rpl::variable<bool> _transcriptionLocalUseGpu = true;
+	rpl::variable<int> _transcriptionShadowProvider = 0;
+	rpl::variable<int> _transcriptionCleanupProvider = 0;
+	rpl::variable<QString> _transcriptionCleanupModel;
 	rpl::variable<QString> _ocrLanguages;
 	rpl::variable<int> _maxEditRevisions = 100;
 	rpl::variable<int> _deletedRestoreLimit = 3000;
@@ -1030,9 +1110,12 @@ private:
 	rpl::variable<int> _reactionBackgroundOpacity = 16;
 	rpl::variable<bool> _disableNotificationsDelay = false;
 	rpl::variable<bool> _localPremium = false;
+	rpl::variable<bool> _framelessWindow = false;
 	rpl::variable<bool> _showChannelReactions = true;
 	rpl::variable<bool> _showGroupReactions = true;
 	rpl::variable<bool> _showPrivateChatReactions = true;
+	rpl::variable<bool> _showChosenReactionMark = false;
+	rpl::variable<bool> _showServiceTimeBadge = true;
 	rpl::variable<QString> _appIcon;
 	rpl::variable<bool> _simpleQuotesAndReplies = false;
 	rpl::variable<bool> _hideFastShare = false;
@@ -1142,6 +1225,9 @@ private:
 	rpl::variable<QString> _transcriptionPlugin;
 	rpl::variable<QString> _aiPlugin;
 	rpl::variable<TranscriptionProvider> _transcriptionProvider = TranscriptionProvider::Telegram;
+	rpl::variable<TranscriptionProvider> _transcriptionProviderChats = TranscriptionProvider::Default;
+	rpl::variable<TranscriptionProvider> _transcriptionProviderSecret = TranscriptionProvider::Default;
+	rpl::variable<TranscriptionProvider> _transcriptionProviderPersonal = TranscriptionProvider::Default;
 	rpl::variable<bool> _adaptiveCoverColor = true;
 	rpl::variable<bool> _improveLinkPreviews = false;
 	rpl::variable<bool> _crashReporting = true;
