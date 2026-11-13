@@ -1,0 +1,2 @@
+TSAN_OPTIONS=halt_on_error=1 test_broker (includes 32 socket-worker self-destruction iterations)
+exit status: 0; no ThreadSanitizer report

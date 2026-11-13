@@ -1,0 +1,68 @@
+ok: create multi-page profile
+ok: reopen and verify all rows
+ok: main file has AYUENC01 header
+ok: profile spans several pages
+ok: wrong-key: copy
+ok: wrong-key: register VFS
+ok: wrong key is refused
+ok: bitflip: copy
+ok: bitflip: flip ciphertext byte
+ok: bitflip is detected
+ok: truncated: copy
+ok: truncated: cut a page
+ok: truncated page is detected
+ok: short-header: copy
+ok: short-header: cut the header
+ok: short header is refused
+ok: partial-page: copy
+ok: partial-page: cut inside the first page
+ok: header without a whole first page is refused
+ok: bad-header: copy
+ok: bad-header: flip the key check
+ok: bad key check is refused
+ok: zero-page: copy
+ok: zero-page: erase one physical page
+ok: zero-page: register VFS
+ok: zero-page: erased page is rejected as corrupt
+ok: RNG failure aborts creation of a new database
+ok: database is created after the RNG recovers
+ok: new database is usable after the retry
+ok: rng-write: copy
+ok: RNG nonce failure: write reports an error
+ok: RNG nonce failure: previous data is still readable
+ok: evp-write: copy
+ok: EVP CTR write failure: write reports an error
+ok: EVP CTR write failure: previous data is still readable
+ok: evp-read: copy
+ok: EVP GCM read failure: read reports an error
+ok: EVP GCM read failure: data is readable after the fault
+ok: hmac-write: copy
+ok: HMAC failure: write reports an error
+ok: HMAC failure: previous data is still readable
+ok: hmac-open: copy
+ok: HMAC failure aborts opening the database
+ok: journal: copy
+ok: journal: write a forged journal
+ok: journal without a valid MAC is ignored
+ok: crash: copy
+ok: crash: write an uncommitted transaction
+ok: crash: hot journal exists
+ok: crash: copy the main file
+ok: crash: copy the hot journal
+ok: crash: hot journal carries a MAC
+ok: crash: main file contains uncommitted pages
+ok: crash: hot journal rolls the transaction back
+ok: enospc: copy
+ok: enospc: begin
+ok: enospc: apply a 4 KiB file size limit
+ok: enospc: restore the file size limit
+ok: enospc: the transaction reports an error
+ok: enospc: committed data is still readable
+ALL OK: 0
+artifacts: /tmp/opencode/freshgram-vfs-artifacts
+ok: zero-page: copy
+ok: zero-page: erase one physical page
+ok: zero-page: register VFS
+ok: zero-page: old VFS accepts the erased page
+ALL OK: 0
+artifacts: /tmp/opencode/freshgram-vfs-artifacts

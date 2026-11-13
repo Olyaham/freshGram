@@ -1,0 +1,6 @@
+ninja: Entering directory `out'
+[0/2] Re-checking globbed directories...
+ninja: error: mkdir(/usr/src/tdesktop): Permission denied
+ninja: error: '/usr/src/tdesktop/Telegram/SourceFiles/export/export_api_wrap.cpp', needed by 'Telegram/CMakeFiles/td_export.dir/Debug/SourceFiles/export/export_api_wrap.cpp.o', missing and no known rule to make it
+
+exit_code=1

@@ -1,0 +1,10 @@
+ok: missing parameter approvals request re-consent
+ok: effective local ports are bounded by approved ports
+ok: manifest write mode does not widen an approved read-only folder
+ok: explicit port approval enables the requested range
+ok: explicit folder approval enables write access
+ok: port intersections preserve disjoint approved ranges
+ok: adjacent approved ranges cover one request range
+ok: an uncovered port requires consent
+ok: invalid approved ranges are rejected
+ALL OK: 0

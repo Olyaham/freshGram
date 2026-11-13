@@ -1,0 +1,11 @@
+ok: socket pair created
+ok: framed CBOR round-trip
+ok: oversize socket pair created
+ok: writer rejects a frame exceeding its byte limit
+ok: invalid-frame socket pair created
+ok: reader rejects declared length above its byte limit
+ok: malformed socket pair created
+ok: reader rejects malformed CBOR body
+ok: truncated socket pair created
+ok: reader rejects a frame truncated after its header
+IPC TESTS: 0

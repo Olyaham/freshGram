@@ -1,0 +1,4 @@
+size=4615899648 mtime=2026-11-11 23:41:22.341174562 +0300 file=out/Debug/freshGram
+5fb1f52a9bef762388514a4dda4de472ebe88e5ce02aea354af64a766e5d0a35  out/Debug/freshGram
+4473685	4883281	1794429274080285959	Debug/freshGram	c469b53d9e6634be
+mtime=2026-11-12 00:00:41.261875921 +0300 file=Telegram/SourceFiles/ayu/data/ayu_database.cpp

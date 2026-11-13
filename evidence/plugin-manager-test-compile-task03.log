@@ -1,0 +1,6 @@
+In file included from Telegram/plugins_host/tests/package_builder.h:7,
+                 from Telegram/plugins_host/tests/test_manager.cpp:7:
+Telegram/plugins_host/tests/wat_module.h:5:10: fatal error: wasmtime.hh: No such file or directory
+    5 | #include <wasmtime.hh>
+      |          ^~~~~~~~~~~~~
+compilation terminated.

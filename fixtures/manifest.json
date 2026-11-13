@@ -1,0 +1,743 @@
+{
+  "fixture_version": 1,
+  "note": "synthetic data only; no real tdata, keys or credentials",
+  "local_key": {
+    "seed": "freshGram synthetic fixture localKey v1; not a real key",
+    "sha256": "6e992a9397d79ee7acd688c730adcb12c66cfaa9e0abea65b4b7615ed4394bb8",
+    "vault_key_sha256": "e5ab252aa3045d69c1f8e9e8697466793dcda2b458d6e906abe1a952845e2395"
+  },
+  "contexts": {
+    "snapshot": "ayu-snapshot-v1",
+    "backup": "ayu-backup-v1:ayudata_backup_1700000000.enc",
+    "field": "ayu-row-v1:<table>:<userId>:<dialogId>:<messageId>:<field>",
+    "regex": "ayu-regex-filter-v2:<dialog|shared>:<dialogId>:<idLen>:<id>:text",
+    "regex_legacy": "ayu-row-v1:RegexFilter:0:<dialogId>:0:text",
+    "secret_chat": "chat:<userId>:<chatId>",
+    "secret_message": "msg:<userId>:<chatId>:<randomId>"
+  },
+  "dataset_sha256": "e8da85db666706a01b515f1916c29d76207269097eca6bb626947d43cec0a553",
+  "canonical": {
+    "SchemaVersion": {
+      "count": 1,
+      "sha256": "5c7a98ef8809b60929e7a93e6338fe533cc7c5dd5c77c8dd057a0dad08197046",
+      "rows": [
+        {
+          "id": 1,
+          "version": 3
+        }
+      ]
+    },
+    "DeletedMessage": {
+      "count": 4,
+      "sha256": "ef92c03d560b155aecaee53ded19d3f8001c664f327100cd8729a96e783f1c3e",
+      "rows": [
+        {
+          "fakeId": 1,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "groupedId": 0,
+          "peerId": 1001234567890,
+          "fromId": 0,
+          "topicId": 0,
+          "messageId": 101,
+          "date": 1760000101,
+          "flags": 0,
+          "editDate": 0,
+          "views": 0,
+          "fwdFlags": 0,
+          "fwdFromId": 0,
+          "fwdName": "plain fwd",
+          "fwdDate": 0,
+          "fwdPostAuthor": "",
+          "postAuthor": "",
+          "replyFlags": 0,
+          "replyMessageId": 0,
+          "replyPeerId": 0,
+          "replyTopId": 0,
+          "replyForumTopic": 0,
+          "replySerialized": {
+            "b64": ""
+          },
+          "replyMarkupSerialized": {
+            "b64": ""
+          },
+          "entityCreateDate": 1760000101,
+          "text": "legacy plaintext",
+          "textEntities": {
+            "b64": "cGxhaW4tZW50aXRpZXM="
+          },
+          "mediaPath": "tdata/media/a/1.jpg",
+          "hqThumbPath": "",
+          "documentType": 0,
+          "documentSerialized": {
+            "b64": ""
+          },
+          "thumbsSerialized": {
+            "b64": ""
+          },
+          "documentAttributesSerialized": {
+            "b64": ""
+          },
+          "mimeType": "image/jpeg"
+        },
+        {
+          "fakeId": 2,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "groupedId": 0,
+          "peerId": 1001234567890,
+          "fromId": 0,
+          "topicId": 0,
+          "messageId": 102,
+          "date": 1760000102,
+          "flags": 0,
+          "editDate": 0,
+          "views": 0,
+          "fwdFlags": 0,
+          "fwdFromId": 0,
+          "fwdName": "sealed fwd",
+          "fwdDate": 0,
+          "fwdPostAuthor": "sealed post author",
+          "postAuthor": "sealed channel author",
+          "replyFlags": 0,
+          "replyMessageId": 0,
+          "replyPeerId": 0,
+          "replyTopId": 0,
+          "replyForumTopic": 0,
+          "replySerialized": {
+            "b64": "c2VhbGVkLXJlcGx5"
+          },
+          "replyMarkupSerialized": {
+            "b64": "c2VhbGVkLW1hcmt1cA=="
+          },
+          "entityCreateDate": 1760000102,
+          "text": "sealed ayu2 text",
+          "textEntities": {
+            "b64": "c2VhbGVkLWVudGl0aWVz"
+          },
+          "mediaPath": "tdata/ayu_media/a/2.jpg",
+          "hqThumbPath": "tdata/ayu_media/a/2.hq.jpg",
+          "documentType": 0,
+          "documentSerialized": {
+            "b64": "c2VhbGVkLWRvYw=="
+          },
+          "thumbsSerialized": {
+            "b64": "c2VhbGVkLXRodW1icw=="
+          },
+          "documentAttributesSerialized": {
+            "b64": "c2VhbGVkLWF0dHJz"
+          },
+          "mimeType": "image/jpeg"
+        },
+        {
+          "fakeId": 3,
+          "userId": 1002,
+          "dialogId": 2002,
+          "groupedId": 0,
+          "peerId": 2002,
+          "fromId": 0,
+          "topicId": 0,
+          "messageId": 103,
+          "date": 1760000103,
+          "flags": 0,
+          "editDate": 0,
+          "views": 0,
+          "fwdFlags": 0,
+          "fwdFromId": 0,
+          "fwdName": "",
+          "fwdDate": 0,
+          "fwdPostAuthor": "",
+          "postAuthor": "",
+          "replyFlags": 0,
+          "replyMessageId": 0,
+          "replyPeerId": 0,
+          "replyTopId": 0,
+          "replyForumTopic": 0,
+          "replySerialized": {
+            "b64": ""
+          },
+          "replyMarkupSerialized": {
+            "b64": ""
+          },
+          "entityCreateDate": 1760000103,
+          "text": "sealed with legacy ayu1 prefix",
+          "textEntities": {
+            "b64": "bGVnYWN5IGZndjEgZW50aXRpZXM="
+          },
+          "mediaPath": "tdata/ayu_media/b/3.jpg",
+          "hqThumbPath": "",
+          "documentType": 0,
+          "documentSerialized": {
+            "b64": ""
+          },
+          "thumbsSerialized": {
+            "b64": ""
+          },
+          "documentAttributesSerialized": {
+            "b64": ""
+          },
+          "mimeType": ""
+        },
+        {
+          "fakeId": 4,
+          "userId": 1002,
+          "dialogId": 2002,
+          "groupedId": 0,
+          "peerId": 2002,
+          "fromId": 0,
+          "topicId": 0,
+          "messageId": 104,
+          "date": 1760000104,
+          "flags": 0,
+          "editDate": 0,
+          "views": 0,
+          "fwdFlags": 0,
+          "fwdFromId": 0,
+          "fwdName": "",
+          "fwdDate": 0,
+          "fwdPostAuthor": "",
+          "postAuthor": "",
+          "replyFlags": 0,
+          "replyMessageId": 0,
+          "replyPeerId": 0,
+          "replyTopId": 0,
+          "replyForumTopic": 0,
+          "replySerialized": {
+            "b64": ""
+          },
+          "replyMarkupSerialized": {
+            "b64": ""
+          },
+          "entityCreateDate": 1760000104,
+          "text": "ayu1:literal-not-base64",
+          "textEntities": {
+            "b64": "YXl1MjphbHNvLW5vdC1hbi1lbnZlbG9wZQ=="
+          },
+          "mediaPath": "",
+          "hqThumbPath": "",
+          "documentType": 0,
+          "documentSerialized": {
+            "b64": ""
+          },
+          "thumbsSerialized": {
+            "b64": ""
+          },
+          "documentAttributesSerialized": {
+            "b64": ""
+          },
+          "mimeType": ""
+        }
+      ]
+    },
+    "EditedMessage": {
+      "count": 3,
+      "sha256": "e30736a51e39478a68528072d9b723976a094e03c4e236c376314e442ea4be9a",
+      "rows": [
+        {
+          "fakeId": 10,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "groupedId": 0,
+          "peerId": 1001234567890,
+          "fromId": 0,
+          "topicId": 0,
+          "messageId": 201,
+          "date": 1760000201,
+          "flags": 0,
+          "editDate": 1760000101,
+          "views": 0,
+          "fwdFlags": 0,
+          "fwdFromId": 0,
+          "fwdName": "",
+          "fwdDate": 0,
+          "fwdPostAuthor": "",
+          "postAuthor": "",
+          "replyFlags": 0,
+          "replyMessageId": 0,
+          "replyPeerId": 0,
+          "replyTopId": 0,
+          "replyForumTopic": 0,
+          "replySerialized": {
+            "b64": ""
+          },
+          "replyMarkupSerialized": {
+            "b64": ""
+          },
+          "entityCreateDate": 1760000201,
+          "text": "edited revision one",
+          "textEntities": {
+            "b64": ""
+          },
+          "mediaPath": "",
+          "hqThumbPath": "",
+          "documentType": 0,
+          "documentSerialized": {
+            "b64": ""
+          },
+          "thumbsSerialized": {
+            "b64": ""
+          },
+          "documentAttributesSerialized": {
+            "b64": ""
+          },
+          "mimeType": ""
+        },
+        {
+          "fakeId": 11,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "groupedId": 0,
+          "peerId": 1001234567890,
+          "fromId": 0,
+          "topicId": 0,
+          "messageId": 201,
+          "date": 1760000201,
+          "flags": 0,
+          "editDate": 1760000102,
+          "views": 0,
+          "fwdFlags": 0,
+          "fwdFromId": 0,
+          "fwdName": "",
+          "fwdDate": 0,
+          "fwdPostAuthor": "",
+          "postAuthor": "",
+          "replyFlags": 0,
+          "replyMessageId": 0,
+          "replyPeerId": 0,
+          "replyTopId": 0,
+          "replyForumTopic": 0,
+          "replySerialized": {
+            "b64": ""
+          },
+          "replyMarkupSerialized": {
+            "b64": ""
+          },
+          "entityCreateDate": 1760000201,
+          "text": "edited revision two",
+          "textEntities": {
+            "b64": ""
+          },
+          "mediaPath": "",
+          "hqThumbPath": "",
+          "documentType": 0,
+          "documentSerialized": {
+            "b64": ""
+          },
+          "thumbsSerialized": {
+            "b64": ""
+          },
+          "documentAttributesSerialized": {
+            "b64": ""
+          },
+          "mimeType": ""
+        },
+        {
+          "fakeId": 12,
+          "userId": 1001,
+          "dialogId": 2002,
+          "groupedId": 0,
+          "peerId": 2002,
+          "fromId": 0,
+          "topicId": 0,
+          "messageId": 202,
+          "date": 1760000202,
+          "flags": 0,
+          "editDate": 1760000101,
+          "views": 0,
+          "fwdFlags": 0,
+          "fwdFromId": 0,
+          "fwdName": "",
+          "fwdDate": 0,
+          "fwdPostAuthor": "",
+          "postAuthor": "",
+          "replyFlags": 0,
+          "replyMessageId": 0,
+          "replyPeerId": 0,
+          "replyTopId": 0,
+          "replyForumTopic": 0,
+          "replySerialized": {
+            "b64": ""
+          },
+          "replyMarkupSerialized": {
+            "b64": ""
+          },
+          "entityCreateDate": 1760000202,
+          "text": "edited private message",
+          "textEntities": {
+            "b64": ""
+          },
+          "mediaPath": "",
+          "hqThumbPath": "",
+          "documentType": 0,
+          "documentSerialized": {
+            "b64": ""
+          },
+          "thumbsSerialized": {
+            "b64": ""
+          },
+          "documentAttributesSerialized": {
+            "b64": ""
+          },
+          "mimeType": ""
+        }
+      ]
+    },
+    "DeletedDialog": {
+      "count": 1,
+      "sha256": "c79df12cc99c4b8012da3446459601b031cb2625a9df39440bb6a326787de37c",
+      "rows": [
+        {
+          "fakeId": 70,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "peerId": 1001234567890,
+          "folderId": 1,
+          "topMessage": 500,
+          "lastMessageDate": 1760000700,
+          "flags": 3,
+          "entityCreateDate": 1760000700
+        }
+      ]
+    },
+    "KeptDialog": {
+      "count": 1,
+      "sha256": "d16b00cc45ea52afc1fce708ba6398b2a9b1d9f3c3aad405fb659b659ea4ff6a",
+      "rows": [
+        {
+          "fakeId": 30,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "kind": 2,
+          "title": "Kept channel title",
+          "username": "kept_channel",
+          "accessHash": 123456789012345,
+          "folderId": 3,
+          "lastMessageDate": 1760000400,
+          "lost": 1
+        }
+      ]
+    },
+    "KeptTopic": {
+      "count": 1,
+      "sha256": "c290ceb3d86562dacecfd6f6f4a9fe5eaf5e90d6c7c7052de6304f173edd524f",
+      "rows": [
+        {
+          "fakeId": 31,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "rootId": 777,
+          "title": "Kept topic title",
+          "colorId": 4,
+          "iconId": 5,
+          "creatorId": 1001,
+          "date": 1760000401,
+          "flags": 0
+        }
+      ]
+    },
+    "DeletedMarkup": {
+      "count": 1,
+      "sha256": "686a6fe1633bead65acb51f34b0a36062027413d591b0908c769b9ae7d7b3627",
+      "rows": [
+        {
+          "fakeId": 21,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "messageId": 102,
+          "markup": {
+            "b64": "c3ludGhldGljIGlubGluZSBtYXJrdXA="
+          },
+          "entityCreateDate": 1760000301
+        }
+      ]
+    },
+    "DeletedExtra": {
+      "count": 1,
+      "sha256": "cb814ae9afbd222599a2d105fa6086a56a9ed29a4cd046c2a6579353f7802865",
+      "rows": [
+        {
+          "fakeId": 20,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "messageId": 102,
+          "reactions": {
+            "b64": "c3ludGhldGljIHJlYWN0aW9ucw=="
+          },
+          "repliesCount": 7,
+          "commentsChannelId": -1001234567890,
+          "commentsRootId": 900,
+          "commentsReadTill": 5,
+          "commentsMaxId": 12,
+          "repliers": "1001,1002",
+          "entityCreateDate": 1760000300
+        }
+      ]
+    },
+    "LocalPin": {
+      "count": 1,
+      "sha256": "ad1556894a413a3fdd60a4390b4668b0a9478f189f2fcd1fd993447f7682854b",
+      "rows": [
+        {
+          "fakeId": 80,
+          "userId": 1001,
+          "peerId": -1001234567890,
+          "position": 0
+        }
+      ]
+    },
+    "KnownUser": {
+      "count": 1,
+      "sha256": "746e1baded0fd06287bce93cb3c1117b889839ed6b76c45bceaea7ff6dcba34d",
+      "rows": [
+        {
+          "fakeId": 40,
+          "userId": 1001,
+          "peerId": 1002,
+          "accessHash": 987654321098765,
+          "firstName": "Synthetic",
+          "lastName": "Person",
+          "username": "synthetic_person",
+          "updatedAt": 1760000500
+        }
+      ]
+    },
+    "SecretChat": {
+      "count": 1,
+      "sha256": null,
+      "rows": []
+    },
+    "SecretMessage": {
+      "count": 1,
+      "sha256": null,
+      "rows": []
+    },
+    "PeekedStatus": {
+      "count": 1,
+      "sha256": "dbc95f77fbc08065f516ec662684ee7fcc6ea14361d80b0255d53fca8b1d4cec",
+      "rows": [
+        {
+          "fakeId": 90,
+          "userId": 1001,
+          "targetId": 1002,
+          "kind": 1,
+          "time": 1760000800,
+          "checkedAt": 1760000801
+        }
+      ]
+    },
+    "PeekRestore": {
+      "count": 1,
+      "sha256": "a89dcfae908ef8febcf91f1c547e47efd5f007d676e13a2606abc72b18fcde32",
+      "rows": [
+        {
+          "fakeId": 91,
+          "userId": 1001,
+          "option": 1,
+          "flags": 0,
+          "always": "1002",
+          "never": "1003"
+        }
+      ]
+    },
+    "SecretState": {
+      "count": 1,
+      "sha256": "44eb4d9f3999af6dd510f299f63d0dcc41eaa1a4445c5bb87764eee10dbd63e9",
+      "rows": [
+        {
+          "fakeId": 92,
+          "userId": 1001,
+          "qts": 100,
+          "date": 1760000802
+        }
+      ]
+    },
+    "RegexFilter": {
+      "count": 2,
+      "sha256": "c8d58c55067c0fed87eeb656f2c105be1c2ab5f82e8417c382135256e9d22257",
+      "rows": [
+        {
+          "id": {
+            "b64": "ZmlsdGVyLWN1cnJlbnQ="
+          },
+          "text": "secret.*regex",
+          "enabled": 1,
+          "reversed": 0,
+          "caseInsensitive": 1,
+          "dialogId": -1001234567890
+        },
+        {
+          "id": {
+            "b64": "ZmlsdGVyLWxlZ2FjeQ=="
+          },
+          "text": "legacy regex",
+          "enabled": 1,
+          "reversed": 1,
+          "caseInsensitive": 0,
+          "dialogId": null
+        }
+      ]
+    },
+    "RegexFilterGlobalExclusion": {
+      "count": 1,
+      "sha256": "ea147625c7a51c355b56b6d768e7f3318a0b0c61b10d3396196e68d639f0ce4e",
+      "rows": [
+        {
+          "fakeId": 50,
+          "dialogId": -1001234567890,
+          "filterId": {
+            "b64": "ZmlsdGVyLWN1cnJlbnQ="
+          }
+        }
+      ]
+    },
+    "SpyMessageRead": {
+      "count": 1,
+      "sha256": "81b01c4f0d44a59e0d5af729d96060e18c1387fc614aae2a4ff3dd3b3abfac45",
+      "rows": [
+        {
+          "fakeId": 95,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "messageId": 101,
+          "entityCreateDate": 1760000803
+        }
+      ]
+    },
+    "SpyMessageContentsRead": {
+      "count": 1,
+      "sha256": "d545d7c8993d6566b5beada055670f12190250472e1fbf8eacafd81039743804",
+      "rows": [
+        {
+          "fakeId": 96,
+          "userId": 1001,
+          "dialogId": -1001234567890,
+          "messageId": 101,
+          "entityCreateDate": 1760000804
+        }
+      ]
+    }
+  },
+  "secrets": {
+    "SecretChat:60": {
+      "accessHash": 555000111222333,
+      "peerUserId": 1002,
+      "creator": 1,
+      "state": 2,
+      "fingerprint": 1234605616436508552,
+      "myIn": 0,
+      "myOut": 0,
+      "hisIn": 0,
+      "hisLayer": 1,
+      "date": 1760000600,
+      "lastDate": 1760000601,
+      "unread": 0,
+      "keyData": {
+        "b64": "c2VjcmV0LWNoYXQta2V5LW1hdGVyaWFs"
+      },
+      "chatId": 9001
+    },
+    "SecretMessage:61": {
+      "chatId": 9001,
+      "randomId": 1311768467294899695,
+      "outgoing": 1,
+      "date": 1760000602,
+      "kind": 0,
+      "seqIn": 1,
+      "seqOut": 2,
+      "meta": {
+        "b64": ""
+      },
+      "text": "secret hello"
+    }
+  },
+  "files": [
+    {
+      "profile": "fgv2",
+      "path": "synthetic-v3/fgv2/tdata/ayudata.enc",
+      "format": "FGV2",
+      "context": "ayu-snapshot-v1",
+      "size": 122912,
+      "sha256": "ecdc2683d8d62ee881fed3a0bbb795e80a6987e4129d92a44c47ca35fcf37585"
+    },
+    {
+      "profile": "fgv2",
+      "path": "synthetic-v3/fgv2/tdata/ayu_backups/ayudata_backup_1700000000.enc",
+      "format": "FGV2",
+      "context": "ayu-backup-v1:ayudata_backup_1700000000.enc",
+      "size": 122912,
+      "sha256": "d5d096b5348d1374895823c24b2a54968e74f493c4e9c6bb6365f1cf31c4a8b1"
+    },
+    {
+      "profile": "fgv1",
+      "path": "synthetic-v3/fgv1/tdata/ayudata.enc",
+      "format": "FGV1",
+      "context": "ayu-snapshot-v1",
+      "size": 122912,
+      "sha256": "1ce7e25f3bd5d67ca466bcc0718288c321a2b3ef6d09fe027c9d0e1dd248b701"
+    },
+    {
+      "profile": "ayv1",
+      "path": "synthetic-v3/ayv1/tdata/ayudata.enc",
+      "format": "AYV1",
+      "context": "",
+      "size": 122916,
+      "sha256": "8dc9fe07d4ed1ccdff4fe21862495523a28ec0a817e0070326abec0593f0837b"
+    },
+    {
+      "profile": "plain",
+      "path": "synthetic-v3/plain/tdata/ayudata.db",
+      "format": "PLAIN",
+      "context": "",
+      "size": 122880,
+      "sha256": "9a0eeb1c9aa2fac78ab7426f884a0fb1704e6210409bdb5d3db5c4b04337fd66"
+    },
+    {
+      "profile": "ayv2",
+      "path": "synthetic-v3/ayv2/tdata/fresh_backups/freshdata_backup_1700000000.enc",
+      "format": "AYV2",
+      "context": "",
+      "size": 5832,
+      "sha256": "b4d6f302cbb661052b91cee3ac3cb0c7913c934dac02cbaef6e0af782bd4627c"
+    },
+    {
+      "profile": "corrupt-tag",
+      "path": "synthetic-v3/corrupt-tag/tdata/ayudata.enc",
+      "format": "FGV2",
+      "context": "ayu-snapshot-v1",
+      "size": 122912,
+      "sha256": "be08470ba68459b4d3d42caba86fe3b23f76e7e401cfb2545ab001156eb00a2b"
+    },
+    {
+      "profile": "wrong-context",
+      "path": "synthetic-v3/wrong-context/tdata/ayudata.enc",
+      "format": "FGV2",
+      "context": "ayu-snapshot-v1",
+      "size": 122912,
+      "sha256": "5544a7967ab22fbfea44396436d36af50ec17afdcb6aa4d2bd11dd67087787c8"
+    },
+    {
+      "profile": "truncated",
+      "path": "synthetic-v3/truncated/tdata/ayudata.enc",
+      "format": "FGV2",
+      "context": "ayu-snapshot-v1",
+      "size": 122905,
+      "sha256": "8bf9492c4e5cd79be214abd7dbed1fff7782a33af8b85ec1188e15cbe3f8292f"
+    },
+    {
+      "profile": "wrong-key",
+      "path": "synthetic-v3/wrong-key/tdata/ayudata.enc",
+      "format": "FGV2",
+      "context": "ayu-snapshot-v1",
+      "size": 122912,
+      "sha256": "9443840dd3c4607626462bc96d52a65b85c23c134dd36dba28533a63435a65f3"
+    },
+    {
+      "profile": "legacy-plain",
+      "path": "synthetic-v3/legacy-plain/tdata/ayudata.db",
+      "format": "PLAIN",
+      "context": "",
+      "size": 122880,
+      "sha256": "2d69f300bbff87d4b438910f4276fe51990172378a43df2963818724a1ff593e"
+    }
+  ]
+}

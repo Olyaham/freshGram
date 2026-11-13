@@ -1,0 +1,6 @@
+ok: bench: insert with synchronous=NORMAL
+bench: synchronous=NORMAL (1) 1000 commits: 50 ms
+ok: bench: insert with synchronous=FULL
+bench: synchronous=FULL (2) 1000 commits: 62 ms
+ALL OK: 0
+artifacts: /tmp/opencode/bench-btrfs

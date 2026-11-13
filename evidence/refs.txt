@@ -1,0 +1,9 @@
+upstream ref         9b41d8603661b483760d9dc6b9bd3cc92ffec870
+upstream describe    v7.6.0-10-g9b41d86036
+downstream HEAD      92195243547322063b344e12fccbb51d7a568a7e
+downstream describe  9219524354
+merge-base           a76658ba467581dc13689b328340ec381d39d689
+
+commits full:        upstream 24145 downstream 23072
+commits scoped ayu:  upstream 720 downstream 24
+plugins_host:        upstream 146 downstream 0

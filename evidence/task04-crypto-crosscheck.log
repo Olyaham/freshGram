@@ -1,0 +1,3 @@
+AES-IGE vector matches OpenSSL
+AYV1/AYV2/FGV1/FGV2 fixtures authenticate and decrypt byte-identically to the plain snapshot
+row-level ayu2/FGV1 envelopes open under their exact AAD contexts

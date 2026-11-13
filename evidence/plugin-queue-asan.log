@@ -1,0 +1,5 @@
+ok: oversized event is rejected without dropping queued work
+ok: zero event and byte limits reject queue entries
+ok: eviction preserves event-count and byte-budget invariants
+ok: byte budget uses subtraction-safe overflow checks
+QUEUE RESULT: 0

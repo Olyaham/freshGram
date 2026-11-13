@@ -1,0 +1,29 @@
+ok: missing parameter approvals request re-consent
+ok: effective local ports are bounded by approved ports
+ok: manifest write mode does not widen an approved read-only folder
+ok: explicit port approval enables the requested range
+ok: explicit folder approval enables write access
+ok: port intersections preserve disjoint approved ranges
+ok: adjacent approved ranges cover one request range
+ok: an uncovered port requires consent
+ok: invalid approved ranges are rejected
+ALL OK: 0
+ok: oversized event is rejected without dropping queued work
+ok: zero event and byte limits reject queue entries
+ok: eviction preserves event-count and byte-budget invariants
+ok: byte budget uses subtraction-safe overflow checks
+QUEUE RESULT: 0
+ok: round-trip socket pair created
+ok: framed CBOR round-trip
+ok: writer rejects a frame above its byte limit
+ok: oversize socket pair created
+ok: oversize header written
+ok: reader rejects a declared length above its byte limit
+ok: malformed socket pair created
+ok: malformed CBOR frame written
+ok: reader rejects malformed CBOR
+ok: truncated socket pair created
+ok: partial frame written
+ok: reader rejects a frame truncated after its header
+IPC RESULT: 0
+DATABASE TESTS: OK
