@@ -415,6 +415,10 @@ public:
 	void requestItemResize(not_null<const HistoryItem*> item);
 	[[nodiscard]] rpl::producer<not_null<const HistoryItem*>> itemResizeRequest() const;
 	void requestViewResize(not_null<ViewElement*> view);
+	void requestViewsResize(
+		Fn<bool(not_null<const HistoryItem*>)> filter);
+	void requestViewsRepaint(
+		Fn<bool(not_null<const HistoryItem*>)> filter);
 	[[nodiscard]] rpl::producer<not_null<ViewElement*>> viewResizeRequest() const;
 	struct ViewHeightAdjusted {
 		not_null<ViewElement*> view;
@@ -432,6 +436,8 @@ public:
 	[[nodiscard]] rpl::producer<not_null<const History*>> historyUnloaded() const;
 	void notifyItemDataChange(not_null<HistoryItem*> item);
 	[[nodiscard]] rpl::producer<not_null<HistoryItem*>> itemDataChanges() const;
+	void notifyItemPinnedChange(not_null<HistoryItem*> item);
+	[[nodiscard]] rpl::producer<not_null<HistoryItem*>> itemPinnedChanges() const;
 	void notifyReactionsRemoved(ReactionsRemoved update);
 	[[nodiscard]] rpl::producer<ReactionsRemoved> reactionsRemoved() const;
 
@@ -517,6 +523,14 @@ public:
 	[[nodiscard]] rpl::producer<MegagroupParticipant> megagroupParticipantAdded() const;
 	[[nodiscard]] rpl::producer<not_null<UserData*>> megagroupParticipantAdded(
 		not_null<ChannelData*> channel) const;
+
+	struct ChatMember {
+		not_null<ChatData*> chat;
+		not_null<UserData*> user;
+		bool joined = false;
+	};
+	void notifyChatMemberChanged(ChatMember change);
+	[[nodiscard]] rpl::producer<ChatMember> chatMemberChanged() const;
 
 	HistoryItemsList idsToItems(const MessageIdsList &ids) const;
 	MessageIdsList itemsToIds(const HistoryItemsList &items) const;
@@ -625,6 +639,8 @@ public:
 		not_null<const PeerData*> peer,
 		MsgId itemId) const;
 	[[nodiscard]] HistoryItem *message(FullMsgId itemId) const;
+	[[nodiscard]] std::vector<not_null<HistoryItem*>> messagesOf(
+		PeerId peerId) const;
 
 	[[nodiscard]] HistoryItem *nonChannelMessage(MsgId itemId) const;
 
@@ -656,6 +672,9 @@ public:
 	void notifyDocumentLayoutChanged(
 		not_null<const DocumentData*> document);
 	void requestDocumentViewRepaint(not_null<const DocumentData*> document);
+	void requestPollViewRepaint(not_null<const PollData*> poll);
+	void requestTodoListViewRepaint(
+		not_null<const TodoListData*> todolist);
 	void markMediaRead(not_null<const DocumentData*> document);
 
 	void photoLoadProgress(not_null<PhotoData*> photo);
@@ -691,6 +710,7 @@ public:
 	[[nodiscard]] bool unreadWithMentionsBadgeMuted() const;
 	[[nodiscard]] int unreadBadgeIgnoreOne(Dialogs::Key key) const;
 	[[nodiscard]] bool unreadBadgeMutedIgnoreOne(Dialogs::Key key) const;
+	[[nodiscard]] int unreadOnlyMutedBadge() const;
 	[[nodiscard]] rpl::producer<> unreadBadgeChanges() const;
 	void notifyUnreadBadgeChanged();
 
@@ -759,6 +779,8 @@ public:
 		const MTPWebDocument &data,
 		const ImageLocation &thumbnailLocation,
 		const ImageLocation &videoThumbnailLocation);
+	[[nodiscard]] not_null<DocumentData*> venueIconDocument(
+		const QString &icon);
 
 	[[nodiscard]] not_null<WebPageData*> webpage(WebPageId id);
 	not_null<WebPageData*> processWebpage(const MTPWebPage &data);
@@ -1237,6 +1259,7 @@ private:
 	rpl::event_stream<not_null<HistoryItem*>> _itemTextRefreshRequest;
 	rpl::event_stream<DrawToReplyRequest> _drawToReplyRequests;
 	rpl::event_stream<not_null<HistoryItem*>> _itemDataChanges;
+	rpl::event_stream<not_null<HistoryItem*>> _itemPinnedChanges;
 	rpl::event_stream<ReactionsRemoved> _reactionsRemoved;
 	rpl::event_stream<not_null<const HistoryItem*>> _itemRemoved;
 	rpl::event_stream<> _sessionDataAboutToBeCleared;
@@ -1252,6 +1275,7 @@ private:
 	rpl::event_stream<not_null<History*>> _historyChanged;
 	rpl::event_stream<MegagroupParticipant> _megagroupParticipantRemoved;
 	rpl::event_stream<MegagroupParticipant> _megagroupParticipantAdded;
+	rpl::event_stream<ChatMember> _chatMemberChanged;
 	rpl::event_stream<DialogsRowReplacement> _dialogsRowReplacements;
 	rpl::event_stream<ChatListEntryRefresh> _chatListEntryRefreshes;
 	rpl::event_stream<> _unreadBadgeChanges;
@@ -1344,6 +1368,7 @@ private:
 		FullStoryId,
 		base::flat_set<not_null<HistoryItem*>>> _storyItems;
 	base::flat_map<uint64, not_null<HistoryItem*>> _highlightings;
+	base::flat_map<QString, not_null<DocumentData*>> _venueIcons;
 
 	base::flat_set<not_null<WebPageData*>> _webpagesUpdated;
 	base::flat_set<not_null<GameData*>> _gamesUpdated;

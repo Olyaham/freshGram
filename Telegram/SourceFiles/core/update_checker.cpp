@@ -739,22 +739,9 @@ void HttpChecker::start() {
 	auto url = QUrl(path);
 	DEBUG_LOG(("Update Info: requesting update state"));
 	auto request = QNetworkRequest(url);
-	// Qt's HTTP/2 backend does not apply the read-buffer limit.
-	request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
+	request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 	_manager = std::make_unique<QNetworkAccessManager>();
 	_reply = _manager->get(request);
-	_reply->setReadBufferSize(kMaxResponseSize);
-	_reply->connect(_reply, &QNetworkReply::readyRead, [=, queued = false]() mutable {
-		if (!_reply
-			|| queued
-			|| _reply->bytesAvailable() < kMaxResponseSize) {
-			return;
-		}
-		queued = true;
-		crl::on_main(this, [=] {
-			gotResponse();
-		});
-	});
 	_reply->connect(_reply, &QNetworkReply::finished, [=] {
 		gotResponse();
 	});
@@ -769,11 +756,7 @@ void HttpChecker::gotResponse() {
 	}
 
 	cSetLastUpdateCheck(base::unixtime::now());
-	const auto weak = base::make_weak(this);
-	const auto response = _reply->read(kMaxResponseSize);
-	if (!weak) {
-		return;
-	}
+	const auto response = _reply->readAll();
 	clearSentRequest();
 
 	if (response.size() >= kMaxResponseSize || !handleResponse(response)) {
@@ -803,20 +786,15 @@ void HttpChecker::clearSentRequest() {
 	reply->disconnect(reply, &QNetworkReply::finished, nullptr, nullptr);
 	reply->disconnect(reply, &QNetworkReply::errorOccurred, nullptr, nullptr);
 	reply->abort();
-	reply->disconnect();
 	reply->deleteLater();
-	_manager.release()->deleteLater();
+	_manager = nullptr;
 }
 
 void HttpChecker::gotFailure(QNetworkReply::NetworkError e) {
 	LOG(("Update Error: "
 		"could not get current version %1").arg(e));
 	if (const auto reply = base::take(_reply)) {
-		reply->disconnect(reply, &QNetworkReply::readyRead, nullptr, nullptr);
-		reply->disconnect(reply, &QNetworkReply::finished, nullptr, nullptr);
-		reply->disconnect(reply, &QNetworkReply::errorOccurred, nullptr, nullptr);
 		reply->deleteLater();
-		_manager.release()->deleteLater();
 	}
 
 	fail();
@@ -952,6 +930,7 @@ void HttpLoaderActor::sendRequest() {
 	request.setAttribute(
 		QNetworkRequest::HttpPipeliningAllowedAttribute,
 		true);
+	request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 	_reply.reset(_manager.get(request));
 	connect(
 		_reply.get(),
@@ -2153,9 +2132,7 @@ bool checkReadyUpdate() {
 	}
 #ifdef Q_OS_WIN
 	if (CopyFile(updater.absoluteFilePath().toStdWString().c_str(), curUpdater.toStdWString().c_str(), FALSE) == FALSE) {
-		const auto errorCode = GetLastError();
-		LOG(("Update Error: could not copy '%1' to '%2', error code: %3"
-			).arg(updater.absoluteFilePath()).arg(curUpdater).arg(errorCode));
+		DWORD errorCode = GetLastError();
 		if (errorCode == ERROR_ACCESS_DENIED) { // we are in write-protected dir, like Program Files
 			cSetWriteProtected(true);
 			return true;
@@ -2205,12 +2182,7 @@ void UpdateApplication() {
 #elif defined OS_MAC_STORE // OS_WIN_STORE
 			return "https://itunes.apple.com/ae/app/telegram-desktop/id946399090";
 #else // OS_WIN_STORE || OS_MAC_STORE
-			if (KSandbox::isFlatpak()) {
-				return "https://flathub.org/apps/details/org.telegram.desktop";
-			} else if (KSandbox::isSnap()) {
-				return "https://snapcraft.io/telegram-desktop";
-			}
-			return "https://desktop.telegram.org";
+			return "https://github.com/Snowy-Fluffy/freshGram/releases";
 #endif // OS_WIN_STORE || OS_MAC_STORE
 		}();
 		UrlClickHandler::Open(url);

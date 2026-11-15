@@ -5,6 +5,9 @@ the official desktop application for the Telegram messaging service.
 For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
+#include "ayu/features/plugins/plugins_service.h"
+#include "ayu/secret/secret_bridge.h"
+#include "ayu/secret/secret_peer.h"
 #include "window/window_session_controller.h"
 
 #include "apiwrap.h"
@@ -133,6 +136,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_window.h"
 #include "styles/style_dialogs.h"
 #include "styles/style_layers.h" // st::boxLabel
+
+#include "ayu/ayu_settings.h"
+
 
 namespace Window {
 namespace {
@@ -406,7 +412,7 @@ base::weak_ptr<Data::Thread> ForumThreadClickHandler::resolveThread(
 }
 
 MessageHighlightId SearchHighlightId(const QString &query) {
-	auto result = MessageHighlightId{ .quote = { query } };
+	auto result = MessageHighlightId{ .quote = { query.trimmed() } };
 	if (!result.quote.empty()) {
 		result.quoteOffset = kSearchQueryOffsetHint;
 	}
@@ -1545,6 +1551,12 @@ void SessionNavigation::showThread(
 void SessionNavigation::showPeerInfo(
 		not_null<PeerData*> peer,
 		const SectionShow &params) {
+	if (FreshSecret::IsSecretPeer(peer)) {
+		if (const auto real = FreshSecret::RealUser(peer)) {
+			showPeerInfo(real, params);
+		}
+		return;
+	}
 	//if (Adaptive::ThreeColumn()
 	//	&& !Core::App().settings().thirdSectionInfoEnabled()) {
 	//	Core::App().settings().setThirdSectionInfoEnabled(true);
@@ -1737,6 +1749,24 @@ SessionController::SessionController(
 , _defaultChatTheme(std::make_shared<Ui::ChatTheme>())
 , _chatStyle(std::make_unique<Ui::ChatStyle>(session->colorIndicesValue())) {
 	init();
+	FreshSecret::WatchActiveChat(this);
+	FreshPlugins::WatchActiveChat(this);
+
+	// WHY: the window keeps a raw pointer to its root topic or sublist, and
+	// subscribing before its sections lets this close destroy their later
+	// subscriptions before they run, so it stays the only rooted close.
+	if (const auto root = window->id().thread) {
+		const auto topic = root->asTopic();
+		const auto sublist = root->asSublist();
+		if (topic || sublist) {
+			auto destroyed = topic
+				? topic->destroyed()
+				: sublist->destroyed();
+			std::move(destroyed) | rpl::on_next([=] {
+				Core::App().closeWindow(_window);
+			}, _lifetime);
+		}
+	}
 
 	// WHY: the window keeps a raw pointer to its root topic or sublist, and
 	// subscribing before its sections lets this close destroy their later
@@ -2232,7 +2262,11 @@ void SessionController::activateFirstChatsFilter() {
 		return;
 	}
 	_filtersActivated = true;
-	setActiveChatsFilter(session().data().chatsFilters().defaultId());
+
+	const auto &settings = AyuSettings::getInstance();
+	if (!settings.hideAllChatsFolder()) {
+		setActiveChatsFilter(session().data().chatsFilters().defaultId());
+	}
 }
 
 bool SessionController::uniqueChatsInSearchResults(
@@ -3607,6 +3641,9 @@ void SessionController::openPhoto(
 	if (openSharedStory(item) || openFakeItemStory(message.id, stories)) {
 		return;
 	}
+	if (item && item->isFreshSecret()) {
+		FreshSecret::BridgeFor(&session()).mediaOpened(item);
+	}
 	const auto origin = item
 		? Data::FileOrigin(item->fullId())
 		: Data::FileOrigin();
@@ -3645,7 +3682,11 @@ void SessionController::openDocument(
 	const auto item = session().data().message(message.id);
 	if (openSharedStory(item) || openFakeItemStory(message.id, stories)) {
 		return;
-	} else if (showInMediaView) {
+	}
+	if (item && item->isFreshSecret()) {
+		FreshSecret::BridgeFor(&session()).mediaOpened(item);
+	}
+	if (showInMediaView) {
 		if (OptionExternalMediaViewer.value()
 			&& !document->isTheme()
 			&& !HasSavingRestriction(item)) {

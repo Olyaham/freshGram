@@ -111,12 +111,18 @@ mediaviewVolumeToggle: IconButton(mediaviewControlsButton) {
 }
 mediaviewVolumeSkip: 3px;
 
-mediaviewLeft: icon {
+mediaviewLeftTg: icon {
 	{ "mediaview/next_shadow-flip_horizontal", windowShadowFg }
 	{ "mediaview/next-flip_horizontal", mediaviewControlFg }
 };
-mediaviewRight: icon {
+mediaviewRightTg: icon {
 	{ "mediaview/next_shadow", windowShadowFg }
+	{ "mediaview/next", mediaviewControlFg }
+};
+mediaviewLeft: icon {
+	{ "mediaview/next-flip_horizontal", mediaviewControlFg }
+};
+mediaviewRight: icon {
 	{ "mediaview/next", mediaviewControlFg }
 };
 mediaviewSave: icon {{ "mediaview/download", mediaviewControlFg }};
@@ -302,20 +308,32 @@ mediaviewDefaultTop: 120px;
 mediaviewDefaultWidth: 800px;
 mediaviewDefaultHeight: 600px;
 
-mediaviewTitleMinimize: icon{
+mediaviewTitleMinimizeTg: icon{
 	{ "mediaview/title_viewer_shadow_minimize", windowShadowFg },
 	{ "mediaview/title_viewer_button_minimize", mediaviewControlFg },
 };
-mediaviewTitleMaximize: icon{
+mediaviewTitleMaximizeTg: icon{
 	{ "mediaview/title_viewer_shadow_maximize", windowShadowFg },
 	{ "mediaview/title_viewer_button_maximize", mediaviewControlFg },
 };
-mediaviewTitleRestore: icon{
+mediaviewTitleRestoreTg: icon{
 	{ "mediaview/title_viewer_shadow_restore", windowShadowFg },
 	{ "mediaview/title_viewer_button_restore", mediaviewControlFg },
 };
-mediaviewTitleClose: icon{
+mediaviewTitleCloseTg: icon{
 	{ "mediaview/title_viewer_shadow_close", windowShadowFg },
+	{ "mediaview/title_viewer_button_close", mediaviewControlFg },
+};
+mediaviewTitleMinimize: icon{
+	{ "mediaview/title_viewer_button_minimize", mediaviewControlFg },
+};
+mediaviewTitleMaximize: icon{
+	{ "mediaview/title_viewer_button_maximize", mediaviewControlFg },
+};
+mediaviewTitleRestore: icon{
+	{ "mediaview/title_viewer_button_restore", mediaviewControlFg },
+};
+mediaviewTitleClose: icon{
 	{ "mediaview/title_viewer_button_close", mediaviewControlFg },
 };
 mediaviewTitleButton: IconButton(windowTitleButton) {
@@ -352,8 +370,11 @@ mediaviewTitle: WindowTitle(defaultWindowTitle) {
 	closeIconActiveOver: mediaviewTitleClose;
 }
 
-mediaviewTitleButtonMac: icon{
+mediaviewTitleButtonMacTg: icon{
 	{ "mediaview/title_button_shadow_mac", windowShadowFg },
+	{ "mediaview/title_button_mac", mediaviewControlFg },
+};
+mediaviewTitleButtonMac: icon{
 	{ "mediaview/title_button_mac", mediaviewControlFg },
 };
 mediaviewTitleMinimizeMac: icon {{ "mediaview/title_button_minimize_mac", mediaviewBg }};
@@ -644,6 +665,14 @@ storiesEmojiTabbedSearch: TabbedSearch(defaultTabbedSearch) {
 		ripple: emptyRippleAnimation;
 	}
 }
+storiesStripExpandPanelTg: icon{
+	{ "chat/reactions_round_big", storiesComposeBgRipple },
+	{ "chat/reactions_expand_panel", storiesComposeGrayIcon },
+};
+storiesStripExpandDropdownTg: icon{
+	{ "chat/reactions_round_small", storiesComposeBgRipple },
+	{ "chat/reactions_expand_panel", storiesComposeGrayIcon },
+};
 storiesEmojiPan: EmojiPan(defaultEmojiPan) {
 	showAnimation: PanelAnimation(emojiPanAnimation) {
 		fadeBg: storiesComposeBg;
@@ -726,6 +755,7 @@ storiesEmojiPan: EmojiPan(defaultEmojiPan) {
 		menuEmojiViewPack: icon {{ "menu/all_media", storiesComposeWhiteText }};
 		menuEmojiRemoveRecent: icon {{ "menu/cancel", storiesComposeWhiteText }};
 		menuMute: icon {{ "menu/mute", storiesComposeWhiteText }};
+		menuUnmute: icon {{ "menu/unmute", storiesComposeWhiteText }};
 		menuSchedule: icon {{ "menu/calendar", storiesComposeWhiteText }};
 		menuWhenOnline: icon {{ "menu/send_when_online", storiesComposeWhiteText }};
 		menuReply: icon {{ "menu/reply", storiesComposeWhiteText }};
@@ -742,14 +772,8 @@ storiesEmojiPan: EmojiPan(defaultEmojiPan) {
 			{ "chat/reactions_bubble_shadow", windowShadowFg },
 			{ "chat/reactions_bubble", storiesComposeBg },
 		};
-		stripExpandPanel: icon{
-			{ "chat/reactions_round_big", storiesComposeBgRipple },
-			{ "chat/reactions_expand_panel", storiesComposeGrayIcon },
-		};
-		stripExpandDropdown: icon{
-			{ "chat/reactions_round_small", storiesComposeBgRipple },
-			{ "chat/reactions_expand_panel", storiesComposeGrayIcon },
-		};
+		stripExpandPanel: icon{{ "chat/reactions_expand_panel", storiesComposeGrayIcon }};
+		stripExpandDropdown: icon{{ "chat/reactions_expand_panel", storiesComposeGrayIcon }};
 	}
 	autocompleteBottomSkip: 10px;
 }

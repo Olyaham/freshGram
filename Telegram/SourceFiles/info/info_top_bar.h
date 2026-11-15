@@ -101,6 +101,7 @@ public:
 	}
 
 	void showSearch();
+	void highlight();
 
 	void checkBeforeCloseByEscape(Fn<void()> close);
 
@@ -120,6 +121,9 @@ private:
 		rpl::producer<bool> shown);
 	void removeButton(not_null<Ui::RpWidget*> button);
 	void updateControlsVisibility(anim::type animated);
+	void startHighlightAnimation();
+	void performForward();
+	void performDelete();
 
 	[[nodiscard]] bool selectionMode() const;
 	[[nodiscard]] bool storiesTitle() const;
@@ -168,6 +172,8 @@ private:
 	rpl::event_stream<uint64> _storyClicks;
 
 	SelectedItems _selectedItems;
+	Ui::Animations::Simple _a_highlight;
+	bool _highlight = false;
 	bool _canDelete = false;
 	bool _canForward = false;
 	bool _canToggleStoryPin = false;

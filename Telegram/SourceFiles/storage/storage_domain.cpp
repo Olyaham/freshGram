@@ -7,64 +7,54 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/storage_domain.h"
 
+#include "ayu/features/fake_passcode/fake_passcode.h"
 #include "core/version.h"
 #include "storage/details/storage_file_utilities.h"
 #include "storage/serialize_common.h"
+#include "mtproto/mtproto_auth_key.h"
 #include "mtproto/mtproto_config.h"
 #include "main/main_domain.h"
 #include "main/main_account.h"
-#include "base/openssl_help.h"
+#include "wallet/wallet_vault.h"
 #include "base/random.h"
+#include "ayu/ayu_settings.h"
+#include "ayu/data/fresh_vault.h"
+#include "crl/crl_async.h"
+#include "crl/crl_on_main.h"
 #include "tgw/tgw_storage.h"
 
+#include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QFileInfo>
+
+#include <openssl/crypto.h>
+
 namespace Storage {
-
-struct PasscodeWrap final {
-	details::PasscodeKdf kdf;
-	quint32 generation = 0;
-	QByteArray salt;
-	QByteArray keyEncrypted;
-};
-
-// The two legacy flags travel together and are cleared together. legacy says
-// the file carries only the three old blobs, so openKeyEncrypted is whatever
-// the pre-change build wrote there; legacyPasscode says that blob is wrapped
-// under a passcode rather than under the empty string. The parse cannot tell
-// the two apart - both look like a non-empty openKeyEncrypted - so the second
-// flag is set at the point the typed passcode proved which one it is, and it
-// is what lets hasPasscode() and appLockEnabled() keep reporting the truth
-// while a migration that failed to derive its wrap waits for the next start.
-struct KeyData final {
-	QByteArray openSalt;
-	QByteArray openKeyEncrypted;
-	std::vector<PasscodeWrap> passcodeWraps;
-	quint32 committed = 0;
-	bool legacy = false;
-	bool legacyPasscode = false;
-	bool openKeyVerified = false;
-};
-
 namespace {
 
 using namespace details;
 
-enum class ReadKeyDataResult {
-	Success,
-	UnsupportedKdf,
-	Failed,
-};
-
-// A legacy key_data stream holds exactly three blobs, so it is at the end
-// right after infoEncrypted and any bytes past it mean the new layout. The
-// magic word turns "there are extra bytes" into a positive identification.
-// AppVersion does not change with this format, so the version stamped in the
-// file cannot discriminate the two shapes and the migration is driven by the
-// parse-time legacy flag instead. The trailer travels as one appended blob
-// because FileWriteDescriptor writes blobs and hashes the file over exactly
-// those, so raw stream fields would not be covered by its md5.
+// "KD2\0", the key file trailer of Telegram Desktop since 7.3.
 constexpr auto kKeyDataMagic = quint32(0x4B443200);
 constexpr auto kKeyDataFormatVersion = quint32(2);
 constexpr auto kMaxWrapCount = quint32(2);
+constexpr auto kWrapSaltMinSize = 8;
+
+struct KeyFile {
+	QByteArray salt;
+	QByteArray keyEncrypted;
+	QByteArray infoEncrypted;
+	Storage::PasscodeKdf kdf;
+	std::optional<PasscodeWrap> wrap;
+	quint32 generation = 0;
+	bool wrapped = false;
+};
+
+enum class ReadKeyFileResult {
+	Success,
+	UnknownKdf,
+	Failed,
+};
 
 [[nodiscard]] QString BaseGlobalPath() {
 	return cWorkingDir() + u"tdata/"_q;
@@ -86,12 +76,123 @@ constexpr auto kMaxWrapCount = quint32(2);
 	return result;
 }
 
-[[nodiscard]] bool SameWrapKey(const PasscodeWrap &a, const PasscodeWrap &b) {
-	return (a.kdf.kind == b.kdf.kind)
-		&& (a.kdf.memory == b.kdf.memory)
-		&& (a.kdf.time == b.kdf.time)
-		&& (a.kdf.parallel == b.kdf.parallel)
-		&& (a.salt == b.salt);
+[[nodiscard]] ReadKeyFileResult ReadWrappedTrailer(
+		const QByteArray &trailer,
+		KeyFile &file) {
+	auto stream = QDataStream(trailer);
+	stream.setVersion(QDataStream::Qt_5_1);
+	auto magic = quint32();
+	auto version = quint32();
+	auto count = quint32();
+	stream >> magic >> version >> file.generation >> count;
+	if (stream.status() != QDataStream::Ok
+		|| magic != kKeyDataMagic
+		|| version > kKeyDataFormatVersion) {
+		return ReadKeyFileResult::UnknownKdf;
+	} else if (count > kMaxWrapCount) {
+		LOG(("App Error: bad key data wrap count: %1").arg(count));
+		return ReadKeyFileResult::Failed;
+	}
+	file.wrapped = true;
+	auto unknown = false;
+	for (auto i = quint32(); i != count; ++i) {
+		auto kind = quint32();
+		auto generation = quint32();
+		auto wrap = PasscodeWrap();
+		stream
+			>> kind
+			>> generation
+			>> wrap.kdf.memoryKiB
+			>> wrap.kdf.iterations
+			>> wrap.kdf.lanes
+			>> wrap.salt
+			>> wrap.keyEncrypted;
+		if (!CheckStreamStatus(stream)
+			|| wrap.salt.size() < kWrapSaltMinSize) {
+			return ReadKeyFileResult::Failed;
+		} else if (generation != file.generation) {
+			continue;
+		} else if (file.wrap) {
+			LOG(("App Error: duplicate key data wrap generation."));
+			return ReadKeyFileResult::Failed;
+		}
+		wrap.kdf.type = PasscodeKdfType(kind);
+		if (kind > quint32(PasscodeKdfType::Scrypt)
+			|| !PasscodeKdfValid(wrap.kdf)) {
+			unknown = true;
+		}
+		file.wrap = std::move(wrap);
+	}
+	return unknown
+		? ReadKeyFileResult::UnknownKdf
+		: ReadKeyFileResult::Success;
+}
+
+[[nodiscard]] ReadKeyFileResult ReadKeyFile(
+		QDataStream &stream,
+		KeyFile &file) {
+	auto trailer = QByteArray();
+	stream >> file.salt >> file.keyEncrypted >> file.infoEncrypted;
+	if (!stream.atEnd()) {
+		stream >> trailer;
+	}
+	if (!CheckStreamStatus(stream)) {
+		return ReadKeyFileResult::Failed;
+	} else if (file.salt.size() != LocalEncryptSaltSize) {
+		LOG(("App Error: bad salt in info file, size: %1"
+			).arg(file.salt.size()));
+		return ReadKeyFileResult::Failed;
+	} else if (trailer.isEmpty()) {
+		return ReadKeyFileResult::Success;
+	} else if (const auto kdf = DeserializePasscodeKdf(trailer)) {
+		file.kdf = *kdf;
+		return ReadKeyFileResult::Success;
+	}
+	return ReadWrappedTrailer(trailer, file);
+}
+
+[[nodiscard]] QByteArray SerializeWrappedTrailer(
+		quint32 generation,
+		const PasscodeWrap &wrap) {
+	auto result = QByteArray();
+	auto stream = QDataStream(&result, QIODevice::WriteOnly);
+	stream.setVersion(QDataStream::Qt_5_1);
+	stream
+		<< kKeyDataMagic
+		<< kKeyDataFormatVersion
+		<< generation
+		<< quint32(1)
+		<< quint32(wrap.kdf.type)
+		<< generation
+		<< wrap.kdf.memoryKiB
+		<< wrap.kdf.iterations
+		<< wrap.kdf.lanes
+		<< wrap.salt
+		<< wrap.keyEncrypted;
+	return result;
+}
+
+[[nodiscard]] std::optional<PasscodeWrap> WrapToOpen(
+		const KeyFile &file,
+		bool withPasscode) {
+	if (!file.wrapped) {
+		return PasscodeWrap{ file.kdf, file.salt, file.keyEncrypted };
+	} else if (withPasscode) {
+		return file.wrap;
+	} else if (file.keyEncrypted.isEmpty()) {
+		return std::nullopt;
+	}
+	return PasscodeWrap{
+		Storage::PasscodeKdf(),
+		file.salt,
+		file.keyEncrypted
+	};
+}
+
+[[nodiscard]] bool SameWrapKey(
+		const PasscodeWrap &a,
+		const PasscodeWrap &b) {
+	return (a.kdf == b.kdf) && (a.salt == b.salt);
 }
 
 [[nodiscard]] QByteArray WrapLocalKey(
@@ -100,22 +201,22 @@ constexpr auto kMaxWrapCount = quint32(2);
 	Expects(localKey != nullptr);
 	Expects(wrapKey != nullptr);
 
-	EncryptedDescriptor data(MTP::AuthKey::kSize);
+	auto data = EncryptedDescriptor(MTP::AuthKey::kSize);
 	localKey->write(data.stream);
 	return PrepareEncrypted(data, wrapKey);
 }
 
 [[nodiscard]] MTP::AuthKeyPtr UnwrapLocalKey(
-		const QByteArray &keyEncrypted,
+		const QByteArray &encrypted,
 		const MTP::AuthKeyPtr &wrapKey) {
 	if (!wrapKey) {
 		return nullptr;
 	}
-	EncryptedDescriptor data;
-	if (!DecryptLocal(data, keyEncrypted, wrapKey)) {
+	auto data = EncryptedDescriptor();
+	if (!DecryptLocal(data, encrypted, wrapKey)) {
 		return nullptr;
 	}
-	auto key = Serialize::read<MTP::AuthKey::Data>(data.stream);
+	const auto key = Serialize::read<MTP::AuthKey::Data>(data.stream);
 	if (data.stream.status() != QDataStream::Ok || !data.stream.atEnd()) {
 		return nullptr;
 	}
@@ -123,129 +224,21 @@ constexpr auto kMaxWrapCount = quint32(2);
 }
 
 [[nodiscard]] bool WrapOpensLocalKey(
-		const QByteArray &keyEncrypted,
+		const QByteArray &encrypted,
 		const MTP::AuthKeyPtr &wrapKey,
 		const MTP::AuthKeyPtr &localKey) {
-	const auto recovered = UnwrapLocalKey(keyEncrypted, wrapKey);
+	const auto recovered = UnwrapLocalKey(encrypted, wrapKey);
 	return recovered && recovered->equals(localKey);
 }
 
-[[nodiscard]] ReadKeyDataResult ReadKeyData(
-		QDataStream &stream,
-		KeyData &data,
-		QByteArray &infoEncrypted) {
-	stream >> data.openSalt >> data.openKeyEncrypted >> infoEncrypted;
-	if (!CheckStreamStatus(stream)) {
-		return ReadKeyDataResult::Failed;
-	} else if (data.openSalt.size() != LocalEncryptSaltSize) {
-		LOG(("App Error: bad salt in info file, size: %1"
-			).arg(data.openSalt.size()));
-		return ReadKeyDataResult::Failed;
-	}
-	if (stream.atEnd()) {
-		data.legacy = true;
-		return ReadKeyDataResult::Success;
-	}
-	auto trailer = QByteArray();
-	stream >> trailer;
-	if (!CheckStreamStatus(stream)) {
-		return ReadKeyDataResult::Failed;
-	}
-	QBuffer buffer(&trailer);
-	if (!buffer.open(QIODevice::ReadOnly)) {
-		LOG(("App Error: could not open the key data trailer."));
-		return ReadKeyDataResult::Failed;
-	}
-	QDataStream inner(&buffer);
-	inner.setVersion(QDataStream::Qt_5_1);
-
-	auto magic = quint32();
-	auto formatVersion = quint32();
-	auto wrapCount = quint32();
-	inner >> magic >> formatVersion >> data.committed >> wrapCount;
-	if (!CheckStreamStatus(inner)) {
-		return ReadKeyDataResult::Failed;
-	} else if (magic != kKeyDataMagic) {
-		LOG(("App Error: bad key data trailer magic."));
-		return ReadKeyDataResult::Failed;
-	} else if (formatVersion > kKeyDataFormatVersion) {
-		LOG(("App Error: too new key data format: %1").arg(formatVersion));
-		return ReadKeyDataResult::Failed;
-	} else if (wrapCount > kMaxWrapCount) {
-		LOG(("App Error: bad key data wrap count: %1").arg(wrapCount));
-		return ReadKeyDataResult::Failed;
-	}
-	auto unsupportedCost = false;
-	data.passcodeWraps.reserve(wrapCount);
-	for (auto i = quint32(); i != wrapCount; ++i) {
-		auto wrap = PasscodeWrap();
-		inner >> wrap.kdf.kind
-			>> wrap.generation
-			>> wrap.kdf.memory
-			>> wrap.kdf.time
-			>> wrap.kdf.parallel
-			>> wrap.salt
-			>> wrap.keyEncrypted;
-		if (!CheckStreamStatus(inner)) {
-			return ReadKeyDataResult::Failed;
-		} else if (!wrap.kdf.costWithinLimits()) {
-			unsupportedCost = true;
-		} else if (!wrap.kdf.valid()) {
-			LOG(("App Error: bad key data KDF family: %1").arg(wrap.kdf.kind));
-			return ReadKeyDataResult::Failed;
-		}
-		if (wrap.salt.size() < kPasscodeSaltMinSize) {
-			LOG(("App Error: bad key data wrap salt size: %1"
-				).arg(wrap.salt.size()));
-			return ReadKeyDataResult::Failed;
-		}
-		for (const auto &already : data.passcodeWraps) {
-			if (already.generation == wrap.generation) {
-				LOG(("App Error: duplicate key data wrap generation: %1"
-					).arg(wrap.generation));
-				return ReadKeyDataResult::Failed;
-			}
-		}
-		data.passcodeWraps.push_back(std::move(wrap));
-	}
-	return unsupportedCost
-		? ReadKeyDataResult::UnsupportedKdf
-		: ReadKeyDataResult::Success;
-}
-
-void WriteKeyData(
-		FileWriteDescriptor &file,
-		const KeyData &data,
-		const QByteArray &infoEncrypted) {
-	file.writeData(data.openSalt);
-	file.writeData(data.openKeyEncrypted);
-	file.writeData(infoEncrypted);
-	if (data.legacy) {
-		return;
-	}
-	auto trailer = QByteArray();
-	QBuffer buffer(&trailer);
-	const auto opened = buffer.open(QIODevice::WriteOnly);
-	Assert(opened);
-	QDataStream stream(&buffer);
-	stream.setVersion(QDataStream::Qt_5_1);
-	stream
-		<< kKeyDataMagic
-		<< kKeyDataFormatVersion
-		<< data.committed
-		<< quint32(data.passcodeWraps.size());
-	for (const auto &wrap : data.passcodeWraps) {
-		stream
-			<< wrap.kdf.kind
-			<< wrap.generation
-			<< wrap.kdf.memory
-			<< wrap.kdf.time
-			<< wrap.kdf.parallel
-			<< wrap.salt
-			<< wrap.keyEncrypted;
-	}
-	buffer.close();
-	file.writeData(trailer);
+[[nodiscard]] Storage::PasscodeKdf CurrentDefaultPasscodeKdf() {
+	const auto kdf = details::DefaultPasscodeKdf();
+	return {
+		.type = Storage::PasscodeKdfType(kdf.kind),
+		.memoryKiB = kdf.memory,
+		.iterations = kdf.time,
+		.lanes = kdf.parallel,
+	};
 }
 
 } // namespace
@@ -255,8 +248,8 @@ PasscodeVerification::PasscodeVerification(quint64 nonce)
 }
 
 PasscodeDerivation::PasscodeDerivation(
-	std::unique_ptr<PasscodeWrap> wrap,
-	const QByteArray &passcode)
+		std::optional<PasscodeWrap> wrap,
+		const QByteArray &passcode)
 : _wrap(std::move(wrap))
 , _passcode(passcode.constData(), passcode.size()) {
 }
@@ -283,13 +276,10 @@ PasscodeDerivation::~PasscodeDerivation() {
 }
 
 void PasscodeDerivation::run() {
-	if (!_wrap || _passcode.isEmpty()) {
-		return;
-	} else if (_wrap->kdf.kind == 0) {
-		_key = CreateLocalKey(_passcode, _wrap->salt);
+	if (!_wrap) {
 		return;
 	}
-	_key = CreatePasscodeKey(_passcode, _wrap->salt, _wrap->kdf);
+	_key = DerivePasscodeKey(_passcode, _wrap->salt, _wrap->kdf);
 	cleanse();
 }
 
@@ -302,16 +292,9 @@ MTP::AuthKeyPtr PasscodeDerivation::keyFor(const PasscodeWrap &wrap) {
 	if (matched && _key) {
 		return _key;
 	} else if (_cleansed) {
-		if (!matched) {
-			LOG(("App Error: the passcode wrap changed under the derivation."));
-		}
-		return nullptr;
-	} else if (wrap.kdf.kind == 0) {
-		return CreateLocalKey(_passcode, wrap.salt);
-	} else if (_passcode.isEmpty()) {
 		return nullptr;
 	}
-	return CreatePasscodeKey(_passcode, wrap.salt, wrap.kdf);
+	return DerivePasscodeKey(_passcode, wrap.salt, wrap.kdf);
 }
 
 void PasscodeDerivation::cleanse() {
@@ -323,31 +306,60 @@ void PasscodeDerivation::cleanse() {
 
 Domain::Domain(not_null<Main::Domain*> owner, const QString &dataName)
 : _owner(owner)
-, _dataName(dataName)
-, _keyData(std::make_unique<KeyData>()) {
+, _dataName(dataName) {
 }
 
 Domain::~Domain() = default;
 
-StartResult Domain::start(PasscodeDerivation derived) {
-	const auto modern = startModern(derived);
+StartResult Domain::start(
+		const QByteArray &passcode,
+		const PrecomputedPasscodeKey &precomputed) {
+	const auto modern = startModern(passcode, precomputed);
 	if (modern == StartModernResult::Success) {
-		if (_keyData->legacy || _keyDataDirty || _oldVersion < AppVersion) {
+		if (_oldVersion < AppVersion || _keyFileOutdated) {
 			writeAccounts();
 		}
 		return StartResult::Success;
 	} else if (modern == StartModernResult::IncorrectPasscode) {
 		return StartResult::IncorrectPasscode;
+	} else if (modern == StartModernResult::KeyUnavailable) {
+		return StartResult::KeyUnavailable;
 	} else if (modern == StartModernResult::Failed) {
-		// startFromScratch() drops a local key startModern() already read.
+		// startModern() may have already read the local key before failing.
+		_localKey = nullptr;
+		_passcodeKey = nullptr;
+		_passcodeKeySalt = QByteArray();
+		_passcodeKeyEncrypted = QByteArray();
+		_passcodeKdf = Storage::PasscodeKdf();
+		_hasLocalPasscode = false;
 		startFromScratch();
 		return StartResult::Success;
 	}
 	auto legacy = std::make_unique<Main::Account>(_owner, _dataName, 0);
-	const auto result = legacy->legacyStart(derived._passcode);
+	const auto result = legacy->legacyStart(passcode);
 	if (result == StartResult::Success) {
 		_oldVersion = legacy->local().oldMapVersion();
-		startWithSingleAccount(derived._passcode, std::move(legacy));
+		startWithSingleAccount(passcode, std::move(legacy));
+	}
+	return result;
+}
+
+StartResult Domain::start(PasscodeDerivation derived) {
+	auto passcode = derived._passcode;
+	derived.run();
+	if (derived._wrap && !derived._key) {
+		return StartResult::KeyUnavailable;
+	}
+	const auto precomputed = derived._wrap
+		? PrecomputedPasscodeKey{
+			.salt = derived._wrap->salt,
+			.kdf = derived._wrap->kdf,
+			.key = derived._key,
+		}
+		: PrecomputedPasscodeKey();
+	const auto result = start(passcode, precomputed);
+	if (!passcode.isEmpty()) {
+		OPENSSL_cleanse(passcode.data(), passcode.size());
 	}
 	return result;
 }
@@ -368,8 +380,9 @@ void Domain::startWithSingleAccount(
 
 	if (auto localKey = account->local().peekLegacyLocalKey()) {
 		_localKey = std::move(localKey);
-		installLegacyWrap(*_keyData, passcode);
-		migrateFromLegacy(passcode);
+		FreshVault::SetKey(_localKey);
+		AyuSettings::attachVault();
+		[[maybe_unused]] const auto encrypted = encryptLocalKey(passcode);
 		account->start(nullptr);
 	} else {
 		generateLocalKey();
@@ -383,244 +396,135 @@ void Domain::startWithSingleAccount(
 
 void Domain::generateLocalKey() {
 	Expects(_localKey == nullptr);
-	Expects(_keyData->openKeyEncrypted.isEmpty());
-	Expects(_keyData->passcodeWraps.empty());
+	Expects(_passcodeKeySalt.isEmpty());
+	Expects(_passcodeKeyEncrypted.isEmpty());
 
 	auto pass = QByteArray(MTP::AuthKey::kSize, Qt::Uninitialized);
 	base::RandomFill(pass.data(), pass.size());
+	_localKey = CreateLocalKey(pass, RandomSalt());
+	FreshVault::SetKey(_localKey);
+	AyuSettings::attachVault();
+
+	[[maybe_unused]] const auto encrypted = encryptLocalKey(QByteArray());
+}
+
+bool Domain::encryptLocalKey(const QByteArray &passcode) {
+	const auto kdf = passcode.isEmpty()
+		? Storage::PasscodeKdf()
+		: _passcodeKdf;
 	const auto salt = RandomSalt();
-	_localKey = CreateLocalKey(pass, salt);
-
-	installOpenWrap(*_keyData);
-}
-
-void Domain::installOpenWrap(KeyData &data) const {
-	Expects(_localKey != nullptr);
-
-	data.openSalt = RandomSalt();
-	const auto wrapKey = CreateLocalKey(QByteArray(), data.openSalt);
-	data.openKeyEncrypted = WrapLocalKey(_localKey, wrapKey);
-	data.openKeyVerified = WrapOpensLocalKey(
-		data.openKeyEncrypted,
-		wrapKey,
-		_localKey);
-}
-
-// Turning the app lock on drops the open wrap, recording its absence with
-// an empty openKeyEncrypted - never with an empty openSalt. A build of the
-// same AppVersion that predates this format reads only the three legacy
-// blobs: a real-size salt beside an empty wrap makes it fail inside
-// DecryptLocal and ask for a passcode, while an empty salt would make it fail
-// the salt-size check, start from scratch and orphan every account store. So
-// the salt stays 32 real random bytes in both states.
-void Domain::dropOpenWrap(KeyData &data) const {
-	data.openSalt = RandomSalt();
-	data.openKeyEncrypted = QByteArray();
-	data.openKeyVerified = false;
-}
-
-void Domain::installLegacyWrap(
-		KeyData &data,
-		const QByteArray &passcode) const {
-	Expects(_localKey != nullptr);
-
-	data.openSalt = RandomSalt();
-	const auto wrapKey = CreateLocalKey(passcode, data.openSalt);
-	data.openKeyEncrypted = WrapLocalKey(_localKey, wrapKey);
-	data.legacy = true;
-	data.legacyPasscode = !passcode.isEmpty();
-	data.openKeyVerified = passcode.isEmpty()
-		&& WrapOpensLocalKey(data.openKeyEncrypted, wrapKey, _localKey);
-}
-
-MTP::AuthKeyPtr Domain::installPasscodeWrap(
-		KeyData &data,
-		PasscodeDerivation &derived,
-		quint32 generation) const {
-	Expects(_localKey != nullptr);
-	Expects(!derived.empty());
-	Expects(derived._wrap && derived._wrap->keyEncrypted.isEmpty());
-
-	auto wrap = *derived._wrap;
-	wrap.generation = generation;
-	const auto wrapKey = derived.keyFor(wrap);
-	if (!wrapKey) {
-		LOG(("App Error: could not derive the passcode key, family: %1"
-			).arg(wrap.kdf.kind));
-		return nullptr;
+	auto key = DerivePasscodeKey(passcode, salt, kdf);
+	if (!key) {
+		LOG(("App Error: could not derive the passcode key."));
+		return false;
 	}
-	wrap.keyEncrypted = WrapLocalKey(_localKey, wrapKey);
-	if (!WrapOpensLocalKey(wrap.keyEncrypted, wrapKey, _localKey)) {
-		LOG(("App Error: a fresh passcode wrap does not open the local key."));
-		return nullptr;
-	}
-	data.passcodeWraps.push_back(std::move(wrap));
-	return wrapKey;
+	applyPasscodeKey(passcode, salt, kdf, std::move(key));
+	return true;
 }
 
-// Migration keeps "a passcode means the app lock is on", so hasLocalPasscode(),
-// the auto-lock and the lock icon read exactly as they did before it ran. A
-// derivation failure is not allowed to lose either the data or the app lock:
-// the key data is then left in the legacy shape it was read in, which writes
-// back byte for byte what the pre-change build wrote, and the next start
-// simply tries the migration again. In that state openKeyEncrypted still holds
-// the passcode-derived legacy blob, which legacyPasscode records, so the
-// predicates keep reporting a passcode with the app lock armed and every
-// mutator refuses instead of relabelling that blob as an open wrap.
-void Domain::migrateFromLegacy(const QByteArray &passcode) {
-	Expects(_keyData->legacy);
-	Expects(_localKey != nullptr);
+void Domain::applyPasscodeKey(
+		const QByteArray &passcode,
+		const QByteArray &salt,
+		const Storage::PasscodeKdf &kdf,
+		MTP::AuthKeyPtr key) {
+	Expects(key != nullptr);
 
-	if (passcode.isEmpty()) {
-		installOpenWrap(*_keyData);
-		_keyData->passcodeWraps.clear();
-		_keyData->committed = 0;
-	} else {
-		auto fresh = prepareNewWrap(passcode);
-		if (!installPasscodeWrap(*_keyData, fresh, 1)) {
-			return;
-		}
-		dropOpenWrap(*_keyData);
-		_keyData->committed = 1;
-	}
-	_keyData->legacy = false;
-	_keyData->legacyPasscode = false;
-	_keyDataDirty = true;
-	_verificationNonce = 0;
+	_passcodeKdf = passcode.isEmpty() ? Storage::PasscodeKdf() : kdf;
+	_passcodeKeySalt = salt;
+	_passcodeKey = std::move(key);
+
+	EncryptedDescriptor passKeyData(MTP::AuthKey::kSize);
+	_localKey->write(passKeyData.stream);
+	_passcodeKeyEncrypted = PrepareEncrypted(passKeyData, _passcodeKey);
+	_hasLocalPasscode = !passcode.isEmpty();
+	_openKeyVerified = passcode.isEmpty();
+	_keptWrap = std::nullopt;
+	++_keyGeneration;
 }
 
 Domain::StartModernResult Domain::startModern(
-		PasscodeDerivation &derived) {
+		const QByteArray &passcode,
+		const PrecomputedPasscodeKey &precomputed) {
 	const auto name = ComputeKeyName(_dataName);
 
-	FileReadDescriptor file;
-	if (!ReadFile(file, name, BaseGlobalPath())) {
+	FileReadDescriptor keyData;
+	if (!ReadFile(keyData, name, BaseGlobalPath())) {
 		return StartModernResult::Empty;
 	}
 	LOG(("App Info: reading accounts info..."));
 
-	auto parsed = KeyData();
-	auto infoEncrypted = QByteArray();
-	const auto read = ReadKeyData(file.stream, parsed, infoEncrypted);
-	if (read == ReadKeyDataResult::Failed) {
+	auto file = KeyFile();
+	const auto read = ReadKeyFile(keyData.stream, file);
+	if (read == ReadKeyFileResult::Failed) {
 		return StartModernResult::Failed;
-	} else if (read == ReadKeyDataResult::UnsupportedKdf) {
-		return StartModernResult::IncorrectPasscode;
+	} else if (read == ReadKeyFileResult::UnknownKdf) {
+		// WHY: an unknown KDF must neither wipe the data like a broken file
+		// does nor count as a wrong passcode.
+		LOG(("App Error: unknown passcode KDF in info file."));
+		return StartModernResult::KeyUnavailable;
 	}
-	*_keyData = std::move(parsed);
-
-	// Probe the stored open wrap independently of the typed passcode result.
-	// PrepareEncrypted adds a 16-byte prefix to the padded length and key.
-	// Only this ciphertext size can hold the fixed-size local key. Bound
-	// this extra decrypt before it allocates, keeping the selected unwrap
-	// and startup results intact. Compare once that unwrap gives a key.
+	const auto openWrap = WrapToOpen(file, false);
 	constexpr auto kOpenWrapSize = 16
 		+ ((sizeof(uint32) + MTP::AuthKey::kSize + 15) / 16) * 16;
-	auto openKey = (_keyData->openKeyEncrypted.size() == kOpenWrapSize)
-		? UnwrapLocalKey(
-			_keyData->openKeyEncrypted,
-			CreateLocalKey(QByteArray(), _keyData->openSalt))
+	auto openKey = (openWrap
+		&& openWrap->keyEncrypted.size() == kOpenWrapSize)
+		? DerivePasscodeKey(
+			QByteArray(),
+			openWrap->salt,
+			openWrap->kdf)
 		: nullptr;
-
-	auto wrapKey = MTP::AuthKeyPtr();
-	auto localKeyEncrypted = QByteArray();
-	if (_keyData->legacy) {
-		const auto blob = PasscodeWrap{
-			.salt = _keyData->openSalt,
-			.keyEncrypted = _keyData->openKeyEncrypted,
-		};
-		wrapKey = derived.keyFor(blob);
-		if (!wrapKey) {
-			return StartModernResult::IncorrectPasscode;
-		}
-		localKeyEncrypted = blob.keyEncrypted;
-	} else {
-		// A passcode wrap is live only while its generation equals the
-		// committed one. That drops a staged wrap left above committed by a
-		// crash in the middle of a passcode change and a stale wrap left
-		// below it, and it is also what turns an interrupted creation of a
-		// first passcode back into the "no passcode" file it was before.
-		auto live = std::vector<PasscodeWrap>();
-		for (auto &wrap : _keyData->passcodeWraps) {
-			if (wrap.generation == _keyData->committed) {
-				live.push_back(std::move(wrap));
-			}
-		}
-		if (live.size() != _keyData->passcodeWraps.size()) {
-			_keyDataDirty = true;
-		}
-		_keyData->passcodeWraps = std::move(live);
-
-		if (derived.empty()) {
-			if (_keyData->openKeyEncrypted.isEmpty()) {
-				LOG(("App Info: the app lock is on, a passcode is needed."));
-				return StartModernResult::IncorrectPasscode;
-			}
-			wrapKey = CreateLocalKey(QByteArray(), _keyData->openSalt);
-			localKeyEncrypted = _keyData->openKeyEncrypted;
-		} else if (_keyData->passcodeWraps.size() != 1) {
-			LOG(("App Info: no passcode wrap to open the local key with."));
-			return StartModernResult::IncorrectPasscode;
-		} else {
-			const auto &wrap = _keyData->passcodeWraps.front();
-			wrapKey = derived.keyFor(wrap);
-			if (!wrapKey) {
-				LOG(("App Error: passcode KDF family %1 is unavailable."
-					).arg(wrap.kdf.kind));
-				return StartModernResult::IncorrectPasscode;
-			}
-			localKeyEncrypted = wrap.keyEncrypted;
-		}
+	auto openLocalKey = openKey
+		? UnwrapLocalKey(openWrap->keyEncrypted, openKey)
+		: nullptr;
+	auto openInfo = EncryptedDescriptor();
+	const auto openVerified = openLocalKey
+		&& DecryptLocal(openInfo, file.infoEncrypted, openLocalKey);
+	const auto useOpenWrap = openVerified
+		&& (passcode.isEmpty() || file.wrapped);
+	const auto wrap = useOpenWrap
+		? openWrap
+		: WrapToOpen(file, !passcode.isEmpty());
+	if (!wrap) {
+		LOG(("App Info: no passcode wrap to open the local key with."));
+		return StartModernResult::IncorrectPasscode;
+	}
+	_passcodeKey = useOpenWrap
+		? std::move(openKey)
+		: (precomputed.matches(wrap->salt, wrap->kdf)
+			? precomputed.key
+			: DerivePasscodeKey(passcode, wrap->salt, wrap->kdf));
+	if (!_passcodeKey) {
+		LOG(("App Error: could not derive the passcode key."));
+		return StartModernResult::KeyUnavailable;
 	}
 
 	EncryptedDescriptor keyInnerData, info;
-	if (!DecryptLocal(keyInnerData, localKeyEncrypted, wrapKey)) {
+	if (!DecryptLocal(keyInnerData, wrap->keyEncrypted, _passcodeKey)) {
 		LOG(("App Info: could not decrypt pass-protected key from info file, "
 			"maybe bad password..."));
 		return StartModernResult::IncorrectPasscode;
 	}
-	// An authentic envelope that does not hold a local key cannot be told
-	// from an overwritten open field by the empty start alone, so while a
-	// live passcode wrap survives, asking for it beats resetting what that
-	// passcode still opens, and the file stays untouched for the typed
-	// retry. Nothing is published yet here - the candidate key and its
-	// verified-open claim are settled below - so returning is all this
-	// refusal has to do.
 	auto key = Serialize::read<MTP::AuthKey::Data>(keyInnerData.stream);
 	if (keyInnerData.stream.status() != QDataStream::Ok
 		|| !keyInnerData.stream.atEnd()) {
-		if (derived.empty() && _keyData->passcodeWraps.size() == 1) {
-			LOG(("App Info: the open wrap does not hold a local key, "
-				"a passcode is needed."));
-			return StartModernResult::IncorrectPasscode;
-		}
 		LOG(("App Error: could not read pass-protected key from info file"));
 		return StartModernResult::Failed;
 	}
 	_localKey = std::make_shared<MTP::AuthKey>(key);
-	_keyData->openKeyVerified = openKey && openKey->equals(_localKey);
-	openKey = nullptr;
+	FreshVault::SetKey(_localKey);
+	AyuSettings::attachVault();
 
-	if (_keyData->legacy) {
-		_keyData->legacyPasscode = !derived.empty();
-		migrateFromLegacy(derived._passcode);
-	}
+	_passcodeKeyEncrypted = wrap->keyEncrypted;
+	_passcodeKeySalt = wrap->salt;
+	_passcodeKdf = wrap->kdf;
+	_hasLocalPasscode = !useOpenWrap && !passcode.isEmpty();
+	_keyGeneration = file.generation;
+	_keptWrap = useOpenWrap ? file.wrap : std::nullopt;
+	_openKeyVerified = useOpenWrap;
+	_keyFileOutdated = !file.wrapped
+		&& (_passcodeKdf.type != PasscodeKdfType::Pbkdf2);
 
-	// The empty start cannot tell an open wrap that holds another key from a
-	// broken accounts info: only the passcode can, and while a live passcode
-	// wrap survives asking for it is the honest answer. The candidate key and
-	// its verified-open claim were already published above, so a refusal here
-	// withdraws both, exactly as the earlier refusals leave them, and the file
-	// stays untouched for the typed retry. With no passcode wrap there is no
-	// secret left to ask for, so the scratch recovery keeps that case.
-	if (!DecryptLocal(info, infoEncrypted, _localKey)) {
-		if (derived.empty() && _keyData->passcodeWraps.size() == 1) {
-			LOG(("App Info: the open wrap does not open the accounts info, "
-				"a passcode is needed."));
-			_localKey = nullptr;
-			_keyData->openKeyVerified = false;
-			return StartModernResult::IncorrectPasscode;
-		}
+	if (!DecryptLocal(info, file.infoEncrypted, _localKey)) {
 		LOG(("App Error: could not decrypt info."));
 		return StartModernResult::Failed;
 	}
@@ -632,7 +536,7 @@ Domain::StartModernResult Domain::startModern(
 		return StartModernResult::Failed;
 	}
 
-	_oldVersion = file.version;
+	_oldVersion = keyData.version;
 
 	auto tried = base::flat_set<int>();
 	auto sessions = base::flat_set<uint64>();
@@ -680,96 +584,84 @@ Domain::StartModernResult Domain::startModern(
 
 void Domain::writeAccounts() {
 	Expects(!_owner->accounts().empty());
-	Expects(!_keyData->openKeyEncrypted.isEmpty()
-		|| !_keyData->passcodeWraps.empty());
-	Expects(_keyData->passcodeWraps.size() <= 1);
 
-	writeKeyData(*_keyData, false);
-	_keyDataDirty = false;
+	if (!writeKeyData(false)) {
+		LOG(("App Error: could not queue the accounts key file."));
+	}
 }
 
-QByteArray Domain::prepareAccountsInfo() const {
-	Expects(_localKey != nullptr);
+bool Domain::writeKeyData(bool sync) {
+	if (!_localKey || _owner->accounts().empty()) {
+		return false;
+	}
+	const auto path = BaseGlobalPath();
+	if (!QDir().exists(path) && !QDir().mkpath(path)) {
+		return false;
+	}
+
+	// WHY: Telegram Desktop 7.3 rejects a PBKDF2 wrap, while it reads
+	// the three blobs alone as a file of its older versions.
+	const auto wrapped = _hasLocalPasscode
+		&& (_passcodeKdf.type != PasscodeKdfType::Pbkdf2);
+	FileWriteDescriptor key(ComputeKeyName(_dataName), path, sync);
+	key.writeData(wrapped ? RandomSalt() : _passcodeKeySalt);
+	key.writeData(wrapped ? QByteArray() : _passcodeKeyEncrypted);
 
 	const auto &list = _owner->accounts();
+
 	auto keySize = sizeof(qint32) + sizeof(qint32) * list.size();
 
-	EncryptedDescriptor info(keySize);
-	info.stream << qint32(list.size());
+	EncryptedDescriptor keyData(keySize);
+	keyData.stream << qint32(list.size());
 	for (const auto &[index, account] : list) {
-		info.stream << qint32(index);
+		keyData.stream << qint32(index);
 	}
-	info.stream << qint32(_owner->activeForStorage());
-	return PrepareEncrypted(info, _localKey);
-}
+	keyData.stream << qint32(_owner->activeForStorage());
+	key.writeEncrypted(keyData, _localKey);
 
-bool Domain::writeKeyData(const KeyData &data, bool sync) const {
-	const auto path = BaseGlobalPath();
-	if (!QDir().exists(path)) {
-		QDir().mkpath(path);
+	if (wrapped) {
+		key.writeData(SerializeWrappedTrailer(_keyGeneration, {
+			.kdf = _passcodeKdf,
+			.salt = _passcodeKeySalt,
+			.keyEncrypted = _passcodeKeyEncrypted,
+		}));
+	} else if (_keptWrap) {
+		key.writeData(SerializeWrappedTrailer(_keyGeneration, *_keptWrap));
 	}
-
-	FileWriteDescriptor key(ComputeKeyName(_dataName), path, sync);
-	WriteKeyData(key, data, prepareAccountsInfo());
-	return key.finish();
-}
-
-// Unlike writeAccounts(), which queues the bytes and always reports success,
-// this one commits them on the storage thread and answers whether they really
-// reached the disk. Every path that changes which secret opens the local key
-// goes through it, because a removal or a rewrap that only looked like it was
-// written would leave the user with a file none of the secrets they know can
-// open. details::Sync() is deliberately not called afterwards: the sync
-// descriptor already drops any queued entry for the same base and performs the
-// write before finish() returns.
-bool Domain::writeKeyDataChecked(const KeyData &data) const {
-	Expects(!_owner->accounts().empty());
-	Expects(!data.legacy);
-	Expects(!data.openKeyEncrypted.isEmpty() || !data.passcodeWraps.empty());
-	Expects(data.passcodeWraps.size() <= kMaxWrapCount);
-
-	const auto written = writeKeyData(data, true);
-	if (!written) {
-		LOG(("App Error: could not write the accounts key file."));
+	const auto written = key.finish();
+	if (written) {
+		_keyFileOutdated = false;
 	}
 	return written;
 }
 
-// The staged wrap was already proved to open the local key in memory, so what
-// is left to prove is that the bytes the write path put on disk are those same
-// bytes. Comparing the parsed wrap field by field against the staged one and
-// then unwrapping with the key the derivation already produced keeps the whole
-// read-back round trip - a serialization that dropped, reordered or truncated
-// a field still fails here - while paying for the memory-hard derivation once
-// instead of twice: byte-equal salt and parameters can only re-derive the same
-// key, so re-deriving it would prove nothing the comparison has not.
-bool Domain::wrapOnDiskOpensLocalKey(
-		const PasscodeWrap &staged,
-		const MTP::AuthKeyPtr &wrapKey) const {
-	Expects(_localKey != nullptr);
-	Expects(wrapKey != nullptr);
+bool Domain::writeKeyDataChecked() {
+	const auto written = writeKeyData(true);
+	if (!written) {
+		LOG(("App Error: could not synchronously write the accounts key file."));
+	}
+	return written;
+}
 
-	FileReadDescriptor file;
-	if (!ReadFile(file, ComputeKeyName(_dataName), BaseGlobalPath())) {
-		return false;
+void Domain::startFromScratch() {
+	_owner->walletKeyring().clear();
+	if (!removeWalletKeyring()) {
+		LOG(("Wallet Error: could not remove the discarded device keyring."));
 	}
-	auto parsed = KeyData();
-	auto infoEncrypted = QByteArray();
-	const auto read = ReadKeyData(file.stream, parsed, infoEncrypted);
-	if (read != ReadKeyDataResult::Success || parsed.legacy) {
-		return false;
-	}
-	for (const auto &wrap : parsed.passcodeWraps) {
-		if (wrap.generation != staged.generation) {
-			continue;
-		} else if (!SameWrapKey(wrap, staged)
-			|| wrap.keyEncrypted != staged.keyEncrypted) {
-			LOG(("App Error: the staged passcode wrap changed on disk."));
-			return false;
-		}
-		return WrapOpensLocalKey(wrap.keyEncrypted, wrapKey, _localKey);
-	}
-	return false;
+	Tgw::EraseDomainStorage(_owner, _dataName);
+	FreshVault::SetKey(nullptr);
+	_localKey = nullptr;
+	_passcodeKey = nullptr;
+	_passcodeKeySalt = QByteArray();
+	_passcodeKeyEncrypted = QByteArray();
+	_passcodeKdf = Storage::PasscodeKdf();
+	_keptWrap.reset();
+	_hasLocalPasscode = false;
+	_openKeyVerified = false;
+	_verificationNonce = 0;
+	startWithSingleAccount(
+		QByteArray(),
+		std::make_unique<Main::Account>(_owner, _dataName, 0));
 }
 
 WalletEngineValue Domain::readWalletKeyring() const {
@@ -784,7 +676,7 @@ WalletEngineValue Domain::readWalletKeyring() const {
 	} else if (!_localKey) {
 		return { .state = State::Broken };
 	}
-	FileReadDescriptor file;
+	auto file = FileReadDescriptor();
 	if (!ReadEncryptedFile(file, name, path, _localKey)) {
 		return { .state = State::Broken };
 	}
@@ -803,7 +695,7 @@ bool Domain::writeWalletKeyring(const QByteArray &bytes) const {
 	if (!QDir().exists(path) && !QDir().mkpath(path)) {
 		return false;
 	}
-	EncryptedDescriptor data(Serialize::bytearraySize(bytes));
+	auto data = EncryptedDescriptor(Serialize::bytearraySize(bytes));
 	data.stream << bytes;
 	FileWriteDescriptor file(ComputeWalletKeyringName(_dataName), path, true);
 	file.writeEncrypted(data, _localKey);
@@ -826,30 +718,31 @@ bool Domain::removeWalletKeyring() {
 	return result;
 }
 
-void Domain::startFromScratch() {
-	if (!removeWalletKeyring()) {
-		LOG(("Wallet Error: could not remove the discarded device keyring."));
+std::optional<PasscodeWrap> Domain::wrapToOpen() const {
+	if (_hasLocalPasscode) {
+		return PasscodeWrap{
+			_passcodeKdf,
+			_passcodeKeySalt,
+			_passcodeKeyEncrypted
+		};
+	} else if (_keptWrap) {
+		return _keptWrap;
+	} else if (_localKey && !_passcodeKeySalt.isEmpty()) {
+		return PasscodeWrap{
+			_passcodeKdf,
+			_passcodeKeySalt,
+			_passcodeKeyEncrypted
+		};
 	}
-	Tgw::EraseDomainStorage(_owner, _dataName);
-	*_keyData = KeyData();
-	_keyDataDirty = false;
-	_verificationNonce = 0;
-	_localKey = nullptr;
-	startWithSingleAccount(
-		QByteArray(),
-		std::make_unique<Main::Account>(_owner, _dataName, 0));
-}
-
-std::unique_ptr<PasscodeWrap> Domain::wrapToOpen() const {
-	if (_keyData->legacy || _keyData->legacyPasscode) {
-		return std::make_unique<PasscodeWrap>(PasscodeWrap{
-			.salt = _keyData->openSalt,
-			.keyEncrypted = _keyData->openKeyEncrypted,
-		});
-	} else if (_keyData->passcodeWraps.size() != 1) {
-		return nullptr;
+	auto file = FileReadDescriptor();
+	if (!ReadFile(file, ComputeKeyName(_dataName), BaseGlobalPath())) {
+		return std::nullopt;
 	}
-	return std::make_unique<PasscodeWrap>(_keyData->passcodeWraps.front());
+	auto parsed = KeyFile();
+	if (ReadKeyFile(file.stream, parsed) != ReadKeyFileResult::Success) {
+		return std::nullopt;
+	}
+	return WrapToOpen(parsed, true);
 }
 
 PasscodeDerivation Domain::prepareOpen(const QByteArray &passcode) const {
@@ -858,26 +751,14 @@ PasscodeDerivation Domain::prepareOpen(const QByteArray &passcode) const {
 
 PasscodeDerivation Domain::prepareNewWrap(const QByteArray &passcode) const {
 	return PasscodeDerivation(
-		std::make_unique<PasscodeWrap>(PasscodeWrap{
-			.kdf = DefaultPasscodeKdf(),
-			.salt = RandomSalt(),
-		}),
+		PasscodeWrap{
+			CurrentDefaultPasscodeKdf(),
+			RandomSalt(),
+			QByteArray()
+		},
 		passcode);
 }
 
-// The only decisions this makes before the derivation runs are which wrap the
-// passcode has to open and whether such a wrap exists at all; neither depends
-// on what was typed and so neither tells an attacker anything about it. From
-// there a wrong passcode and the right one walk the same derivation and the
-// same unwrap attempt, and the verdict is the comparison of the recovered key
-// with the one already in memory - the typed passcode is never needed to open
-// the file at start, only to prove it is the one the wrap was made from.
-//
-// The retained legacy state carries no passcode wrap: the only secret that
-// opens the local key there is the passcode-derived blob the pre-change build
-// left in openKeyEncrypted, so it is checked exactly the way startModern()
-// opens it. That state reports a passcode with the app lock armed, and this
-// leg is what lets the lock it arms be opened by the passcode that armed it.
 bool Domain::checkPasscode(PasscodeDerivation derived) const {
 	Expects(_localKey != nullptr);
 
@@ -908,210 +789,361 @@ std::optional<PasscodeVerification> Domain::verifyPasscode(
 }
 
 bool Domain::accepts(PasscodeVerification verification) const {
-	return _verificationNonce && (verification._nonce == _verificationNonce);
+	return _verificationNonce
+		&& (verification._nonce == _verificationNonce);
 }
 
-SetPasscodeResult Domain::setPasscode(
-		const QByteArray &passcode,
-		PasscodeVerification verification) {
-	if (passcode.isEmpty()) {
-		return changePasscode(nullptr, verification);
-	}
-	auto derived = prepareNewWrap(passcode);
-	return changePasscode(&derived, verification);
-}
-
-SetPasscodeResult Domain::setPasscode(
-		PasscodeDerivation derived,
-		PasscodeVerification verification) {
-	Expects(!derived.empty());
-
-	return changePasscode(&derived, verification);
-}
-
-// A passcode change is staged so that no crash window can leave a file only a
-// passcode nobody has typed can open. The new wrap is written beside the old
-// one first, with the committed generation left where it was, so a start that
-// happens in that window drops the staged wrap by generation and finds exactly
-// the previous truth; the bytes are then read back from disk and proved to
-// open the local key, and only after that does a second write strip the old
-// wrap and move committed forward. No write on this path ever adds a fresh
-// open wrap, because a file carrying both the old passcode wrap and a fresh
-// open wrap would keep the old passcode working while silently turning the app
-// lock off - which no reconciliation rule at the next start can tell from an
-// intended state. A removal is the mirror of the same rule and needs no
-// staging: nothing new has to be proved, so it is a single atomic checked
-// write of the open wrap with no passcode wrap left.
-//
-// This is the passcode-role mutator and it does not move the app-lock role.
-// The open wrap is dropped only where setPasscode() creates a first passcode,
-// the one case that has to keep the Settings behaviour of "setting a passcode
-// locks the app"; createPasscodeWithoutAppLock() runs the same staged
-// sequence for a first passcode in the wallet-only role and keeps the
-// verified open wrap it already has, and a passcode change carries whatever
-// open-wrap state the file already had straight through. A file still in the
-// legacy shape is refused outright, because its openKeyEncrypted may be the
-// passcode-derived blob and nothing here could honestly relabel that as an
-// open wrap.
-SetPasscodeResult Domain::changePasscode(
-		PasscodeDerivation *derived,
-		PasscodeVerification verification) {
+bool Domain::wrapOnDiskOpensLocalKey(
+		const PasscodeWrap &wrap,
+		const MTP::AuthKeyPtr &wrapKey) const {
 	Expects(_localKey != nullptr);
+	Expects(wrapKey != nullptr);
 
-	const auto singleUse = gsl::finally([&] { _verificationNonce = 0; });
-
-	if (_keyData->legacy) {
-		LOG(("App Error: refusing a passcode change before the migration."));
-		return SetPasscodeResult::Failed;
-	} else if (!_keyData->passcodeWraps.empty() && !accepts(verification)) {
-		return SetPasscodeResult::NeedsVerification;
-	} else if (derived) {
-		return installPasscode(*derived, !_keyData->passcodeWraps.empty());
+	auto file = FileReadDescriptor();
+	if (!ReadFile(file, ComputeKeyName(_dataName), BaseGlobalPath())) {
+		return false;
 	}
-	auto updated = *_keyData;
-	updated.passcodeWraps.clear();
-	updated.committed = _keyData->committed + 1;
-	installOpenWrap(updated);
-
-	Assert(!updated.openKeyEncrypted.isEmpty());
-	if (!writeKeyDataChecked(updated)) {
-		return SetPasscodeResult::Failed;
+	auto parsed = KeyFile();
+	if (ReadKeyFile(file.stream, parsed) != ReadKeyFileResult::Success) {
+		return false;
 	}
-	*_keyData = std::move(updated);
-	_keyDataDirty = false;
-
-	_verificationNonce = 0;
-	_passcodeKeyChanged.fire({});
-	return SetPasscodeResult::Success;
+	const auto stored = (parsed.wrapped && parsed.wrap)
+		? parsed.wrap
+		: std::optional<PasscodeWrap>(PasscodeWrap{
+			parsed.kdf,
+			parsed.salt,
+			parsed.keyEncrypted
+		});
+	return stored
+		&& SameWrapKey(*stored, wrap)
+		&& (stored->keyEncrypted == wrap.keyEncrypted)
+		&& WrapOpensLocalKey(stored->keyEncrypted, wrapKey, _localKey);
 }
 
 SetPasscodeResult Domain::installPasscode(
 		PasscodeDerivation &derived,
 		bool keepOpenWrap) {
-	const auto generation = _keyData->committed + 1;
-	auto staged = *_keyData;
-	const auto wrapKey = installPasscodeWrap(staged, derived, generation);
+	if (!_localKey || !derived._wrap || derived.empty()) {
+		return SetPasscodeResult::Failed;
+	}
+	auto staged = *derived._wrap;
+	const auto wrapKey = derived.keyFor(staged);
 	if (!wrapKey) {
 		return SetPasscodeResult::Failed;
-	} else if (!writeKeyDataChecked(staged)) {
+	}
+	staged.keyEncrypted = WrapLocalKey(_localKey, wrapKey);
+	if (staged.keyEncrypted.isEmpty()
+		|| !WrapOpensLocalKey(staged.keyEncrypted, wrapKey, _localKey)) {
 		return SetPasscodeResult::Failed;
-	} else if (!wrapOnDiskOpensLocalKey(
-			staged.passcodeWraps.back(),
-			wrapKey)) {
-		if (!writeKeyDataChecked(*_keyData)) {
-			LOG(("App Error: could not drop the staged passcode wrap."));
+	}
+
+	const auto oldPasscodeKey = _passcodeKey;
+	const auto oldPasscodeKeySalt = _passcodeKeySalt;
+	const auto oldPasscodeKeyEncrypted = _passcodeKeyEncrypted;
+	const auto oldPasscodeKdf = _passcodeKdf;
+	const auto oldGeneration = _keyGeneration;
+	const auto oldKeptWrap = _keptWrap;
+	const auto oldHasLocalPasscode = _hasLocalPasscode;
+	const auto oldOpenKeyVerified = _openKeyVerified;
+	const auto oldKeyFileOutdated = _keyFileOutdated;
+	if (keepOpenWrap) {
+		_keptWrap = staged;
+		_hasLocalPasscode = false;
+	} else {
+		_passcodeKey = wrapKey;
+		_passcodeKeySalt = staged.salt;
+		_passcodeKeyEncrypted = staged.keyEncrypted;
+		_passcodeKdf = staged.kdf;
+		_keptWrap = std::nullopt;
+		_hasLocalPasscode = true;
+		_openKeyVerified = false;
+	}
+	++_keyGeneration;
+	const auto restore = [&] {
+		_passcodeKey = oldPasscodeKey;
+		_passcodeKeySalt = oldPasscodeKeySalt;
+		_passcodeKeyEncrypted = oldPasscodeKeyEncrypted;
+		_passcodeKdf = oldPasscodeKdf;
+		_keyGeneration = oldGeneration;
+		_keptWrap = oldKeptWrap;
+		_hasLocalPasscode = oldHasLocalPasscode;
+		_openKeyVerified = oldOpenKeyVerified;
+		_keyFileOutdated = oldKeyFileOutdated;
+	};
+	auto committed = false;
+	const auto rollback = gsl::finally([&] {
+		if (!committed) {
+			restore();
+		}
+	});
+	if (!writeKeyDataChecked()) {
+		return SetPasscodeResult::Failed;
+	}
+	if (!wrapOnDiskOpensLocalKey(staged, wrapKey)) {
+		restore();
+		committed = true;
+		if (!writeKeyDataChecked()) {
+			LOG(("App Error: could not restore the previous passcode wrap."));
 		}
 		return SetPasscodeResult::Failed;
 	}
-	auto updated = *_keyData;
-	updated.passcodeWraps.clear();
-	updated.passcodeWraps.push_back(staged.passcodeWraps.back());
-	updated.committed = generation;
-	if (!keepOpenWrap) {
-		dropOpenWrap(updated);
-	}
-
-	Assert(!updated.passcodeWraps.empty());
-	if (!writeKeyDataChecked(updated)) {
-		return SetPasscodeResult::Failed;
-	}
-	*_keyData = std::move(updated);
-	_keyDataDirty = false;
-
+	committed = true;
 	_verificationNonce = 0;
-	_passcodeKeyChanged.fire({});
+	finishPasscodeChange();
 	return SetPasscodeResult::Success;
+}
+
+SetPasscodeResult Domain::setPasscode(
+		PasscodeDerivation derived,
+		PasscodeVerification verification) {
+	const auto hasPasscode = this->hasPasscode();
+	const auto singleUse = gsl::finally([&] { _verificationNonce = 0; });
+	if (hasPasscode && !accepts(verification)) {
+		return SetPasscodeResult::NeedsVerification;
+	}
+	return installPasscode(
+		derived,
+		!_hasLocalPasscode && _keptWrap.has_value());
 }
 
 SetPasscodeResult Domain::createPasscodeWithoutAppLock(
 		PasscodeDerivation derived) {
-	Expects(_localKey != nullptr);
-
 	const auto singleUse = gsl::finally([&] { _verificationNonce = 0; });
-
-	if (_keyData->legacy || _keyData->legacyPasscode) {
-		LOG(("App Error: refusing a passcode without the app lock "
-			"before the migration."));
-		return SetPasscodeResult::Failed;
-	} else if (!_keyData->passcodeWraps.empty()) {
+	if (_hasLocalPasscode || hasPasscode()) {
 		return SetPasscodeResult::NeedsVerification;
-	} else if (_keyData->openKeyEncrypted.isEmpty()
-		|| !_keyData->openKeyVerified) {
-		LOG(("App Error: refusing a passcode without the app lock "
-			"over an unverified open wrap."));
+	} else if (!_openKeyVerified || !_localKey) {
 		return SetPasscodeResult::Failed;
 	}
 	return installPasscode(derived, true);
 }
 
-// Turning the lock off installs an open wrap over a file a passcode still
-// protects - the same weakening of the data at rest a removal is - so it
-// carries the same proof a removal does. Turning it on proves nothing new
-// and only needs a passcode wrap to exist. The gsl::finally still spends the
-// nonce on every exit, whichever way the lock moves, so a token that
-// authorized one change cannot authorize another.
 SetPasscodeResult Domain::setAppLockEnabled(
 		bool enabled,
 		PasscodeVerification verification) {
-	Expects(_localKey != nullptr);
-
 	const auto singleUse = gsl::finally([&] { _verificationNonce = 0; });
-
-	const auto hasWrap = !_keyData->passcodeWraps.empty();
-	if (_keyData->legacy) {
-		LOG(("App Error: refusing an app lock change before the migration."));
-		return SetPasscodeResult::Failed;
-	} else if ((enabled && !hasWrap)
-		|| (!enabled && hasWrap && !accepts(verification))) {
+	if (enabled == _hasLocalPasscode) {
+		return SetPasscodeResult::Success;
+	} else if (enabled && !_keptWrap) {
 		return SetPasscodeResult::NeedsVerification;
-	}
-	auto updated = *_keyData;
-	if (enabled) {
-		dropOpenWrap(updated);
-	} else {
-		installOpenWrap(updated);
-	}
-	if (!writeKeyDataChecked(updated)) {
+	} else if (!enabled && hasPasscode() && !accepts(verification)) {
+		return SetPasscodeResult::NeedsVerification;
+	} else if (!_localKey) {
 		return SetPasscodeResult::Failed;
 	}
-	*_keyData = std::move(updated);
-	_keyDataDirty = false;
 
-	_verificationNonce = 0;
-	_passcodeKeyChanged.fire({});
+	const auto oldPasscodeKey = _passcodeKey;
+	const auto oldPasscodeKeySalt = _passcodeKeySalt;
+	const auto oldPasscodeKeyEncrypted = _passcodeKeyEncrypted;
+	const auto oldPasscodeKdf = _passcodeKdf;
+	const auto oldGeneration = _keyGeneration;
+	const auto oldKeptWrap = _keptWrap;
+	const auto oldHasLocalPasscode = _hasLocalPasscode;
+	const auto oldOpenKeyVerified = _openKeyVerified;
+	const auto oldKeyFileOutdated = _keyFileOutdated;
+	auto committed = false;
+	const auto rollback = gsl::finally([&] {
+		if (committed) {
+			return;
+		}
+		_passcodeKey = oldPasscodeKey;
+		_passcodeKeySalt = oldPasscodeKeySalt;
+		_passcodeKeyEncrypted = oldPasscodeKeyEncrypted;
+		_passcodeKdf = oldPasscodeKdf;
+		_keyGeneration = oldGeneration;
+		_keptWrap = oldKeptWrap;
+		_hasLocalPasscode = oldHasLocalPasscode;
+		_openKeyVerified = oldOpenKeyVerified;
+		_keyFileOutdated = oldKeyFileOutdated;
+	});
+	if (enabled) {
+		_passcodeKey = nullptr;
+		_passcodeKeySalt = _keptWrap->salt;
+		_passcodeKeyEncrypted = _keptWrap->keyEncrypted;
+		_passcodeKdf = _keptWrap->kdf;
+		_keptWrap = std::nullopt;
+		_hasLocalPasscode = true;
+		_openKeyVerified = false;
+	} else {
+		_keptWrap = PasscodeWrap{
+			_passcodeKdf,
+			_passcodeKeySalt,
+			_passcodeKeyEncrypted
+		};
+		_passcodeKeySalt = RandomSalt();
+		_passcodeKdf = Storage::PasscodeKdf();
+		_passcodeKey = DerivePasscodeKey(
+			QByteArray(),
+			_passcodeKeySalt,
+			_passcodeKdf);
+		if (!_passcodeKey) {
+			return SetPasscodeResult::Failed;
+		}
+		_passcodeKeyEncrypted = WrapLocalKey(_localKey, _passcodeKey);
+		_hasLocalPasscode = false;
+		_openKeyVerified = true;
+	}
+	++_keyGeneration;
+	if (_passcodeKeyEncrypted.isEmpty() || !writeKeyDataChecked()) {
+		return SetPasscodeResult::Failed;
+	}
+	committed = true;
+	finishPasscodeChange();
 	return SetPasscodeResult::Success;
 }
 
-// Main::Domain::removePasscodeIfEmpty() calls this after Local::reset() has
-// destroyed every store the local key protected. Nothing remains for the old
-// passcode to guard or to ask for it - the account it belonged to is gone.
-// Wallet's confirmed forgotten-passcode reset calls it after the shared
-// keyring and all signed-in custody records are gone. DropUnusedPasscode()
-// calls it when the verified app lock is off and no live keyring entry uses
-// the Passcode policy, at startup, logout and terminal wallet operations.
-// Each caller establishes that the passcode guards nothing left to ask
-// for, which is why this removal carries no verification and has its own
-// name instead of being reachable through setPasscode(). The write stays
-// checked so failure does not claim the passcode was removed.
 void Domain::clearPasscodeAfterReset() {
-	Expects(_localKey != nullptr);
-
-	auto updated = *_keyData;
-	updated.legacy = false;
-	updated.legacyPasscode = false;
-	updated.passcodeWraps.clear();
-	updated.committed = _keyData->committed + 1;
-	installOpenWrap(updated);
-
-	Assert(!updated.openKeyEncrypted.isEmpty());
-	if (!writeKeyDataChecked(updated)) {
+	if (!_localKey) {
 		return;
 	}
-	*_keyData = std::move(updated);
-	_keyDataDirty = false;
+	const auto oldPasscodeKey = _passcodeKey;
+	const auto oldPasscodeKeySalt = _passcodeKeySalt;
+	const auto oldPasscodeKeyEncrypted = _passcodeKeyEncrypted;
+	const auto oldPasscodeKdf = _passcodeKdf;
+	const auto oldGeneration = _keyGeneration;
+	const auto oldKeptWrap = _keptWrap;
+	const auto oldHasLocalPasscode = _hasLocalPasscode;
+	const auto oldOpenKeyVerified = _openKeyVerified;
+	const auto oldKeyFileOutdated = _keyFileOutdated;
+	auto committed = false;
+	const auto rollback = gsl::finally([&] {
+		if (committed) {
+			return;
+		}
+		_passcodeKey = oldPasscodeKey;
+		_passcodeKeySalt = oldPasscodeKeySalt;
+		_passcodeKeyEncrypted = oldPasscodeKeyEncrypted;
+		_passcodeKdf = oldPasscodeKdf;
+		_keyGeneration = oldGeneration;
+		_keptWrap = oldKeptWrap;
+		_hasLocalPasscode = oldHasLocalPasscode;
+		_openKeyVerified = oldOpenKeyVerified;
+		_keyFileOutdated = oldKeyFileOutdated;
+	});
+	_passcodeKeySalt = RandomSalt();
+	_passcodeKdf = Storage::PasscodeKdf();
+	_passcodeKey = DerivePasscodeKey(
+		QByteArray(),
+		_passcodeKeySalt,
+		_passcodeKdf);
+	if (!_passcodeKey) {
+		return;
+	}
+	_passcodeKeyEncrypted = WrapLocalKey(_localKey, _passcodeKey);
+	_keptWrap = std::nullopt;
+	_hasLocalPasscode = false;
+	_openKeyVerified = true;
+	++_keyGeneration;
+	if (_passcodeKeyEncrypted.isEmpty() || !writeKeyDataChecked()) {
+		return;
+	}
+	committed = true;
 	_verificationNonce = 0;
+	FreshFakePasscode::RealPasscodeChanged(QByteArray());
+	finishPasscodeChange();
+}
 
+bool Domain::checkPasscode(const QByteArray &passcode) const {
+	return checkPasscodeResult(passcode) == PasscodeCheck::Correct;
+}
+
+PasscodeCheck Domain::checkPasscodeResult(const QByteArray &passcode) const {
+	const auto input = passcodeKdfInput();
+	if (!input) {
+		return PasscodeCheck::Failed;
+	}
+	return checkPasscodeKey({
+		.salt = input->salt,
+		.kdf = input->kdf,
+		.key = DerivePasscodeKey(passcode, input->salt, input->kdf),
+	});
+}
+
+PasscodeCheck Domain::checkPasscodeKey(
+		const PrecomputedPasscodeKey &precomputed) const {
+	if (!precomputed.key) {
+		return PasscodeCheck::Failed;
+	}
+	const auto wrap = wrapToOpen();
+	if (!wrap || !precomputed.matches(wrap->salt, wrap->kdf)) {
+		return PasscodeCheck::Wrong;
+	}
+	return _localKey
+		&& WrapOpensLocalKey(wrap->keyEncrypted, precomputed.key, _localKey)
+		? PasscodeCheck::Correct
+		: PasscodeCheck::Wrong;
+}
+
+bool Domain::setPasscode(const QByteArray &passcode) {
+	Expects(!_passcodeKeySalt.isEmpty());
+	Expects(_localKey != nullptr);
+
+	if (!encryptLocalKey(passcode)) {
+		return false;
+	}
+	writeAccounts();
+	FreshFakePasscode::RealPasscodeChanged(passcode);
+	finishPasscodeChange();
+	return true;
+}
+
+void Domain::finishPasscodeChange() {
 	_passcodeKeyChanged.fire({});
+}
+
+void Domain::setPasscodeAsync(
+		const QByteArray &passcode,
+		const Storage::PasscodeKdf &kdf,
+		Fn<void(bool)> done) {
+	Expects(_localKey != nullptr);
+
+	const auto useKdf = passcode.isEmpty()
+		? Storage::PasscodeKdf()
+		: kdf;
+	const auto salt = RandomSalt();
+	auto fake = std::make_shared<FreshFakePasscode::RebuildTask>(
+		FreshFakePasscode::PrepareRebuild(passcode, useKdf));
+	crl::async([=, weak = base::make_weak(this)] {
+		auto key = DerivePasscodeKey(passcode, salt, useKdf);
+		if (key) {
+			FreshFakePasscode::ComputeRebuild(*fake);
+		}
+		crl::on_main([=, key = std::move(key)]() mutable {
+			const auto strong = weak.get();
+			if (!strong || !key || !fake->ok) {
+				done(false);
+				return;
+			}
+			strong->applyPasscodeKey(passcode, salt, useKdf, std::move(key));
+			strong->writeAccounts();
+			if (!FreshFakePasscode::ApplyRebuild(*fake)) {
+				LOG(("App Error: could not persist rebuilt fake passcodes."));
+			}
+			strong->finishPasscodeChange();
+			done(true);
+		});
+	});
+}
+
+auto Domain::passcodeKdfInput() const -> std::optional<PasscodeKdfInput> {
+	if (_localKey) {
+		if (const auto wrap = wrapToOpen()) {
+			return PasscodeKdfInput{ wrap->salt, wrap->kdf };
+		}
+		return std::nullopt;
+	}
+	FileReadDescriptor keyData;
+	if (!ReadFile(keyData, ComputeKeyName(_dataName), BaseGlobalPath())) {
+		return std::nullopt;
+	}
+	auto file = KeyFile();
+	if (ReadKeyFile(keyData.stream, file) != ReadKeyFileResult::Success) {
+		return std::nullopt;
+	}
+	const auto wrap = WrapToOpen(file, true);
+	if (!wrap) {
+		return std::nullopt;
+	}
+	return PasscodeKdfInput{ wrap->salt, wrap->kdf };
 }
 
 int Domain::oldVersion() const {
@@ -1126,17 +1158,16 @@ rpl::producer<> Domain::localPasscodeChanged() const {
 	return _passcodeKeyChanged.events();
 }
 
+bool Domain::hasLocalPasscode() const {
+	return _hasLocalPasscode;
+}
+
 bool Domain::hasPasscode() const {
-	return !_keyData->passcodeWraps.empty() || _keyData->legacyPasscode;
+	return _hasLocalPasscode || _keptWrap.has_value();
 }
 
 bool Domain::appLockEnabled() const {
-	return _keyData->legacyPasscode || !_keyData->openKeyVerified;
-}
-
-bool Domain::hasLocalPasscode() const {
-	// This historical API means verified app locking, not a wallet passcode.
-	return appLockEnabled();
+	return _hasLocalPasscode;
 }
 
 } // namespace Storage

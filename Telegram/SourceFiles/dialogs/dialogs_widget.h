@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "api/api_peer_search.h"
+#include "base/flat_set.h"
 #include "base/timer.h"
 #include "dialogs/dialogs_key.h"
 #include "window/section_widget.h"
@@ -77,7 +78,6 @@ namespace Dialogs {
 
 extern const char kOptionForumHideChatsList[];
 
-class BottomButton;
 struct RowDescriptor;
 class Row;
 class FakeRow;
@@ -163,6 +163,8 @@ protected:
 	void paintEvent(QPaintEvent *e) override;
 
 private:
+	class BottomButton;
+
 	struct SearchProcessState {
 		base::flat_map<QString, MTPmessages_Messages> cache;
 		base::flat_map<mtpRequestId, QString> queries;
@@ -191,6 +193,8 @@ private:
 	bool search(bool inCache = false, SearchRequestDelay after = {});
 	void searchTopics();
 	void searchMore();
+	void searchDeleted();
+	void applyDeletedAll();
 
 	void slideFinished();
 	void searchReceived(
@@ -438,6 +442,12 @@ private:
 	ChatSearchTab _searchQueryTab = {};
 	ChannelData *_searchQueryCommunity = nullptr;
 	ChatTypeFilter _searchQueryFilter = {};
+	SearchMediaFilter _searchQueryMedia = SearchMediaFilter::All;
+	int _deletedSearchToken = 0;
+	std::vector<not_null<HistoryItem*>> _deletedAll;
+	int _searchClientCount = 0;
+	base::flat_set<SearchMediaFilter> _typeRejectedWithAuthor;
+	int _searchClientEmptyPages = 0;
 	bool _searchQueryFromArchive = true;
 
 	Ui::Controls::SwipeBackResult _swipeBackData;
@@ -454,6 +464,9 @@ private:
 
 	Api::PeerSearch _peerSearch;
 	Api::SingleMessageSearch _singleMessageSearch;
+
+	std::vector<not_null<PeerData*>> _idSearchResults;
+	QString _idSearchQuery;
 
 	QPixmap _widthAnimationCache;
 

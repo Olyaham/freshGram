@@ -1046,6 +1046,10 @@ TextWithEntities SingleCustomEmoji(not_null<DocumentData*> document) {
 bool AllowEmojiWithoutPremium(
 		not_null<PeerData*> peer,
 		DocumentData *exactEmoji) {
+	if (true) {
+		return true;
+	}
+
 	if (peer->isSelf()) {
 		return true;
 	} else if (!exactEmoji) {

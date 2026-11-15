@@ -83,10 +83,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/history_view_context_menu.h"
 #include "history/view/history_view_schedule_box.h"
 #include "iv/editor/iv_editor_session.h"
-#include "wallet/wallet_panel.h"
-#include "window/window_columns.h"
 #include "window/window_separate_id.h"
 #include "window/window_session_controller.h"
+#include "window/window_columns.h"
 #include "window/window_controller.h"
 #include "settings/sections/settings_advanced.h"
 #include "settings/sections/settings_premium.h"
@@ -137,10 +136,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_window.h" // st::windowMinWidth
 #include "styles/style_menu_icons.h"
 #include "styles/style_premium.h"
-#include "styles/style_wallet.h"
 
 #include <QAction>
 #include <QtWidgets/QApplication>
+
+#include "ayu/ayu_settings.h"
+#include "ayu/features/plugins/plugins_ui.h"
+#include "ayu/data/local_pins.h"
+#include "ayu/data/kept_dialogs.h"
+#include "ayu/utils/telegram_helpers.h"
+#include "ayu/features/peek/peek_online.h"
+#include "ayu/secret/secret_manager.h"
+#include "ayu/secret/secret_peer.h"
+#include "ayu/secret/secret_policy.h"
+#include "ayu/ui/boxes/secret_chat_actions.h"
+#include "styles/style_ayu_icons.h"
+#include "ayu/ui/context_menu/context_menu.h"
+#include "ayu/features/forward/ayu_forward.h"
+#include "ayu/features/stories/story_entry.h"
+
 
 namespace Window {
 namespace {
@@ -316,6 +330,7 @@ private:
 	void addToggleArchive();
 	void addClearHistory();
 	void addDeleteChat();
+	void addScreenshotAction();
 	void addLeaveChat();
 	void addJoinChat();
 	void addTopicLink();
@@ -335,13 +350,15 @@ private:
 	void addReport();
 	void addNewContact();
 	void addShareContact();
+	void addSecretChat();
+	void addPeekLastSeen();
+	void fillSecretActions();
 	void addEditContact();
 	void addBotToGroup();
 	void addNewMembers();
 	void addDeleteContact();
 	void addTTLSubmenu(bool addSeparator);
 	void addSendGift();
-	void addSendMoney();
 	void addCreateTopic();
 	void addViewAsMessages();
 	void addViewAsTopics();
@@ -410,6 +427,8 @@ bool PinnedLimitReached(
 		owner->setChatPinned(wasted, FilterId(), false);
 		owner->setChatPinned(history, FilterId(), true);
 		history->session().api().savePinnedOrder(folder);
+	} else if (AyuSettings::getInstance().localPinnedChats()) {
+		FreshLocalPins::pin(history);
 	} else if (folder) {
 		controller->show(Box(FolderPinsLimitBox, &history->session()));
 	} else {
@@ -440,6 +459,15 @@ void TogglePinnedThread(
 	}
 	const auto owner = &entry->owner();
 	const auto isPinned = !entry->isPinnedDialog(FilterId());
+	if (!isPinned) {
+		if (const auto history = entry->asHistory();
+			history && FreshLocalPins::unpin(history)) {
+			if (onToggled) {
+				onToggled();
+			}
+			return;
+		}
+	}
 	if (isPinned && PinnedLimitReached(controller, entry)) {
 		return;
 	}
@@ -880,8 +908,52 @@ void Filler::addClearHistory() {
 		&st::menuIconClear);
 }
 
+void Filler::addScreenshotAction() {
+	if (!Main::Session::screenshotAction || !_peer || !_peer->isUser()) {
+		return;
+	}
+	const auto peer = _peer;
+	_addAction(
+		tr::lng_action_you_took_screenshot(tr::now),
+		[=] {
+			peer->session().api().request(MTPmessages_SendScreenshotNotification(
+				peer->input(),
+				MTP_inputReplyToMessage(
+					MTP_flags(0),
+					MTP_int(0),
+					MTPint(),
+					MTPInputPeer(),
+					MTPstring(),
+					MTPVector<MTPMessageEntity>(),
+					MTPint(),
+					MTPInputPeer(),
+					MTPint(),
+					MTPbytes(),
+					MTPVector<MTPRichText>()),
+				MTP_long(base::RandomValue<uint64>())
+			)).done([=](const MTPUpdates &result) {
+				peer->session().api().applyUpdates(result);
+			}).send();
+		},
+		&st::menuIconSaveImage);
+}
+
 void Filler::addDeleteChat() {
-	if (_topic || (!_sublist && _peer->isChannel())) {
+	if (_topic) {
+		return;
+	} else if (!_sublist && _peer->isChannel()) {
+		if (FreshKept::isKept(_peer)) {
+			const auto peer = _peer;
+			_addAction({
+				.text = tr::lng_box_delete(tr::now),
+				.handler = [=] {
+					Core::App().closeChatFromWindows(peer);
+					peer->owner().deleteConversationLocally(peer);
+				},
+				.icon = &st::menuIconDeleteAttention,
+				.isAttention = true,
+			});
+		}
 		return;
 	}
 	_addAction({
@@ -1147,6 +1219,35 @@ void Filler::addShareContact() {
 		&st::menuIconShare);
 }
 
+void Filler::addSecretChat() {
+	const auto user = _peer->asUser();
+	if (!user
+		|| !FreshSecret::Enabled()
+		|| FreshSecret::IsSecretPeer(user)
+		|| user->isSelf()
+		|| user->isBot()
+		|| user->isInaccessible()
+		|| user->isServiceUser()) {
+		return;
+	}
+	const auto controller = _controller;
+	_addAction(
+		tr::fresh_StartSecretChat(tr::now),
+		[=] { FreshSecret::Get(&controller->session()).start(user); },
+		&st::menuIconLock);
+}
+
+void Filler::addPeekLastSeen() {
+	const auto user = _peer->asUser();
+	if (!user || !FreshPeek::available(user)) {
+		return;
+	}
+	_addAction(
+		tr::fresh_PeekButton(tr::now),
+		[=] { FreshPeek::start(user); },
+		&st::menuIconInfo);
+}
+
 void Filler::addEditContact() {
 	const auto user = _peer->asUser();
 	if (!user || !user->isContact() || user->isSelf()) {
@@ -1217,7 +1318,8 @@ void Filler::addDeleteContact() {
 }
 
 void Filler::addDeleteTopic() {
-	if (!_topic || !_topic->canDelete()) {
+	if (!_topic
+		|| (!_topic->canDelete() && !FreshKept::isKeptDeletedTopic(_topic))) {
 		return;
 	}
 	const auto controller = _controller;
@@ -1603,7 +1705,7 @@ void Filler::addToggleNoForwards() {
 			}
 		}).send();
 	};
-	const auto disabledNow = !user->allowsForwarding();
+	const auto disabledNow = user->isAyuNoForwards();
 	_addAction(disabledNow
 		? tr::lng_enable_sharing(tr::now)
 		: tr::lng_disable_sharing(tr::now), [=] {
@@ -1699,13 +1801,44 @@ void Filler::addSendGift() {
 	}, &st::menuIconGiftPremium);
 }
 
-void Filler::addSendMoney() {
-	if (const auto user = _peer->asUser()) {
-		AddSendMoneyAction(_controller, user, _addAction);
+void Filler::fillSecretActions() {
+	const auto peer = _peer;
+	const auto controller = _controller;
+	const auto info = FreshSecret::Get(&controller->session()).chat(
+		FreshSecret::ChatIdOfPeer(peer));
+	const auto ready = info && (info->state == FreshSecret::ChatState::Ready);
+	const auto ended = info
+		&& (info->state == FreshSecret::ChatState::Discarded);
+	if (ready) {
+		_addAction(
+			tr::fresh_SecretTimer(tr::now),
+			[=] { Ui::ShowSecretTimer(controller, peer); },
+			&st::menuIconTTL);
+		_addAction(
+			tr::fresh_SecretKey(tr::now),
+			[=] { Ui::ShowSecretKey(controller, peer); },
+			&st::menuIconLock);
 	}
+	_addAction(
+		tr::fresh_SecretClear(tr::now),
+		[=] { Ui::ConfirmSecretClear(controller, peer); },
+		&st::menuIconClear);
+	_addAction(PeerMenuCallback::Args{ .isSeparator = true });
+	_addAction(PeerMenuCallback::Args{
+		.text = ended
+			? tr::fresh_SecretChatDelete(tr::now)
+			: tr::fresh_SecretChatEnd(tr::now),
+		.handler = [=] { Ui::ConfirmSecretEnd(controller, peer); },
+		.icon = &st::menuIconDeleteAttention,
+		.isAttention = true,
+	});
 }
 
 void Filler::fill() {
+	if (_peer && FreshSecret::IsSecretPeer(_peer)) {
+		fillSecretActions();
+		return;
+	}
 	if (_folder) {
 		fillArchiveActions();
 	} else if (_sublist && _peer->isSelf()) {
@@ -1721,6 +1854,20 @@ void Filler::fill() {
 	case Section::SubsectionTabsMenu: fillContextMenuActions(); break;
 	case Section::SavedSublist: fillMonoforumPeerActions(); break;
 	default: Unexpected("_request.section in Filler::fill.");
+	}
+	if (_peer
+		&& !_folder
+		&& (_request.section == Section::ChatsList
+			|| _request.section == Section::History
+			|| _request.section == Section::Profile
+			|| _request.section == Section::Replies
+			|| _request.section == Section::ContextMenu)) {
+		FreshPlugins::AddPeerMenuItems(
+			_controller,
+			_peer,
+			_topic ? _topic->rootId() : MsgId(),
+			_request.section == Section::Profile,
+			_addAction);
 	}
 }
 
@@ -1874,6 +2021,7 @@ void Filler::fillChatsListActions() {
 	addVideoChat();
 	_addAction(PeerMenuCallback::Args{ .isSeparator = true });
 	addReport();
+	AyuUi::AddDeleteOwnMessagesAction(_peer, nullptr, _controller, _addAction);
 	if (_peer->asChannel()->amIn()) {
 		addLeaveChat();
 	} else {
@@ -1930,6 +2078,7 @@ void Filler::fillContextMenuActions() {
 	}
 	addBanFromChannel();
 	addClearHistory();
+	AyuUi::AddDeleteOwnMessagesAction(_peer, _topic, _controller, _addAction);
 	addDeleteChat();
 	addLeaveChat();
 	addDeleteTopic();
@@ -1937,10 +2086,15 @@ void Filler::fillContextMenuActions() {
 
 void Filler::fillHistoryActions() {
 	addToggleMuteSubmenu(true);
+	AyuUi::AddAyuGramActions(_peer, _thread, _controller, _addAction);
 	addCreateTopic();
 	addInfo();
+	addPeekLastSeen();
+	AyuUi::AddJumpToBeginningAction(_peer, _thread, _controller, _addAction);
+	AyuUi::AddOpenChannelAction(_peer, _controller, _addAction);
 	addViewAsTopics();
 	addManageChat();
+	FreshStories::AddPostStoryAction(_peer, _controller, _addAction);
 	addStoryArchive();
 	addSupportInfo();
 	addBoostChat();
@@ -1954,8 +2108,10 @@ void Filler::fillHistoryActions() {
 	addTranslate();
 	addReport();
 	addClearHistory();
+	AyuUi::AddDeleteOwnMessagesAction(_peer, _topic, _controller, _addAction);
 	addDeleteChat();
 	addLeaveChat();
+	addScreenshotAction();
 }
 
 void Filler::fillProfileActions() {
@@ -1963,18 +2119,22 @@ void Filler::fillProfileActions() {
 	addSupportInfo();
 	addNewContact();
 	addShareContact();
+	addSecretChat();
+	addPeekLastSeen();
 	addEditContact();
 	addBotToGroup();
 	addNewMembers();
 	addSendGift();
-	addSendMoney();
 	addViewStatistics();
+	FreshStories::AddPostStoryAction(_peer, _controller, _addAction);
 	addStoryArchive();
 	addManageChat();
 	addSetPersonalChannel();
 	addTopicLink();
 	addManageTopic();
 	addToggleTopicClosed();
+	AyuUi::AddOpenChannelAction(_peer, _controller, _addAction);
+	AyuUi::AddShadowBanAction(_peer, _addAction);
 	addViewDiscussion();
 	addDirectMessages();
 	addExportChat();
@@ -1989,8 +2149,10 @@ void Filler::fillProfileActions() {
 }
 
 void Filler::fillRepliesActions() {
+	AyuUi::AddAyuGramActions(_peer, _thread, _controller, _addAction);
 	if (_topic) {
 		addInfo();
+		AyuUi::AddJumpToBeginningAction(_peer, _thread, _controller, _addAction);
 		addManageTopic();
 	}
 	addBoostChat();
@@ -2262,11 +2424,6 @@ void PeerMenuDeleteTopicWithConfirmation(
 	};
 	const auto controller = navigation->parentController();
 	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
-		topic->destroyed(
-		) | rpl::on_next([=] {
-			box->closeBox();
-		}, box->lifetime());
-
 		Ui::AddSkip(box->verticalLayout());
 		Ui::IconWithTitle(
 			box->verticalLayout(),
@@ -2294,6 +2451,10 @@ void PeerMenuDeleteTopic(
 		not_null<Window::SessionNavigation*> navigation,
 		not_null<PeerData*> peer,
 		MsgId rootId) {
+	if (const auto forum = peer->forum()
+		; forum && FreshKept::purgeDeletedTopic(forum, rootId)) {
+		return;
+	}
 	const auto api = &peer->session().api();
 	api->request(MTPmessages_DeleteTopicHistory(
 		peer->input(),
@@ -2678,11 +2839,7 @@ void PeerMenuEditTodoList(
 			result.options,
 			crl::guard(weak, [=] { weak->closeBox(); }),
 			crl::guard(weak, [=](const QString &error) {
-				if (error == u"MESSAGE_NOT_MODIFIED"_q) {
-					weak->closeBox();
-				} else {
-					weak->submitFailed(error);
-				}
+				weak->submitFailed(error);
 			}));
 	}, box->lifetime());
 	controller->show(std::move(box), Ui::LayerOption::CloseOther);
@@ -3282,7 +3439,12 @@ base::weak_qptr<Ui::BoxContent> ShowForwardMessagesBox(
 				|| (count && (forum || monoforum || community))) {
 				return;
 			} else if (!count || forum || monoforum || community) {
-				ChooseRecipientBoxController::rowClicked(row);
+				if (base::IsCtrlPressed() || base::IsShiftPressed()) {
+					delegate()->peerListSetRowChecked(row, !row->checked());
+					_selectionChanges.fire({});
+				} else {
+					ChooseRecipientBoxController::rowClicked(row);
+				}
 			} else if (count) {
 				delegate()->peerListSetRowChecked(row, !row->checked());
 				_selectionChanges.fire({});
@@ -3680,7 +3842,11 @@ base::weak_qptr<Ui::BoxContent> ShowForwardMessagesBox(
 			std::move(comment),
 			options,
 			forwardOptions);
-		if (!state->submit && successCallback) {
+		const auto items = history->owner().idsToItems(msgIds);
+		const auto ayuForwarding = AyuForward::isAyuForwardNeeded(items)
+			|| AyuForward::isFullAyuForwardNeeded(items.front());
+
+		if ((!state->submit || ayuForwarding) && successCallback) {
 			successCallback();
 		}
 	};
@@ -4034,6 +4200,7 @@ base::weak_qptr<Ui::BoxContent> ShowSendNowMessagesBox(
 					MTP_int(session->scheduledMessages().lookupId(item)));
 			}
 		}
+		markReadAfterAction(history);
 		session->api().request(MTPmessages_SendScheduledMessages(
 			history->peer->input(),
 			MTP_vector<MTPint>(ids)
@@ -4587,44 +4754,6 @@ void AddSenderUserpicModerateAction(
 			.isAttention = true,
 		});
 	}
-}
-
-void AddSendMoneyAction(
-		not_null<SessionController*> controller,
-		not_null<UserData*> user,
-		const PeerMenuCallback &addAction) {
-	const auto session = &controller->session();
-	const auto userId = peerToUser(user->id);
-	const auto weakController = base::make_weak(controller);
-	const auto weakSession = base::make_weak(session);
-	const auto canOffer = [=] {
-		return weakController
-			&& weakSession
-			&& &controller->session() == session
-			&& &user->session() == session
-			&& session->data().userLoaded(userId) == user
-			&& Wallet::CanOfferSendMoney(user);
-	};
-	if (!canOffer()) {
-		return;
-	}
-	const auto activated = std::make_shared<bool>(false);
-	const auto sent = [=] {
-		if (weakController
-			&& weakSession
-			&& &controller->session() == session
-			&& session->data().userLoaded(userId) == user) {
-			controller->showPeerHistory(
-				user,
-				SectionShow::Way::ClearStack,
-				ShowAtTheEndMsgId);
-		}
-	};
-	addAction(tr::lng_wallet_profile_send_money(tr::now), [=] {
-		if (canOffer() && !std::exchange(*activated, true)) {
-			Wallet::OpenSendMoney(controller, user, sent);
-		}
-	}, &st::walletMenuIcon);
 }
 
 void AddSeparatorAndShiftUp(const PeerMenuCallback &addAction) {

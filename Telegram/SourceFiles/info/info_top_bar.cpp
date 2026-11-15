@@ -29,7 +29,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_dialogs.h"
 #include "styles/style_info.h"
 
+#include "ayu/ayu_settings.h"
+#include "ayu/ayu_ui_settings.h"
+#include "ayu/ui/fagram/fagram_top_bar.h"
+
 namespace Info {
+namespace {
+
+[[nodiscard]] bool UseFagram() {
+	return AyuUiSettings::designStyle() == AyuUiSettings::DesignStyle::Fagram;
+}
+
+} // namespace
 
 TopBar::TopBar(
 	QWidget *parent,
@@ -83,9 +94,6 @@ void TopBar::setTitle(TitleDescriptor descriptor) {
 	if (_subtitle) {
 		delete _subtitle;
 	}
-	if (_badge) {
-		delete _badge;
-	}
 	const auto withSubtitle = !!descriptor.subtitle;
 	if (withSubtitle) {
 		_subtitle = Ui::CreateChild<Ui::FadeWrap<Ui::FlatLabel>>(
@@ -117,27 +125,6 @@ void TopBar::setTitle(TitleDescriptor descriptor) {
 	registerToggleControlCallback(_title.data(), [=] {
 		return !selectionMode() && !storiesTitle() && !searchMode();
 	});
-	if (descriptor.badge) {
-		_badge = Ui::CreateChild<Ui::FadeWrap<Ui::FlatLabel>>(
-			this,
-			object_ptr<Ui::FlatLabel>(
-				this,
-				std::move(descriptor.badge),
-				_st.badge),
-			st::infoTopBarScale);
-		_badge->setDuration(st::infoTopBarDuration);
-		_badge->toggle(
-			!selectionMode() && !storiesTitle(),
-			anim::type::instant);
-		registerToggleControlCallback(_badge.data(), [=] {
-			return !selectionMode() && !storiesTitle() && !searchMode();
-		});
-		_badge->setAttribute(Qt::WA_TransparentForMouseEvents);
-		_badge->widthValue(
-		) | rpl::on_next([=] {
-			updateControlsGeometry(width());
-		}, _badge->lifetime());
-	}
 
 	if (_back) {
 		_title->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -165,6 +152,12 @@ void TopBar::enableBackButton() {
 	registerToggleControlCallback(_back.data(), [=] {
 		return !selectionMode();
 	});
+	if (UseFagram()) {
+		_back->widthValue(
+		) | rpl::on_next([this] {
+			updateControlsGeometry(width());
+		}, lifetime());
+	}
 
 	if (_title) {
 		_title->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -224,6 +217,13 @@ void TopBar::forceButtonVisibility(
 		rpl::producer<bool> shown) {
 	_updateControlCallbacks.erase(button);
 	button->toggleOn(std::move(shown));
+	if (UseFagram()) {
+		button->toggledValue(
+		) | rpl::skip(1) | rpl::on_next([=] {
+			updateControlsGeometry(width());
+			update();
+		}, button->lifetime());
+	}
 }
 
 void TopBar::setSearchField(
@@ -341,7 +341,9 @@ void TopBar::createSearchView(
 	widthValue(
 	) | rpl::on_next([=](int newWidth) {
 		auto left = _back
-			? _st.back.width
+			? (UseFagram()
+				? FA::Ui::TopBarBackPillSkip()
+				: _st.back.width)
 			: _st.titlePosition.x();
 		wrap->setGeometryToLeft(
 			left,
@@ -379,6 +381,10 @@ void TopBar::removeButton(not_null<Ui::RpWidget*> button) {
 	_buttons.erase(
 		std::remove(_buttons.begin(), _buttons.end(), button),
 		_buttons.end());
+	if (UseFagram()) {
+		updateControlsGeometry(width());
+		update();
+	}
 }
 
 int TopBar::resizeGetHeight(int newWidth) {
@@ -394,32 +400,36 @@ void TopBar::updateControlsGeometry(int newWidth) {
 
 void TopBar::updateDefaultControlsGeometry(int newWidth) {
 	auto right = 0;
-	for (auto &button : _buttons) {
-		if (!button) {
-			continue;
+	auto left = _back ? _st.back.width : 0;
+	if (UseFagram()) {
+		right = FA::Ui::LayoutTopBarPillButtons(
+			newWidth,
+			_st.height,
+			_buttons);
+		left = FA::Ui::LayoutTopBarBackButton(
+			newWidth,
+			_st.height,
+			_back.data());
+	} else {
+		for (auto &button : _buttons) {
+			if (!button) {
+				continue;
+			}
+			button->moveToRight(right, 0, newWidth);
+			right += button->width();
 		}
-		button->moveToRight(right, 0, newWidth);
-		right += button->width();
-	}
-	if (_badge) {
-		right += _st.badgeSkip;
-		_badge->moveToRight(
-			right,
-			(_st.height - _badge->height()) / 2,
-			newWidth);
-		right += _badge->width() + _st.badgeSkip;
-	}
-	if (_back) {
-		_back->setGeometryToLeft(
-			0,
-			0,
-			newWidth - right,
-			_back->height(),
-			newWidth);
+		if (_back) {
+			_back->setGeometryToLeft(
+				0,
+				0,
+				newWidth - right,
+				_back->height(),
+				newWidth);
+		}
 	}
 	if (_title) {
-		const auto x = _back
-			? _st.back.width
+		const auto x = (left > 0)
+			? left
 			: _subtitle
 			? _st.titleWithSubtitlePosition.x()
 			: _st.titlePosition.x();
@@ -430,8 +440,8 @@ void TopBar::updateDefaultControlsGeometry(int newWidth) {
 		_title->entity()->resizeToWidth(available);
 		_title->moveToLeft(x, y, newWidth);
 		if (_subtitle) {
-			const auto subtitleX = _back
-				? _st.back.width
+			const auto subtitleX = (left > 0)
+				? left
 				: _st.subtitlePosition.x();
 			_subtitle->entity()->resizeToWidth(
 				std::max(newWidth - right - subtitleX, 0));
@@ -482,16 +492,22 @@ void TopBar::updateStoriesGeometry(int newWidth) {
 		return;
 	}
 
-	auto right = 0;
-	for (auto &button : _buttons) {
-		if (!button) {
-			continue;
+	if (!UseFagram()) {
+		auto right = 0;
+		for (auto &button : _buttons) {
+			if (!button) {
+				continue;
+			}
+			button->moveToRight(right, 0, newWidth);
+			right += button->width();
 		}
-		button->moveToRight(right, 0, newWidth);
-		right += button->width();
 	}
 	const auto &small = st::dialogsStories;
-	const auto wrapLeft = (_back ? _st.back.width : 0);
+	const auto wrapLeft = _back
+		? (UseFagram()
+			? FA::Ui::TopBarBackPillSkip()
+			: _st.back.width)
+		: 0;
 	const auto left = _back
 		? 0
 		: (_st.titlePosition.x() - small.left - small.photoLeft);
@@ -505,14 +521,51 @@ void TopBar::updateStoriesGeometry(int newWidth) {
 void TopBar::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
 
+	auto highlight = _a_highlight.value(_highlight ? 1. : 0.);
+	if (_highlight && !_a_highlight.animating()) {
+		_highlight = false;
+		startHighlightAnimation();
+	}
 	if (!_roundRect) {
-		p.fillRect(e->rect(), _st.bg);
+		const auto brush = anim::brush(_st.bg, _st.highlightBg, highlight);
+		p.fillRect(e->rect(), brush);
+	} else if (highlight > 0.) {
+		p.setPen(Qt::NoPen);
+		p.setBrush(anim::brush(_st.bg, _st.highlightBg, highlight));
+		p.drawRoundedRect(
+			rect() + style::margins(0, 0, 0, _st.radius * 2),
+			_st.radius,
+			_st.radius);
 	} else {
 		_roundRect->paintSomeRounded(
 			p,
 			rect(),
 			RectPart::TopLeft | RectPart::TopRight);
 	}
+
+	if (UseFagram()) {
+		FA::Ui::PaintTopBarPill(
+			p,
+			width(),
+			_st.height,
+			_buttons,
+			_back.data(),
+			_searchModeEnabled,
+			selectionMode());
+	}
+}
+
+void TopBar::highlight() {
+	_highlight = true;
+	startHighlightAnimation();
+}
+
+void TopBar::startHighlightAnimation() {
+	_a_highlight.start(
+		[this] { update(); },
+		_highlight ? 0. : 1.,
+		_highlight ? 1. : 0.,
+		_st.highlightDuration);
 }
 
 void TopBar::updateControlsVisibility(anim::type animated) {
@@ -524,9 +577,18 @@ void TopBar::updateControlsVisibility(anim::type animated) {
 			++i;
 		}
 	}
+	if (UseFagram()) {
+		updateControlsGeometry(width());
+		update();
+	}
 }
 
 void TopBar::setStories(rpl::producer<Dialogs::Stories::Content> content) {
+	const auto &settings = AyuSettings::getInstance();
+	if (settings.disableStories()) {
+		return;
+	}
+	
 	_storiesLifetime.destroy();
 	delete _storiesWrap.data();
 	if (content) {
@@ -848,6 +910,14 @@ bool TopBar::storiesTitle() const {
 
 bool TopBar::searchMode() const {
 	return _searchModeAvailable && _searchModeEnabled;
+}
+
+void TopBar::performForward() {
+	_selectionActionRequests.fire(SelectionAction::Forward);
+}
+
+void TopBar::performDelete() {
+	_selectionActionRequests.fire(SelectionAction::Delete);
 }
 
 } // namespace Info

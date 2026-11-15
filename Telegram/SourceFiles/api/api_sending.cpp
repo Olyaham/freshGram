@@ -5,6 +5,7 @@ the official desktop application for the Telegram messaging service.
 For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
+#include "ayu/secret/secret_send.h"
 #include "api/api_sending.h"
 
 #include "api/api_text_entities.h"
@@ -17,7 +18,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_user.h" // UserData::name
 #include "data/data_session.h"
 #include "data/data_file_origin.h"
-#include "data/data_forum.h"
+#include "data/data_location.h"
 #include "data/data_histories.h"
 #include "data/data_changes.h"
 #include "data/components/ephemeral_messages.h"
@@ -37,6 +38,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/file_upload.h"
 #include "mainwidget.h"
 #include "apiwrap.h"
+
+#include "ayu/utils/telegram_helpers.h"
+
 
 namespace Api {
 namespace {
@@ -67,42 +71,6 @@ void InnerFillMessagePostFlags(
 	if (channel->addsSignature()) {
 		flags |= MessageFlag::HasPostAuthor;
 	}
-}
-
-[[nodiscard]] int FillSendMediaOptionFlags(
-		SendOptions &options,
-		not_null<PeerData*> peer,
-		MessageFlags &flags,
-		MTPmessages_SendMedia::Flags &sendFlags) {
-	const auto starsPaid = std::min(
-		peer->starsPerMessageChecked(),
-		options.starsApproved);
-	if (options.scheduled) {
-		flags |= MessageFlag::IsOrWasScheduled;
-		sendFlags |= MTPmessages_SendMedia::Flag::f_schedule_date;
-		if (options.scheduleRepeatPeriod) {
-			sendFlags |= MTPmessages_SendMedia::Flag::f_schedule_repeat_period;
-		}
-	}
-	if (options.shortcutId) {
-		flags |= MessageFlag::ShortcutMessage;
-		sendFlags |= MTPmessages_SendMedia::Flag::f_quick_reply_shortcut;
-	}
-	if (options.effectId) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_effect;
-	}
-	if (options.suggest) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_suggested_post;
-	}
-	if (options.invertCaption) {
-		flags |= MessageFlag::InvertMedia;
-		sendFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
-	}
-	if (starsPaid) {
-		options.starsApproved -= starsPaid;
-		sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
-	}
-	return starsPaid;
 }
 
 void SendSimpleMedia(SendAction action, MTPInputMedia inputMedia) {
@@ -157,11 +125,34 @@ void SendSimpleMedia(SendAction action, MTPInputMedia inputMedia) {
 	const auto messagePostAuthor = peer->isBroadcast()
 		? session->user()->name()
 		: QString();
-	const auto starsPaid = FillSendMediaOptionFlags(
-		action.options,
-		peer,
-		flags,
-		sendFlags);
+	const auto starsPaid = std::min(
+		peer->starsPerMessageChecked(),
+		action.options.starsApproved);
+	if (action.options.scheduled) {
+		flags |= MessageFlag::IsOrWasScheduled;
+		sendFlags |= MTPmessages_SendMedia::Flag::f_schedule_date;
+		if (action.options.scheduleRepeatPeriod) {
+			sendFlags |= MTPmessages_SendMedia::Flag::f_schedule_repeat_period;
+		}
+	}
+	if (action.options.shortcutId) {
+		flags |= MessageFlag::ShortcutMessage;
+		sendFlags |= MTPmessages_SendMedia::Flag::f_quick_reply_shortcut;
+	}
+	if (action.options.effectId) {
+		sendFlags |= MTPmessages_SendMedia::Flag::f_effect;
+	}
+	if (action.options.suggest) {
+		sendFlags |= MTPmessages_SendMedia::Flag::f_suggested_post;
+	}
+	if (action.options.invertCaption) {
+		flags |= MessageFlag::InvertMedia;
+		sendFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
+	}
+	if (starsPaid) {
+		action.options.starsApproved -= starsPaid;
+		sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
+	}
 
 	auto &histories = history->owner().histories();
 	histories.sendPreparedMessage(
@@ -199,6 +190,8 @@ void SendExistingMedia(
 		Fn<MTPInputMedia()> inputMedia,
 		Data::FileOrigin origin,
 		std::optional<MsgId> localMessageId) {
+	applyGhostScheduling(&message.action.history->session(), message.action.options);
+
 	const auto history = message.action.history;
 	const auto peer = history->peer;
 	const auto session = &history->session();
@@ -258,19 +251,43 @@ void SendExistingMedia(
 		TextUtilities::ConvertTextTagsToEntities(message.textWithTags.tags)
 	};
 	TextUtilities::Trim(caption);
+	const auto captionNormalized = reverseLocalPremiumEmoji(caption, history);
 	auto sentEntities = EntitiesToMTP(
 		session,
-		caption.entities,
+		captionNormalized.entities,
 		ConvertOption::SkipLocal);
 	if (!sentEntities.v.isEmpty()) {
 		sendFlags |= MTPmessages_SendMedia::Flag::f_entities;
 	}
 	const auto captionText = caption.text;
-	const auto starsPaid = FillSendMediaOptionFlags(
-		action.options,
-		peer,
-		flags,
-		sendFlags);
+	const auto starsPaid = std::min(
+		peer->starsPerMessageChecked(),
+		action.options.starsApproved);
+	if (action.options.scheduled) {
+		flags |= MessageFlag::IsOrWasScheduled;
+		sendFlags |= MTPmessages_SendMedia::Flag::f_schedule_date;
+		if (action.options.scheduleRepeatPeriod) {
+			sendFlags |= MTPmessages_SendMedia::Flag::f_schedule_repeat_period;
+		}
+	}
+	if (action.options.shortcutId) {
+		flags |= MessageFlag::ShortcutMessage;
+		sendFlags |= MTPmessages_SendMedia::Flag::f_quick_reply_shortcut;
+	}
+	if (action.options.effectId) {
+		sendFlags |= MTPmessages_SendMedia::Flag::f_effect;
+	}
+	if (action.options.suggest) {
+		sendFlags |= MTPmessages_SendMedia::Flag::f_suggested_post;
+	}
+	if (action.options.invertCaption) {
+		flags |= MessageFlag::InvertMedia;
+		sendFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
+	}
+	if (starsPaid) {
+		action.options.starsApproved -= starsPaid;
+		sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
+	}
 
 	const auto item = history->addNewLocalMessage({
 		.id = newId.msg,
@@ -693,6 +710,28 @@ void SendExistingDocument(
 		MessageToSend &&message,
 		not_null<DocumentData*> document,
 		std::optional<MsgId> localMessageId) {
+	if (FreshSecret::SendDocument(message, document)) {
+		return;
+	}
+	if (!document->sticker()
+		&& !document->isVideoMessage()
+		&& !document->isVoiceMessage()) {
+		const auto clearReplyTo = prependPseudoReply(message);
+		if (clearReplyTo) {
+			message.action.replyTo.messageId = FullMsgId(
+				message.action.replyTo.messageId.peer,
+				message.action.replyTo.topicRootId);
+		}
+	} else if (message.action.replyTo && message.action.history) {
+		if (const auto item = message.action.history->session().data().message(message.action.replyTo.messageId)) {
+			if (item->isDeleted()) {
+				message.action.replyTo.messageId = FullMsgId(
+					message.action.replyTo.messageId.peer,
+					message.action.replyTo.topicRootId);
+			}
+		}
+	}
+
 	const auto inputMedia = [=] {
 		return MTP_inputMediaDocument(
 			MTP_flags(message.action.options.mediaSpoiler
@@ -775,6 +814,16 @@ void SendExistingPhoto(
 		MessageToSend &&message,
 		not_null<PhotoData*> photo,
 		std::optional<MsgId> localMessageId) {
+	if (FreshSecret::Reject(message.action.history->peer)) {
+		return;
+	}
+	const auto clearReplyTo = prependPseudoReply(message);
+	if (clearReplyTo) {
+		message.action.replyTo.messageId = FullMsgId(
+			message.action.replyTo.messageId.peer,
+			message.action.replyTo.topicRootId);
+	}
+
 	const auto inputMedia = [=] {
 		return MTP_inputMediaPhoto(
 			MTP_flags(0),
@@ -939,6 +988,9 @@ bool SendDice(MessageToSend &message) {
 }
 
 void SendLocation(SendAction action, float64 lat, float64 lon) {
+	if (FreshSecret::Reject(action.history->peer)) {
+		return;
+	}
 	SendSimpleMedia(
 		action,
 		MTP_inputMediaGeoPoint(
@@ -949,68 +1001,30 @@ void SendLocation(SendAction action, float64 lat, float64 lon) {
 				MTPint()))); // accuracy_radius
 }
 
+void SendVenue(SendAction action, Data::InputVenue venue) {
+	if (FreshSecret::Reject(action.history->peer)) {
+		return;
+	}
+	SendSimpleMedia(
+		action,
+		MTP_inputMediaVenue(
+			MTP_inputGeoPoint(
+				MTP_flags(0),
+				MTP_double(venue.lat),
+				MTP_double(venue.lon),
+				MTPint()), // accuracy_radius
+			MTP_string(venue.title),
+			MTP_string(venue.address),
+			MTP_string(venue.provider),
+			MTP_string(venue.id),
+			MTP_string(venue.venueType)));
+}
+
 void FillMessagePostFlags(
 		const SendAction &action,
 		not_null<PeerData*> peer,
 		MessageFlags &flags) {
 	InnerFillMessagePostFlags(action.options, peer, flags);
-}
-
-MTPmessages_SendMedia::Flags PrepareSendMedia(
-		not_null<Main::Session*> session,
-		SendAction &action,
-		int &starsPaid) {
-	StripEphemeralReply(session, action.replyTo);
-	session->api().sendAction(action);
-
-	const auto history = action.history;
-	const auto peer = history->peer;
-	const auto topicRootId = action.replyTo.messageId
-		? action.replyTo.topicRootId
-		: 0;
-	const auto monoforumPeerId = action.replyTo.monoforumPeerId;
-	auto sendFlags = MTPmessages_SendMedia::Flags(0);
-	if (action.replyTo) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_reply_to;
-	}
-	const auto clearCloudDraft = action.clearDraft;
-	if (clearCloudDraft) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_clear_draft;
-		history->clearLocalDraft(topicRootId, monoforumPeerId);
-		history->clearCloudDraft(topicRootId, monoforumPeerId);
-		history->startSavingCloudDraft(topicRootId, monoforumPeerId);
-	}
-	const auto silentPost = ShouldSendSilent(peer, action.options);
-	starsPaid = std::min(
-		peer->starsPerMessageChecked(),
-		action.options.starsApproved);
-	if (silentPost) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_silent;
-	}
-	if (action.options.scheduled) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_schedule_date;
-		if (action.options.scheduleRepeatPeriod) {
-			sendFlags |= MTPmessages_SendMedia::Flag::f_schedule_repeat_period;
-		}
-	}
-	if (action.options.shortcutId) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_quick_reply_shortcut;
-	}
-	if (action.options.effectId) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_effect;
-	}
-	if (action.options.suggest) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_suggested_post;
-	}
-	if (starsPaid) {
-		action.options.starsApproved -= starsPaid;
-		sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
-	}
-	const auto sendAs = action.options.sendAs;
-	if (sendAs) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_send_as;
-	}
-	return sendFlags;
 }
 
 namespace {
@@ -1175,6 +1189,8 @@ struct ConfirmedLocalFile {
 		file->to.peer,
 		(isEditing
 			? file->to.replaceMediaOf
+			: file->to.localMessageId
+			? file->to.localMessageId
 			: session->data().nextLocalMessageId()));
 	const auto welcomeTemplate = file->to.options.welcomeTemplate;
 	if (const auto album = welcomeTemplate ? nullptr : file->album.lock()) {
@@ -1192,6 +1208,26 @@ struct ConfirmedLocalFile {
 		: nullptr;
 	const auto history = session->data().history(file->to.peer);
 	const auto peer = history->peer;
+
+	if (!isEditing
+		&& file->type != SendMediaType::Audio
+		&& file->type != SendMediaType::Round) {
+		const auto clearReplyTo = prependPseudoReply(
+			session, history, file->caption, file->to.replyTo);
+		if (clearReplyTo) {
+			file->to.replyTo.messageId = FullMsgId(
+				file->to.replyTo.messageId.peer,
+				file->to.replyTo.topicRootId);
+		}
+	} else if (!isEditing && file->to.replyTo) {
+		if (const auto item = session->data().message(file->to.replyTo.messageId)) {
+			if (item->isDeleted()) {
+				file->to.replyTo.messageId = FullMsgId(
+					file->to.replyTo.messageId.peer,
+					file->to.replyTo.topicRootId);
+			}
+		}
+	}
 
 	if (!isEditing) {
 		auto &histories = session->data().histories();
@@ -1275,20 +1311,6 @@ void AddConfirmedLocalPlaceholder(const ConfirmedLocalFile &local) {
 	}
 }
 
-[[nodiscard]] bool TargetsDiscardedTopic(
-		not_null<Main::Session*> session,
-		const std::shared_ptr<FilePrepareResult> &file) {
-	const auto rootId = file->to.replyTo.topicRootId;
-	if (!IsClientMsgId(rootId)) {
-		return false;
-	}
-	const auto history = session->data().history(file->to.peer);
-	const auto forum = history->asForum();
-	const auto &histories = session->data().histories();
-	return !(forum && forum->creating(rootId))
-		&& IsClientMsgId(histories.convertTopicReplyToId(history, rootId));
-}
-
 [[nodiscard]] bool FlushPreparedMusicBatch(
 		not_null<Main::Session*> session,
 		const std::shared_ptr<FilePrepareResult> &sample) {
@@ -1299,8 +1321,6 @@ void AddConfirmedLocalPlaceholder(const ConfirmedLocalFile &local) {
 	auto files = album->takePreparedMusic();
 	if (files.empty()) {
 		return false;
-	} else if (TargetsDiscardedTopic(session, files.front())) {
-		return true;
 	}
 
 	const auto peer = session->data().history(files.front()->to.peer)->peer;
@@ -1354,8 +1374,7 @@ void SendConfirmedFile(
 			return;
 		}
 	}
-	if (FlushPreparedMusicBatch(session, file)
-		|| TargetsDiscardedTopic(session, file)) {
+	if (FlushPreparedMusicBatch(session, file)) {
 		return;
 	}
 

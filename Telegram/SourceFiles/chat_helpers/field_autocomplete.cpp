@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/field_autocomplete.h"
 
+#include "ayu/features/plugins/plugins_ui.h"
+
 #include "api/api_chat_participants.h"
 #include "api/api_common.h"
 #include "apiwrap.h"
@@ -59,6 +61,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_widgets.h"
 
 #include <QtWidgets/QApplication>
+
+#include "ayu/ayu_settings.h"
+
 
 namespace ChatHelpers {
 namespace {
@@ -242,6 +247,8 @@ struct FieldAutocomplete::BotCommandRow {
 	Ui::PeerUserpicView userpic;
 	Ui::Text::String descriptionText;
 	bool ephemeral = false;
+	QString plugin;
+	bool pluginAmbiguous = false;
 };
 
 FieldAutocomplete::FieldAutocomplete(
@@ -464,9 +471,13 @@ bool FieldAutocomplete::clearFilteredBotCommands() {
 FieldAutocomplete::StickerRows FieldAutocomplete::getStickerSuggestions() {
 	const auto data = &_session->data().stickers();
 	const auto list = data->getListByEmoji({ _emoji }, _stickersSeed);
+	const auto &settings = AyuSettings::getInstance();
 	auto result = ranges::views::all(
 		list
-	) | ranges::views::transform([](not_null<DocumentData*> sticker) {
+	) | ranges::views::filter([&](not_null<DocumentData*> sticker) {
+		return !settings.showOnlyAddedEmojisAndStickers()
+			|| sticker->isStickerSetInstalled();
+	}) | ranges::views::transform([](not_null<DocumentData*> sticker) {
 		return StickerSuggestion{
 			sticker,
 			sticker->createMediaView()
@@ -773,7 +784,7 @@ void FieldAutocomplete::updateFiltered(bool resetScroll) {
 				}
 			}
 		}
-		const auto shortcuts = (_user && !_user->isBot())
+		const auto shortcuts = (_user && !_user->isBot() && !_user->starsPerMessageChecked())
 			? _user->owner().shortcutMessages().shortcuts().list
 			: base::flat_map<BusinessShortcutId, Data::Shortcut>();
 		if (!hasUsername && brows.empty() && !shortcuts.empty()) {
@@ -797,6 +808,27 @@ void FieldAutocomplete::updateFiltered(bool resetScroll) {
 			}
 			if (!brows.empty()) {
 				brows.insert(begin(brows), { .user = self }); // Edit.
+			}
+		}
+		const auto peer = _user
+			? static_cast<PeerData*>(_user)
+			: _chat
+			? static_cast<PeerData*>(_chat)
+			: static_cast<PeerData*>(_channel);
+		if (peer && !hasUsername) {
+			const auto self = _session->user();
+			for (const auto &command : FreshPlugins::CommandsFor(_session, peer)) {
+				if (listAllSuggestions
+					|| command.name.startsWith(_filter, Qt::CaseInsensitive)) {
+					brows.push_back({
+						.user = self,
+						.command = command.name,
+						.description = command.description,
+						.userpic = self->activeUserpicView(),
+						.plugin = command.plugin,
+						.pluginAmbiguous = command.ambiguous,
+					});
+				}
 			}
 		}
 	}
@@ -1400,7 +1432,7 @@ void FieldAutocomplete::Inner::paintRows(Painter &p, QRect clip) {
 			}
 
 			auto toHighlight = row.command;
-			if (withUsername) {
+			if (withUsername && row.plugin.isEmpty()) {
 				toHighlight += '@' + PrimaryUsername(user);
 			}
 			user->loadUserpic();
@@ -1618,6 +1650,16 @@ bool FieldAutocomplete::Inner::chooseAtIndex(
 		if (index < _brows->size()) {
 			const auto user = _brows->at(index).user;
 			const auto &command = _brows->at(index).command;
+			if (const auto &row = _brows->at(index); !row.plugin.isEmpty()) {
+				_botCommandChosen.fire({
+					user,
+					row.pluginAmbiguous
+						? u"/%1@%2"_q.arg(command, row.plugin)
+						: u"/%1"_q.arg(command),
+					FieldAutocompleteChooseMethod::ByTab,
+				});
+				return true;
+			}
 			const auto commandString = u"/%1%2"_q.arg(
 				command,
 				commandsWithUsername()
@@ -1638,7 +1680,7 @@ bool FieldAutocomplete::Inner::isRemovableMentionRow(int index) const {
 
 void FieldAutocomplete::Inner::mousePressEvent(QMouseEvent *e) {
 	selectByMouse(e->globalPos());
-	if (e->button() == Qt::LeftButton) {
+	if (e->button() == Qt::LeftButton || e->button() == Qt::RightButton) {
 		if (_overDelete
 			&& (_mrows->empty()
 				? (_sel >= 0 && _sel < _hrows->size())
@@ -1675,7 +1717,11 @@ void FieldAutocomplete::Inner::mousePressEvent(QMouseEvent *e) {
 
 			selectByMouse(e->globalPos());
 		} else if (_srows->empty()) {
-			chooseSelected(FieldAutocomplete::ChooseMethod::ByClick);
+			if (e->button() == Qt::LeftButton) {
+				chooseSelected(FieldAutocomplete::ChooseMethod::ByClick);
+			} else {
+				chooseSelected(FieldAutocomplete::ChooseMethod::ByTab);
+			}
 		} else {
 			_down = _sel;
 			_previewTimer.callOnce(QApplication::startDragTime());
@@ -2042,6 +2088,9 @@ void InitFieldAutocomplete(
 		} else {
 			field->insertTag('@' + data.mention);
 		}
+		if (data.method == FieldAutocompleteChooseMethod::ByTab) {
+			field->textCursor().insertText("@");
+		}
 	}, raw->lifetime());
 
 	const auto sendCommand = descriptor.sendBotCommand;
@@ -2118,7 +2167,8 @@ void InitFieldAutocomplete(
 			&& !peer->asUser()->isBot()
 			&& (!shortcutMessages
 				|| shortcutMessages->shortcuts().list.empty()
-				|| peer->starsPerMessageChecked() != 0)) {
+				|| peer->starsPerMessageChecked() != 0)
+			&& FreshPlugins::CommandsFor(&peer->session(), peer).empty()) {
 			parsed = {};
 		}
 		if (!parsed.query.isEmpty() && parsed.query[0] == '@') {

@@ -5,6 +5,8 @@ the official desktop application for the Telegram messaging service.
 For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
+#include "ayu/data/kept_dialogs.h"
+#include "ayu/secret/secret_peer.h"
 #include "history/history.h"
 
 #include "history/view/history_view_element.h"
@@ -29,8 +31,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/notify/data_notify_settings.h"
 #include "data/stickers/data_stickers.h"
 #include "data/data_cloud_themes.h"
-#include "data/data_compose_stash.h"
 #include "data/data_drafts.h"
+#include "ayu/features/compose_stash/compose_stash.h"
+#include "ayu/features/compose_stash/compose_stash_storage.h"
 #include "data/data_saved_messages.h"
 #include "data/data_saved_sublist.h"
 #include "data/data_session.h"
@@ -71,7 +74,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/storage_shared_media.h"
 #include "storage/storage_account.h"
 #include "support/support_helper.h"
-#include "tgw/tgw_storage.h"
 #include "ui/image/image.h"
 #include "ui/text/text_options.h"
 #include "ui/text/text_utilities.h"
@@ -84,6 +86,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/unixtime.h"
 #include "base/qt/qt_common_adapters.h"
 #include "styles/style_dialogs.h"
+
+#include "ayu/ayu_settings.h"
+#include "ayu/ayu_state.h"
+#include "ayu/data/deleted_restore.h"
+
 
 namespace {
 
@@ -585,7 +592,10 @@ void History::setComposeStash(
 		std::unique_ptr<Data::ComposeStash> stash) {
 	if (!key) {
 		return;
-	} else if (stash) {
+	}
+	_composeStashesChecked.emplace(key);
+	FreshComposeStash::Persist(this, key, stash.get());
+	if (stash) {
 		_composeStashes[key] = std::move(stash);
 	} else if (!_composeStashes.remove(key)) {
 		return;
@@ -597,16 +607,26 @@ void History::setComposeStash(
 
 std::unique_ptr<Data::ComposeStash> History::takeComposeStash(
 		Data::DraftKey key) {
+	_composeStashesChecked.emplace(key);
 	const auto i = _composeStashes.find(key);
 	if (i == end(_composeStashes)) {
 		return nullptr;
 	}
 	auto result = std::move(i->second);
 	_composeStashes.erase(i);
+	FreshComposeStash::Persist(this, key, nullptr);
 	session().changes().historyUpdated(
 		this,
 		Data::HistoryUpdate::Flag::ComposeStash);
 	return result;
+}
+
+void History::restoreComposeStash(Data::DraftKey key) {
+	if (!key || !_composeStashesChecked.emplace(key).second) {
+		return;
+	} else if (auto restored = FreshComposeStash::Restore(this, key)) {
+		_composeStashes[key] = std::move(restored);
+	}
 }
 
 not_null<HistoryItem*> History::createItem(
@@ -714,7 +734,10 @@ not_null<HistoryItem*> History::insertItem(
 }
 
 void History::destroyMessage(not_null<HistoryItem*> item) {
-	Expects(item->isHistoryEntry() || !item->mainView());
+	// Expects(item->isHistoryEntry() || !item->mainView());
+	if (!(item->isHistoryEntry() || !item->mainView())) {
+		return;
+	}
 
 	if (item->isHistoryEntry()) {
 		// All this must be done for all items manually in History::clear()!
@@ -747,8 +770,10 @@ void History::destroyMessage(not_null<HistoryItem*> item) {
 	const auto i = _items.find(hack);
 	hack.release();
 
-	Assert(i != end(_items));
-	_items.erase(i);
+	// hack for Hide message
+	if (i != end(_items)) {
+		_items.erase(i);
+	}
 
 	if (documentToCancel) {
 		session().data().documentMessageRemoved(documentToCancel);
@@ -756,7 +781,6 @@ void History::destroyMessage(not_null<HistoryItem*> item) {
 }
 
 void History::destroyMessagesByDates(TimeId minDate, TimeId maxDate) {
-	Tgw::ClearDatesStorage(this, minDate, maxDate);
 	auto toDestroy = std::vector<not_null<HistoryItem*>>();
 	toDestroy.reserve(_items.size());
 	for (const auto &message : _items) {
@@ -898,6 +922,8 @@ not_null<HistoryItem*> History::addNewItem(
 	if (const auto sublist = item->savedSublist()) {
 		sublist->applyMaybeLast(item);
 	}
+
+	FreshKept::revive(this, item);
 
 	return item;
 }
@@ -1055,6 +1081,10 @@ void History::clearUnreadReactionsFor(
 	}
 }
 
+int History::unreadPollVotesCount() const {
+	return _unreadPollVotesCount;
+}
+
 void History::setUnreadPollVotesCount(int count) {
 	if (_unreadPollVotesCount == count) {
 		return;
@@ -1062,6 +1092,11 @@ void History::setUnreadPollVotesCount(int count) {
 	const auto notifier = unreadStateChangeNotifier(
 		useMyUnreadInParent());
 	_unreadPollVotesCount = count;
+	_unreadPollVotesCountChanges.fire_copy(count);
+}
+
+rpl::producer<int> History::unreadPollVotesCountChanges() const {
+	return _unreadPollVotesCountChanges.events();
 }
 
 void History::clearUnreadPollVotesFor(MsgId topicRootId) {
@@ -1197,7 +1232,53 @@ not_null<HistoryItem*> History::addNewToBack(
 			}
 		}
 	}
-	applyReplyKeyboard(item);
+	if (item->definesReplyKeyboard()) {
+		const auto markupFlags = item->replyKeyboardFlags();
+		if (!(markupFlags & ReplyMarkupFlag::Selective)
+			|| item->mentionsMe()) {
+			const auto markupSenders = [&]() -> base::flat_set<not_null<PeerData*>>* {
+				if (const auto chat = peer->asChat()) {
+					return &chat->markupSenders;
+				} else if (const auto channel = peer->asMegagroup()) {
+					return &channel->mgInfo->markupSenders;
+				}
+				return nullptr;
+			}();
+			if (markupSenders) {
+				markupSenders->insert(from);
+			}
+			if (markupFlags & ReplyMarkupFlag::None) {
+				// None markup means replyKeyboardHide.
+				if (lastKeyboardFrom == from->id
+					|| (!lastKeyboardInited
+						&& !peer->isChat()
+						&& !peer->isMegagroup()
+						&& !item->out())) {
+					clearLastKeyboard();
+				}
+			} else {
+				bool botNotInChat = false;
+				if (peer->isChat()) {
+					botNotInChat = from->isUser()
+						&& (!peer->asChat()->participants.empty()
+							|| !Data::CanSendAnything(peer))
+						&& !peer->asChat()->participants.contains(
+							from->asUser());
+				} else if (peer->isMegagroup()) {
+					botNotInChat = from->isUser()
+						&& (peer->asChannel()->mgInfo->botStatus != Data::BotStatus::Unknown
+							|| !Data::CanSendAnything(peer))
+						&& !peer->asChannel()->mgInfo->bots.contains(
+							from->asUser());
+				}
+				if (botNotInChat) {
+					clearLastKeyboard();
+				} else {
+					setLastKeyboard(item->id, from->id);
+				}
+			}
+		}
+	}
 
 	setLastMessage(item);
 	if (unread) {
@@ -1209,58 +1290,6 @@ not_null<HistoryItem*> History::addNewToBack(
 
 	owner().notifyHistoryChangeDelayed(this);
 	return item;
-}
-
-void History::applyReplyKeyboard(not_null<HistoryItem*> item) {
-	if (!item->definesReplyKeyboard()) {
-		return;
-	}
-	const auto markupFlags = item->replyKeyboardFlags();
-	if ((markupFlags & ReplyMarkupFlag::Selective) && !item->mentionsMe()) {
-		return;
-	}
-	const auto from = item->from();
-	const auto markupSenders = [&]() -> base::flat_set<not_null<PeerData*>>* {
-		if (const auto chat = peer->asChat()) {
-			return &chat->markupSenders;
-		} else if (const auto channel = peer->asMegagroup()) {
-			return &channel->mgInfo->markupSenders;
-		}
-		return nullptr;
-	}();
-	if (markupSenders) {
-		markupSenders->insert(from);
-	}
-	if (markupFlags & ReplyMarkupFlag::None) {
-		// None markup means replyKeyboardHide.
-		if (lastKeyboardFrom == from->id
-			|| (!lastKeyboardInited
-				&& !peer->isChat()
-				&& !peer->isMegagroup()
-				&& !item->out())) {
-			clearLastKeyboard();
-		}
-	} else {
-		bool botNotInChat = false;
-		if (peer->isChat()) {
-			botNotInChat = from->isUser()
-				&& (!peer->asChat()->participants.empty()
-					|| !Data::CanSendAnything(peer))
-				&& !peer->asChat()->participants.contains(
-					from->asUser());
-		} else if (peer->isMegagroup()) {
-			botNotInChat = from->isUser()
-				&& (peer->asChannel()->mgInfo->botStatus != Data::BotStatus::Unknown
-					|| !Data::CanSendAnything(peer))
-				&& !peer->asChannel()->mgInfo->bots.contains(
-					from->asUser());
-		}
-		if (botNotInChat) {
-			clearLastKeyboard();
-		} else {
-			setLastKeyboard(item->id, from->id);
-		}
-	}
 }
 
 void History::applyMessageChanges(
@@ -1672,9 +1701,6 @@ void History::mainViewRemoved(
 }
 
 void History::newItemAdded(not_null<HistoryItem*> item, NewAddType type) {
-	if (type == NewAddType::StreamedDraftFinish) {
-		applyStreamedDraftFinish(item);
-	}
 	item->indexAsNewItem();
 	item->addToMessagesIndex();
 	if (const auto from = item->from() ? item->from()->asUser() : nullptr) {
@@ -1751,44 +1777,6 @@ void History::newItemAdded(not_null<HistoryItem*> item, NewAddType type) {
 			&& media->diceGameOutcome().stakeNanoTon > 0) {
 			session().credits().tonLoad(true);
 		}
-	}
-}
-
-void History::applyStreamedDraftFinish(not_null<HistoryItem*> item) {
-	session().changes().messageUpdated(
-		item,
-		Data::MessageUpdate::Flag::NewAdded);
-	if (const auto bot = GuestChatBotForCurrentUser(item)) {
-		session().topGuestChatBots().increment(bot, item->date());
-	}
-	applyReplyKeyboard(item);
-	if (lastMessage() == item) {
-		_lastServerMessage = item;
-	} else {
-		setLastMessage(item);
-	}
-	const auto dateChanged = [&](Dialogs::Entry *entry) {
-		if (!entry
-			|| entry->chatListMessage() != item
-			|| entry->chatListTimeId() == item->date()) {
-			return false;
-		}
-		entry->setChatListTimeId(item->date());
-		return true;
-	};
-	if (dateChanged(this)) {
-		if (const auto folder = this->folder()) {
-			folder->oneListMessageChanged(item, item);
-		}
-		if (isLinkedCommunityMember()) {
-			_communityInfo->oneListMessageChanged();
-		}
-	}
-	if (const auto topic = item->topic(); dateChanged(topic)) {
-		topic->forum()->listMessageChanged(item, item);
-	}
-	if (const auto sublist = item->savedSublist(); dateChanged(sublist)) {
-		sublist->parent()->listMessageChanged(item, item);
 	}
 }
 
@@ -1906,16 +1894,6 @@ void History::addOlderSlice(const QVector<MTPMessage> &slice) {
 		checkLocalMessages();
 		return;
 	}
-	if (const auto newest = maxMsgId()) {
-		// WHY: a stale latest-page answer can arrive after older messages
-		// were loaded; prepending it would break the order of blocks.
-		const auto older = [&](const MTPMessage &message) {
-			return IdFromMessage(message) <= newest;
-		};
-		if (ranges::none_of(slice, older)) {
-			return;
-		}
-	}
 
 	if (const auto added = createItems(slice); !added.empty()) {
 		addCreatedOlderSlice(added);
@@ -1994,8 +1972,8 @@ void History::checkLastMessage() {
 
 void History::addItemsToLists(
 		const std::vector<not_null<HistoryItem*>> &items) {
-	auto lastAuthors = (std::deque<not_null<UserData*>>*)nullptr;
-	auto markupSenders = (base::flat_set<not_null<PeerData*>>*)nullptr;
+	std::deque<not_null<UserData*>> *lastAuthors = nullptr;
+	base::flat_set<not_null<PeerData*>> *markupSenders = nullptr;
 	if (peer->isChat()) {
 		lastAuthors = &peer->asChat()->lastAuthors;
 		markupSenders = &peer->asChat()->markupSenders;
@@ -2301,6 +2279,7 @@ void History::inboxRead(MsgId upTo, std::optional<int> stillUnread) {
 
 	_firstUnreadView = nullptr;
 	Core::App().notifications().clearIncomingFromHistory(this);
+	session().changes().historyUpdated(this, UpdateFlag::InboxRead);
 }
 
 void History::inboxRead(not_null<const HistoryItem*> wasRead) {
@@ -2664,6 +2643,9 @@ void History::applyPinnedUpdate(const MTPDupdateDialogPinned &data) {
 }
 
 TimeId History::adjustedChatListTimeId() const {
+	if (_freshKeptTime) {
+		return _freshKeptTime;
+	}
 	const auto result = chatListTimeId();
 	if (const auto channel = peer->asChannel()) {
 		if (channel->isCommunity()) {
@@ -2769,6 +2751,10 @@ void History::destroyUnreadBar() {
 	if (const auto view = base::take(_unreadBarView)) {
 		view->destroyUnreadBar();
 	}
+}
+
+void History::unsetFirstUnreadMessage() {
+	_firstUnreadView = nullptr;
 }
 
 HistoryView::Element *History::unreadBar() const {
@@ -2889,7 +2875,12 @@ Dialogs::UnreadState History::computeUnreadState() const {
 	result.chats = count ? 1 : 0;
 	result.marks = mark ? 1 : 0;
 	result.mentions = unreadMentions().has() ? 1 : 0;
-	result.reactions = unreadReactions().has() ? 1 : 0;
+	const auto peer = this->peer.get();
+	const auto &settings = AyuSettings::getInstance();
+	const auto hideReactions = (peer->isChannel() && !peer->isMegagroup() && !settings.showChannelReactions())
+		|| (peer->isMegagroup() && !settings.showGroupReactions())
+		|| (peer->isUser() && !settings.showPrivateChatReactions());
+	result.reactions = hideReactions ? 0 : (unreadReactions().has() ? 1 : 0);
 	result.polls = unreadPollVotes().has() ? 1 : 0;
 	result.messagesMuted = muted ? result.messages : 0;
 	result.chatsMuted = muted ? result.chats : 0;
@@ -3091,6 +3082,12 @@ bool History::isReadyFor(MsgId msgId) {
 }
 
 void History::getReadyFor(MsgId msgId) {
+	if (FreshSecret::IsSecretPeer(peer)) {
+		return;
+	}
+	if (_freshKept && !isEmpty()) {
+		return;
+	}
 	if (msgId < 0 && -msgId < ServerMaxMsgId && peer->migrateFrom()) {
 		const auto migrated = owner().history(peer->migrateFrom()->id);
 		migrated->getReadyFor(-msgId);
@@ -3137,6 +3134,15 @@ void History::setNotLoadedAtBottom() {
 void History::clearSharedMedia() {
 	session().storage().remove(
 		Storage::SharedMediaRemoveAll(peer->id));
+}
+
+void History::applyNoServerEntry() {
+	if (!lastServerMessageKnown()) {
+		setLastServerMessage(nullptr);
+	}
+	if (!lastMessageKnown()) {
+		setLastMessage(nullptr);
+	}
 }
 
 void History::setLastServerMessage(HistoryItem *item) {
@@ -3302,7 +3308,13 @@ void History::requestChatListMessage() {
 		}
 		return;
 	}
-	if (!lastMessageKnown()) {
+	if (!lastMessageKnown() && FreshSecret::IsSecretPeer(peer)) {
+		setLastMessage(nullptr);
+		if (!chatListMessageKnown()) {
+			setChatListMessage(nullptr);
+		}
+		return;
+	} else if (!lastMessageKnown()) {
 		owner().histories().requestDialogEntry(this, [=] {
 			requestChatListMessage();
 		});
@@ -3462,8 +3474,15 @@ bool History::trackUnreadMessages() const {
 }
 
 bool History::shouldBeInChatList() const {
+	const auto hasLast = FreshKept::hasListableLastMessage(this);
 	if (peer->migrateTo() || !folderKnown()) {
 		return false;
+	} else if (_freshKept
+		&& !lastMessage()
+		&& !FreshKept::hasKeptTopics(this)) {
+		return false;
+	} else if (FreshSecret::IsSecretPeer(peer)) {
+		return true;
 	} else if (const auto community = peer->asChannel()
 		; community && community->isCommunity()) {
 		return !(community->flags() & ChannelDataFlag::Forbidden)
@@ -3473,30 +3492,27 @@ bool History::shouldBeInChatList() const {
 		return true;
 	} else if (const auto channel = peer->asChannel()) {
 		if (!channel->amIn()) {
-			return isTopPromoted();
+			return isTopPromoted()
+				|| (_freshKept
+					&& (lastMessage() || FreshKept::hasKeptTopics(this)));
 		}
 	} else if (const auto chat = peer->asChat()) {
 		return chat->amIn()
 			|| !lastMessageKnown()
-			|| (lastMessage() != nullptr);
+			|| hasLast;
 	} else if (const auto user = peer->asUser()) {
 		if (user->isBot() && isTopPromoted()) {
 			return true;
 		}
 	}
-	const auto last = lastMessage();
 	return !lastMessageKnown()
-		|| (last != nullptr && !isNewPeerMessage(last));
-}
-
-bool History::isNewPeerMessage(not_null<HistoryItem*> item) const {
-	return (item == _newPeerPhotoChange) || (item == _newPeerNameChange);
+		|| hasLast;
 }
 
 void History::unknownMessageDeleted(MsgId messageId) {
-	LOG(("History::unknownMessageDeleted. Peer ID: %1, Message ID: %2.")
+	/*LOG(("History::unknownMessageDeleted. Peer ID: %1, Message ID: %2.")
 		.arg(peer->id.value & PeerId::kChatTypeMask)
-		.arg(messageId.bare));
+		.arg(messageId.bare));*/
 	_unknownDeletedMessages[messageId] = base::unixtime::now();
 	if (_inboxReadBefore && messageId >= *_inboxReadBefore) {
 		owner().histories().requestDialogEntry(this);
@@ -4224,7 +4240,6 @@ void History::checkNewPeerMessages() {
 	if (name && !_newPeerNameChange) {
 		_newPeerNameChange = add(tr::lng_new_contact_updated_name, name);
 	}
-	updateChatListExistence();
 }
 
 void History::insertMessageToBlocks(not_null<HistoryItem*> item) {
@@ -4243,7 +4258,8 @@ void History::insertMessageToBlocks(not_null<HistoryItem*> item) {
 				++itemIndex;
 				addNewInTheMiddle(item, blockIndex, itemIndex);
 				const auto lastDate = chatListTimeId();
-				if (!lastDate || itemDate >= lastDate) {
+				if (!item->isDeleted()
+					&& (!lastDate || itemDate >= lastDate)) {
 					setLastMessage(item);
 					owner().notifyHistoryChangeDelayed(this);
 				}
@@ -4258,7 +4274,21 @@ void History::insertMessageToBlocks(not_null<HistoryItem*> item) {
 }
 
 void History::checkLocalMessages() {
-	if (isEmpty() && (!loadedAtTop() || !loadedAtBottom())) {
+	if (!_freshRestore) {
+		_freshRestore = std::make_unique<FreshRestore::State>(this);
+	}
+	_freshRestore->checkLoaded();
+	_freshRestore->dropDuplicates();
+	if (isEmpty()
+		&& (peer->isForum() || !loadedAtTop() || !loadedAtBottom())) {
+		if (peer->isForum()) {
+			const auto last = _freshRestore->materialize(
+				0,
+				std::numeric_limits<TimeId>::max());
+			if (_freshKept && !lastMessage() && last) {
+				setLastMessage(last);
+			}
+		}
 		return;
 	}
 	const auto firstDate = loadedAtTop()
@@ -4270,10 +4300,43 @@ void History::checkLocalMessages() {
 	const auto goodDate = [&](TimeId date) {
 		return (date >= firstDate && date < lastDate);
 	};
+	const auto restored = _freshRestore->materialize(firstDate, lastDate);
+	auto insertedDeleted = false;
 	for (const auto &item : _clientSideMessages) {
 		if (!item->mainView() && goodDate(item->date())) {
 			insertMessageToBlocks(item);
+			if (item->isDeleted()) {
+				insertedDeleted = true;
+			}
 		}
+	}
+	for (const auto &item : _freshRestore->orphans(firstDate, lastDate)) {
+		if (!item->mainView()) {
+			insertMessageToBlocks(item);
+		}
+	}
+	if (_freshKept && !lastMessage()) {
+		if (const auto last = lastAvailableMessage()) {
+			setLastMessage(last);
+		}
+	}
+	if (restored || insertedDeleted) {
+		const auto session = &this->session();
+		const auto peerId = peer->id;
+		crl::on_main(session, [=] {
+			const auto history = session->data().historyLoaded(peerId);
+			if (!history) {
+				return;
+			}
+			for (const auto &item : history->clientSideMessages()) {
+				if (item->isDeleted()) {
+					if (const auto view = item->mainView()) {
+						session->data().requestViewResize(view);
+						return;
+					}
+				}
+			}
+		});
 	}
 	if (peer->isChannel()
 		&& !_joinedMessage
@@ -4283,6 +4346,79 @@ void History::checkLocalMessages() {
 	} else {
 		checkNewPeerMessages();
 	}
+}
+
+bool History::freshKept() const {
+	return _freshKept;
+}
+
+void History::setFreshKept(bool kept) {
+	if (_freshKept == kept) {
+		return;
+	}
+	_freshKept = kept;
+	if (!kept) {
+		_freshKeptTime = 0;
+		updateChatListSortPosition();
+	}
+	updateChatListExistence();
+	updateChatListEntryPostponed();
+}
+
+TimeId History::freshKeptTime() const {
+	return _freshKeptTime;
+}
+
+void History::setFreshKeptTime(TimeId time) {
+	if (_freshKeptTime == time) {
+		return;
+	}
+	_freshKeptTime = time;
+	updateChatListSortPosition();
+	updateChatListEntryPostponed();
+}
+
+HistoryItem *History::freshRestored(
+		MsgId id,
+		not_null<HistoryItem*> holder) {
+	if (!_freshRestore) {
+		_freshRestore = std::make_unique<FreshRestore::State>(this);
+		_freshRestore->checkLoaded();
+	}
+	return _freshRestore->find(id, holder);
+}
+
+void History::freshRestoreThread(MsgId rootId) {
+	if (!_freshRestore) {
+		_freshRestore = std::make_unique<FreshRestore::State>(this);
+	}
+	_freshRestore->restoreThread(rootId);
+}
+
+HistoryItem *History::freshDeletedItem(const AyuMessageBase &message) {
+	if (!_freshRestore) {
+		_freshRestore = std::make_unique<FreshRestore::State>(this);
+	}
+	return _freshRestore->itemFor(message);
+}
+
+HistoryItem *History::freshRestoredByOriginalId(MsgId id) {
+	return _freshRestore ? _freshRestore->byOriginalId(id) : nullptr;
+}
+
+MsgId History::freshOriginalId(not_null<const HistoryItem*> item) const {
+	return _freshRestore ? _freshRestore->originalIdOf(item->id) : MsgId();
+}
+
+void History::freshRestoreMarkStale() {
+	if (_freshRestore) {
+		_freshRestore->markStale();
+	}
+}
+
+void History::restoreFreshKept() {
+	_loadedAtTop = true;
+	checkLocalMessages();
 }
 
 HistoryStreamedDrafts &History::streamedDrafts() {
@@ -4303,6 +4439,15 @@ HistoryItem *History::joinedMessageInstance() const {
 void History::removeJoinedMessage() {
 	if (_joinedMessage) {
 		_joinedMessage->destroy();
+	}
+}
+
+void History::removeNewPeerMessages() {
+	if (_newPeerNameChange) {
+		_newPeerNameChange->destroy();
+	}
+	if (_newPeerPhotoChange) {
+		_newPeerPhotoChange->destroy();
 	}
 }
 
@@ -4442,6 +4587,14 @@ std::vector<MsgId> History::collectMessagesFromParticipantToDelete(
 }
 
 void History::clear(ClearType type, bool markEmpty) {
+	const auto unload = (type == ClearType::Unload)
+		|| (type == ClearType::UnloadForSession);
+	if (type == ClearType::Unload && FreshSecret::IsSecretPeer(peer)) {
+		return;
+	}
+	if (_freshKept && type == ClearType::Unload && !isEmpty()) {
+		return;
+	}
 	_unreadBarView = nullptr;
 	_firstUnreadView = nullptr;
 	removeJoinedMessage();
@@ -4451,7 +4604,7 @@ void History::clear(ClearType type, bool markEmpty) {
 	blocks.clear();
 	owner().notifyHistoryUnloaded(this);
 	lastKeyboardInited = false;
-	if (type == ClearType::Unload) {
+	if (unload) {
 		_loadedAtTop = _loadedAtBottom = markEmpty;
 	} else {
 		// Leave the 'sending' messages in local messages.
@@ -4467,6 +4620,13 @@ void History::clear(ClearType type, bool markEmpty) {
 		}
 		for (const auto &item : local) {
 			item->destroy();
+		}
+		if (_freshRestore) {
+			if (type == ClearType::DeleteChat) {
+				_freshRestore->reset();
+			} else {
+				_freshRestore->disable();
+			}
 		}
 		clearNotifications();
 		owner().notifyHistoryCleared(this);
@@ -4512,7 +4672,6 @@ void History::clear(ClearType type, bool markEmpty) {
 }
 
 void History::clearUpTill(MsgId availableMinId) {
-	Tgw::ClearHistoryStorage(this, availableMinId);
 	auto remove = std::vector<not_null<HistoryItem*>>();
 	remove.reserve(_items.size());
 	for (const auto &item : _items) {
@@ -4520,7 +4679,6 @@ void History::clearUpTill(MsgId availableMinId) {
 		if (!item->isRegular()) {
 			continue;
 		} else if (itemId == availableMinId) {
-			Tgw::DeleteMessageStorage(item.get());
 			owner().scheduleItemPhotoCacheClear(item.get());
 			item->applyEditionToHistoryCleared();
 		} else if (itemId < availableMinId) {
@@ -4642,7 +4800,6 @@ void History::refreshHiddenLinksItems() {
 	for (const auto &id : refresh) {
 		if (const auto item = owner->message(id)) {
 			item->setHasHiddenLinks(false);
-			item->updateDependentServiceText();
 			owner->requestItemViewRefresh(item);
 		}
 	}

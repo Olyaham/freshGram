@@ -5,6 +5,7 @@ the official desktop application for the Telegram messaging service.
 For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
+#include "ayu/secret/secret_bridge.h"
 #include "window/notifications_manager.h"
 
 #include "base/options.h"
@@ -54,6 +55,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <gio/gio.hpp>
 #endif // __has_include(<gio/gio.hpp>)
 
+#include "ayu/ayu_settings.h"
+#include "ayu/features/plugins/plugins_data.h"
+#include "ayu/utils/telegram_helpers.h"
+
+
 namespace Window {
 namespace Notifications {
 namespace {
@@ -101,9 +107,7 @@ base::options::toggle OptionMacModernNotifications({
 	.name = "Modern macOS notifications",
 	.description = "Use UserNotifications framework"
 		" for native notifications (macOS 10.14+)."
-		" System asks for notifications permission on first launch."
-		" Once used, it stays in use even if turned off,"
-		" because macOS stops showing the older notifications.",
+		" System asks for notifications permission on first launch.",
 	.scope = base::options::macos,
 	.restartRequired = true,
 });
@@ -412,6 +416,12 @@ System::Timing System::countTiming(
 	} else if (cOtherOnline() >= t) {
 		delay = config.notifyDefaultDelay;
 	}
+
+	const auto &settings = AyuSettings::getInstance();
+	if (settings.disableNotificationsDelay()) {
+		delay = minimalDelay;
+	}
+
 	return {
 		.delay = delay,
 		.when = ms + delay,
@@ -446,6 +456,15 @@ void System::schedule(Data::ItemNotification notification) {
 	const auto thread = item->notificationThread();
 	const auto skip = skipNotification(notification);
 	if (skip.value == SkipState::Skip) {
+		thread->popNotification(notification);
+		return;
+	}
+	if (isMessageHidden(item) || FreshPlugins::IsSilencedByPlugin(item)) {
+		thread->popNotification(notification);
+		return;
+	}
+	if (Core::App().passcodeLocked()
+		&& AyuSettings::getInstance().lockedNotifications() == 2) {
 		thread->popNotification(notification);
 		return;
 	}
@@ -513,7 +532,6 @@ void System::clearAll() {
 	}
 	_whenMaps.clear();
 	_whenAlerts.clear();
-	_shownIncoming.clear();
 	_waiters.clear();
 	_settingWaiters.clear();
 	_watchedTopics.clear();
@@ -528,7 +546,6 @@ void System::clearFromTopic(not_null<Data::ForumTopic*> topic) {
 	topic->clearNotifications();
 	_whenMaps.remove(topic);
 	_whenAlerts.remove(topic);
-	_shownIncoming.remove(topic);
 	_waiters.remove(topic);
 	_settingWaiters.remove(topic);
 
@@ -590,7 +607,6 @@ void System::clearForThreadIf(Fn<bool(not_null<Data::Thread*>)> predicate) {
 		}
 	};
 	clearFrom(_whenAlerts);
-	clearFrom(_shownIncoming);
 	clearFrom(_waiters);
 	clearFrom(_settingWaiters);
 
@@ -622,7 +638,6 @@ void System::clearIncomingFromHistory(not_null<History*> history) {
 	}
 	history->clearIncomingNotifications();
 	_whenAlerts.remove(history);
-	_shownIncoming.remove(history);
 }
 
 void System::clearIncomingFromTopic(not_null<Data::ForumTopic*> topic) {
@@ -631,7 +646,6 @@ void System::clearIncomingFromTopic(not_null<Data::ForumTopic*> topic) {
 	}
 	topic->clearIncomingNotifications();
 	_whenAlerts.remove(topic);
-	_shownIncoming.remove(topic);
 }
 
 void System::clearIncomingFromSublist(
@@ -641,87 +655,6 @@ void System::clearIncomingFromSublist(
 	}
 	sublist->clearIncomingNotifications();
 	_whenAlerts.remove(sublist);
-}
-
-void System::clearReadFromTopic(
-		not_null<Data::ForumTopic*> topic,
-		MsgId readTillId) {
-	clearReadIncoming(topic, [=](not_null<HistoryItem*> item) {
-		return (item->id <= readTillId);
-	});
-}
-
-void System::clearReadFromSublist(
-		not_null<Data::SavedSublist*> sublist,
-		MsgId readTillId) {
-	const auto sublistPeerId = sublist->sublistPeer()->id;
-	const auto read = [=](not_null<HistoryItem*> item) {
-		return (item->id <= readTillId)
-			&& (item->sublistPeerId() == sublistPeerId);
-	};
-	clearReadIncoming(sublist, read);
-	clearReadIncoming(sublist->owningHistory(), read);
-}
-
-void System::clearReadIncoming(
-		not_null<Data::Thread*> thread,
-		Fn<bool(not_null<HistoryItem*>)> read) {
-	thread->clearIncomingNotifications(read);
-	const auto owner = &thread->owner();
-	const auto peerId = thread->peer()->id;
-	const auto covered = [&](HistoryItem *item) {
-		return item && !item->out() && read(item);
-	};
-	const auto i = _whenAlerts.find(thread);
-	if (i != end(_whenAlerts)) {
-		for (auto j = begin(i->second); j != end(i->second);) {
-			const auto &key = j->second.key;
-			if (key.type == Data::ItemNotificationType::Message
-				&& covered(owner->message(peerId, key.messageId))) {
-				j = i->second.erase(j);
-			} else {
-				++j;
-			}
-		}
-		if (i->second.empty()) {
-			_whenAlerts.erase(i);
-		}
-	}
-	const auto k = _shownIncoming.find(thread);
-	if (k == end(_shownIncoming)) {
-		return;
-	}
-	auto kept = base::flat_set<MsgId>();
-	auto hide = std::vector<not_null<HistoryItem*>>();
-	for (const auto id : k->second) {
-		const auto item = owner->message(peerId, id);
-		if (covered(item)) {
-			hide.push_back(item);
-		} else if (item) {
-			kept.emplace(id);
-		}
-	}
-	if (kept.empty()) {
-		_shownIncoming.erase(k);
-	} else {
-		k->second = std::move(kept);
-	}
-	if (_manager) {
-		// Newest first, so the custom popup queue never promotes a hidden one.
-		for (const auto &item : ranges::views::reverse(hide)) {
-			_manager->clearFromItem(item);
-		}
-	}
-}
-
-void System::rememberShownIncoming(
-		not_null<Data::Thread*> thread,
-		not_null<HistoryItem*> item) {
-	if (!item->out()
-		&& (thread->asTopic()
-			|| thread->owningHistory()->amMonoforumAdmin())) {
-		_shownIncoming[thread].emplace(item->id);
-	}
 }
 
 void System::clearFromItem(not_null<HistoryItem*> item) {
@@ -737,7 +670,6 @@ void System::clearAllFast() {
 
 	_whenMaps.clear();
 	_whenAlerts.clear();
-	_shownIncoming.clear();
 	_waiters.clear();
 	_settingWaiters.clear();
 	_watchedTopics.clear();
@@ -784,11 +716,6 @@ void System::showGrouped() {
 	if (const auto session = findSession(_lastHistorySessionId)) {
 		if (const auto lastItem = session->data().message(_lastHistoryItemId)) {
 			_waitForAllGroupedTimer.cancel();
-			const auto thread = lastItem->maybeNotificationThread();
-			// A summary of several forwards may span threads, so skip it.
-			if (thread && _lastForwardedCount < 2) {
-				rememberShownIncoming(thread, lastItem);
-			}
 			_manager->showNotification({
 				.item = lastItem,
 				.forwardedCount = _lastForwardedCount,
@@ -957,7 +884,7 @@ void System::showNext() {
 			: nullptr;
 		auto forwardedCount = isForwarded ? 1 : 0;
 
-		const auto thread = not_null(notifyThread);
+		const auto thread = notifyItem->notificationThread();
 		const auto j = _whenMaps.find(thread);
 		if (j == _whenMaps.cend()) {
 			thread->clearNotifications();
@@ -1068,10 +995,9 @@ void System::showNext() {
 				? notify->reactionOrVoteSender
 				: notify->item->specialNotificationPeer();
 			if ((!reactionNotification || !reaction.empty())
-				&& (!pollVoteNotification || !pollVoteOption.isEmpty())) {
-				if (messageType) {
-					rememberShownIncoming(thread, notify->item);
-				}
+				&& (!pollVoteNotification || !pollVoteOption.isEmpty())
+				&& !isMessageHidden(notify->item)
+				&& !FreshPlugins::IsSilencedByPlugin(notify->item)) {
 				_manager->showNotification({
 					.item = notify->item,
 					.forwardedCount = forwardedCount,
@@ -1212,6 +1138,12 @@ Manager::DisplayOptions Manager::getNotificationOptions(
 		|| (peer->slowmodeSecondsLeft() > 0)
 		|| (peer->starsPerMessageChecked() > 0)
 		|| HideReplyButtonOption.value();
+	if (item && item->isFreshSecret()) {
+		result.hideNameAndPhoto = true;
+		result.hideMessageText = true;
+		result.hideMarkAsRead = true;
+		result.hideReplyButton = true;
+	}
 	result.spoilerLoginCode = item
 		&& !item->out()
 		&& (peer->isNotificationsUser()
@@ -1348,29 +1280,6 @@ TextWithEntities Manager::ComposePollVoteNotification(
 		tr::marked);
 }
 
-Manager::ContextId Manager::ItemContextId(not_null<HistoryItem*> item) {
-	const auto history = item->history();
-	return {
-		.sessionId = history->session().uniqueId(),
-		.peerId = history->peer->id,
-		.topicRootId = item->topicRootId(),
-		.monoforumPeerId = (history->amMonoforumAdmin()
-			? item->sublistPeerId()
-			: PeerId()),
-	};
-}
-
-Manager::ContextId Manager::SublistContextId(
-		not_null<Data::SavedSublist*> sublist) {
-	return {
-		.sessionId = sublist->session().uniqueId(),
-		.peerId = sublist->owningHistory()->peer->id,
-		// Monoforum items are never in a topic, so topicRootId() is General.
-		.topicRootId = Data::ForumTopic::kGeneralId,
-		.monoforumPeerId = sublist->sublistPeer()->id,
-	};
-}
-
 TextWithEntities Manager::addTargetAccountName(
 		TextWithEntities title,
 		not_null<Main::Session*> session) {
@@ -1407,6 +1316,10 @@ void Manager::notificationActivated(
 		NotificationId id,
 		ActivateOptions &&options) {
 	onBeforeNotificationActivated(id);
+	if (Core::App().passcodeLocked()) {
+		// WHY: no draft is written from a notification without the passcode.
+		options.draft = {};
+	}
 	if (const auto session = system()->findSession(id.contextId.sessionId)) {
 		const auto history = session->data().history(
 			id.contextId.peerId);
@@ -1545,9 +1458,9 @@ Window::SessionController *Manager::openNotificationMessage(
 void Manager::notificationReplied(
 		NotificationId id,
 		const TextWithTags &reply) {
-	if (!id.contextId.sessionId
-		|| !id.contextId.peerId
-		|| Core::App().passcodeLocked()) {
+	if (Core::App().passcodeLocked()
+		|| !id.contextId.sessionId
+		|| !id.contextId.peerId) {
 		return;
 	}
 
@@ -1592,7 +1505,8 @@ void Manager::notificationActionActivated(
 		const QString &actionId) {
 	if (Core::App().passcodeLocked()) {
 		return;
-	} else if (actionId == u"markAsRead"_q) {
+	}
+	if (actionId == u"markAsRead"_q) {
 		notificationReplied(id, {});
 		return;
 	}
@@ -1671,9 +1585,29 @@ void Manager::notificationActionActivated(
 }
 
 void Manager::maybePlaySound(Fn<void()> playSound) {
+	if (Core::App().passcodeLocked()
+		&& AyuSettings::getInstance().lockedNotifications() != 0) {
+		return;
+	}
 	if (_system->volumeSupported()) {
 		doMaybePlaySound(std::move(playSound));
 	}
+}
+
+void NativeManager::showPluginNotification(
+		not_null<PeerData*> peer,
+		const QString &title,
+		const QString &message) {
+	auto userpicView = peer->createUserpicView();
+	auto options = DisplayOptions();
+	options.hideMarkAsRead = true;
+	options.hideReplyButton = true;
+	doShowNativeNotification({
+		.peer = peer,
+		.title = title,
+		.message = message,
+		.options = options,
+	}, userpicView);
 }
 
 void NativeManager::doShowNotification(NotificationFields &&fields) {
@@ -1704,7 +1638,10 @@ void NativeManager::doShowNotification(NotificationFields &&fields) {
 			? (sublist->sublistPeer()->shortName() + u" ("_q + name + ')')
 			: name;
 	};
-	const auto title = options.hideNameAndPhoto
+	const auto secret = item->isFreshSecret();
+	const auto title = secret
+		? FreshSecret::NotificationTitle()
+		: options.hideNameAndPhoto
 		? AppName.utf16()
 		: (scheduled && peer->isSelf())
 		? tr::lng_notification_reminder(tr::now)
@@ -1720,7 +1657,9 @@ void NativeManager::doShowNotification(NotificationFields &&fields) {
 		: options.hideNameAndPhoto
 		? QString()
 		: item->notificationHeader();
-	const auto text = pollVote
+	const auto text = secret
+		? TextWithPermanentSpoiler(FreshSecret::NotificationText(item))
+		: pollVote
 		? TextWithPermanentSpoiler(ComposePollVoteNotification(
 			item,
 			fields.pollVoteOption,
@@ -1775,11 +1714,12 @@ void NativeManager::doShowNotification(NotificationFields &&fields) {
 			}
 		}
 	}
-	const auto contextId = ItemContextId(item);
 	doShowNativeNotification({
 		.peer = item->history()->peer,
-		.topicRootId = contextId.topicRootId,
-		.monoforumPeerId = contextId.monoforumPeerId,
+		.topicRootId = item->topicRootId(),
+		.monoforumPeerId = (item->history()->amMonoforumAdmin()
+			? item->sublistPeerId()
+			: PeerId()),
 		.itemId = item->id,
 		.title = scheduled ? WrapFromScheduled(fullTitle) : fullTitle,
 		.subtitle = subtitle,
@@ -1816,14 +1756,14 @@ QRect NotificationDisplayRect(Window::Controller *controller) {
 	}
 
 	if (screen) {
-		return Platform::ScreenAvailableGeometry(screen);
+		return screen->availableGeometry();
 	} else if (controller) {
 		return controller->widget()->desktopRect();
 	}
 	// When the last monitor is removed QGuiApplication has no screens at
 	// all, so primaryScreen() is nullptr.
 	const auto primary = QGuiApplication::primaryScreen();
-	return primary ? Platform::ScreenAvailableGeometry(primary) : QRect();
+	return primary ? primary->availableGeometry() : QRect();
 }
 
 } // namespace Notifications

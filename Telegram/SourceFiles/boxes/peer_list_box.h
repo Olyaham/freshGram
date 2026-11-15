@@ -89,6 +89,10 @@ public:
 
 		return _peer;
 	}
+	void setPeer(not_null<PeerData*> peer) {
+		_peer = peer;
+	}
+
 	[[nodiscard]] PeerListRowId id() const {
 		return _id;
 	}
@@ -958,6 +962,7 @@ private:
 	Selected _contexted;
 	rpl::variable<int> _selectedIndex = -1;
 	bool _mouseSelection = false;
+	bool _inCards = false;
 	std::optional<QPoint> _lastMousePosition;
 	Qt::MouseButton _pressButton = Qt::LeftButton;
 	std::optional<QPoint> _trackPressStart;

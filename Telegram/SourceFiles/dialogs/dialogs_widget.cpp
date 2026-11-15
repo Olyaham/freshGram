@@ -6,12 +6,13 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "dialogs/dialogs_widget.h"
+#include "storage/storage_shared_media.h"
+#include "data/data_search_controller.h"
 
 #include "base/call_delayed.h"
 #include "base/qt/qt_key_modifiers.h"
 #include "base/options.h"
 #include "dialogs/ui/chat_search_in.h"
-#include "dialogs/ui/dialogs_bottom_button.h"
 #include "dialogs/ui/dialogs_stories_content.h"
 #include "dialogs/ui/dialogs_stories_list.h"
 #include "dialogs/ui/dialogs_suggestions.h"
@@ -23,6 +24,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "dialogs/dialogs_key.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "history/view/history_view_chat_section.h"
 #include "history/view/history_view_contact_status.h"
 #include "history/view/history_view_group_call_bar.h"
 #include "history/view/history_view_requests_bar.h"
@@ -39,7 +41,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/fade_wrap.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
+#include "ui/effects/radial_animation.h"
 #include "ui/effects/ripple_animation.h"
+#include "ui/effects/slide_animation.h"
 #include "ui/chat/requests_bar.h"
 #include "ui/chat/group_call_bar.h"
 #include "ui/chat/more_chats_bar.h"
@@ -61,9 +65,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "apiwrap.h"
 #include "chat_helpers/message_field.h"
 #include "core/application.h"
+#include "core/ui_integration.h"
 #include "core/update_checker.h"
 #include "core/shortcuts.h"
-#include "window/window_columns.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
 #include "window/window_slide_animation.h"
@@ -77,6 +81,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_session.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
+#include "data/stickers/data_custom_emoji.h"
 #include "data/data_user.h"
 #include "data/data_folder.h"
 #include "data/data_forum.h"
@@ -98,16 +103,27 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_dialogs_widget.h"
 #include "styles/style_info.h"
 #include "styles/style_window.h"
+#include "base/qt/qt_common_adapters.h"
 
 #include <QtCore/QMimeData>
 #include <QtGui/QTextBlock>
 #include <QtWidgets/QScrollBar>
 #include <QtWidgets/QTextEdit>
 
+#include "ayu/ayu_settings.h"
+#include "ayu/features/stories/story_entry.h"
+#include "ayu/utils/id_search.h"
+#include "ayu/data/messages_storage.h"
+#include "ayu/utils/telegram_helpers.h"
+#include "base/platform/base_platform_haptic.h"
+
+
 namespace Dialogs {
 namespace {
 
 constexpr auto kSearchPerPage = 50;
+constexpr auto kSearchClientEmptyPages = 200;
+constexpr auto kSearchDeletedTypedLimit = 500;
 constexpr auto kStoriesExpandDuration = crl::time(200);
 constexpr auto kSearchRequestDelay = crl::time(900);
 
@@ -140,38 +156,56 @@ public:
 	return false;
 }
 
-void ApplySearchResultsData(
-		not_null<Data::Session*> owner,
-		const MTPmessages_Messages &result,
-		PeerData *inPeer) {
-	const auto applyPeers = [&](const auto &data) {
-		owner->processUsers(data.vusers());
-		owner->processChats(data.vchats());
-	};
-	result.match([&](const MTPDmessages_messages &data) {
-		applyPeers(data);
-		if (inPeer) {
-			inPeer->processTopics(data.vtopics());
-		}
-	}, [&](const MTPDmessages_messagesSlice &data) {
-		applyPeers(data);
-		if (inPeer) {
-			inPeer->processTopics(data.vtopics());
-		}
-	}, [&](const MTPDmessages_channelMessages &data) {
-		applyPeers(data);
-		if (const auto channel = inPeer ? inPeer->asChannel() : nullptr) {
-			channel->ptsReceived(data.vpts().v);
-		} else {
-			LOG(("API Error: "
-				"received messages.channelMessages when no channel "
-				"was passed! (Widget::searchReceived)"));
-		}
-		if (inPeer) {
-			inPeer->processTopics(data.vtopics());
-		}
-	}, [](const MTPDmessages_messagesNotModified &) {
-	});
+[[nodiscard]] QImage UpdateIcon() {
+	const auto iconSize = st::dialogsInstallUpdateIconSize;
+	const auto ratio = style::DevicePixelRatio();
+	auto result = QImage(
+		Size(iconSize) * ratio,
+		QImage::Format_ARGB32_Premultiplied);
+	result.setDevicePixelRatio(ratio);
+	result.fill(Qt::transparent);
+	{
+		auto p = QPainter(&result);
+		auto hq = PainterHighQualityEnabler(p);
+		auto path = QPainterPath();
+
+		const auto fullRect = QRectF(0, 0, iconSize, iconSize);
+		const auto rect = fullRect
+			- Margins(st::dialogsInstallUpdateIconInnerMargin);
+		p.setPen(Qt::NoPen);
+		p.setBrush(Qt::white);
+		p.drawEllipse(fullRect);
+
+		p.setCompositionMode(QPainter::CompositionMode_Clear);
+
+		auto pen = QPen(Qt::black);
+		pen.setWidthF(style::ConvertFloatScale(2.));
+		pen.setCapStyle(Qt::RoundCap);
+		p.setPen(pen);
+
+		using namespace arc;
+		constexpr auto kShift = int(20 * 16);
+		p.drawArc(rect, -kShift, kQuarterLength + kShift);
+		p.drawArc(rect, kHalfLength - kShift, kQuarterLength + kShift);
+
+		const auto side1 = st::dialogsInstallUpdateIconSide1;
+		const auto side2 = st::dialogsInstallUpdateIconSide2;
+		const auto top = rect.y() - side1;
+		const auto bottom = rect::bottom(rect) - side1;
+		const auto centerX = rect::center(rect).x();
+		path.moveTo(centerX, bottom + side1 + side2);
+		path.lineTo(centerX, bottom + side1 - side2);
+		path.lineTo(centerX + side2, bottom + side1);
+		path.closeSubpath();
+
+		path.moveTo(centerX, top + side1 + side2);
+		path.lineTo(centerX, top + side1 - side2);
+		path.lineTo(centerX - side2, top + side1);
+		path.closeSubpath();
+
+		p.fillPath(path, Qt::black);
+	}
+	return result;
 }
 
 class CommunityAddChatNarrowButton final : public Ui::RippleButton {
@@ -210,6 +244,246 @@ QImage CommunityAddChatNarrowButton::prepareRippleMask() const {
 
 const char kOptionForumHideChatsList[] = "forum-hide-chats-list";
 
+class Widget::BottomButton : public Ui::RippleButton {
+public:
+	BottomButton(
+		QWidget *parent,
+		const QString &text,
+		const style::FlatButton &st,
+		const style::icon &icon,
+		const style::icon &iconOver,
+		bool hasTextIcon);
+
+	void setText(const QString &text);
+
+protected:
+	void paintEvent(QPaintEvent *e) override;
+
+	void onStateChanged(State was, StateChangeSource source) override;
+
+private:
+	void radialAnimationCallback();
+
+	QString _text;
+	const style::FlatButton &_st;
+	const style::icon &_icon;
+	const style::icon &_iconOver;
+	const bool _hasTextIcon;
+	std::unique_ptr<Ui::InfiniteRadialAnimation> _loading;
+
+	QImage _textIcon;
+
+};
+
+Widget::BottomButton::BottomButton(
+	QWidget *parent,
+	const QString &text,
+	const style::FlatButton &st,
+	const style::icon &icon,
+	const style::icon &iconOver,
+	bool hasTextIcon)
+: RippleButton(parent, st.ripple)
+, _text(text)
+, _st(st)
+, _icon(icon)
+, _iconOver(iconOver)
+, _hasTextIcon(hasTextIcon) {
+	resize(st::columnMinimalWidthLeft, _st.height);
+
+	if (_hasTextIcon) {
+		rpl::single(rpl::empty_value()) | rpl::then(
+			style::PaletteChanged()
+		) | rpl::on_next([this] {
+			_textIcon = UpdateIcon();
+		}, lifetime());
+	}
+}
+
+void Widget::BottomButton::setText(const QString &text) {
+	_text = text;
+	update();
+}
+
+void Widget::BottomButton::radialAnimationCallback() {
+	if (!anim::Disabled() && width() < st::columnMinimalWidthLeft) {
+		update();
+	}
+}
+
+void Widget::BottomButton::onStateChanged(
+		State was,
+		StateChangeSource source) {
+	RippleButton::onStateChanged(was, source);
+	if ((was & StateFlag::Disabled) != (state() & StateFlag::Disabled)) {
+		_loading = isDisabled()
+			? std::make_unique<Ui::InfiniteRadialAnimation>(
+				[=] { radialAnimationCallback(); },
+				st::dialogsLoadMoreLoading)
+			: nullptr;
+		if (_loading) {
+			_loading->start();
+		}
+	}
+	update();
+}
+
+void Widget::BottomButton::paintEvent(QPaintEvent *e) {
+	auto p = QPainter(this);
+
+	const auto over = isOver() && !isDisabled();
+
+	auto r = QRect(0, height() - _st.height, width(), _st.height);
+
+	if (_hasTextIcon) {
+		auto gradient = QLinearGradient(0, 0, width(), 0);
+		gradient.setStops({
+			{ 0., st::groupCallLive1->c },
+			{ 1., st::groupCallLive2->c },
+		});
+		p.fillRect(r, QBrush(std::move(gradient)));
+		if (over) {
+			p.fillRect(
+				r,
+				anim::with_alpha(st::universalRippleAnimation.color->c, .3));
+		}
+
+		if (!isDisabled()) {
+			paintRipple(p, 0, 0, &st::universalRippleAnimation.color->c);
+		}
+	} else {
+		p.fillRect(r, over ? _st.overBgColor : _st.bgColor);
+		if (!isDisabled()) {
+			paintRipple(p, 0, 0);
+		}
+	}
+
+	const auto &font = over ? _st.overFont : _st.font;
+	p.setFont(font);
+	p.setRenderHint(QPainter::TextAntialiasing);
+	p.setPen(over ? _st.overColor : _st.color);
+
+	if (width() >= st::columnMinimalWidthLeft) {
+		r.setTop(_st.textTop);
+		if (_hasTextIcon) {
+			const auto &icon = _textIcon;
+			const auto iconSize = icon.size() / style::DevicePixelRatio();
+			const auto skip = st::dialogsInstallUpdateIconSkip;
+			const auto textWidth = font->width(_text);
+			const auto rect = QRect(
+				(width() - (iconSize.width() + textWidth + skip)) / 2,
+				r.y(),
+				textWidth,
+				r.height());
+			p.drawText(
+				rect.translated(iconSize.width() + skip, 0),
+				_text,
+				style::al_top);
+			p.drawImage(rect.x(), (height() - iconSize.height()) / 2, icon);
+		} else {
+			p.drawText(r, _text, style::al_top);
+		}
+	} else if (isDisabled() && _loading) {
+		_loading->draw(
+			p,
+			QPoint(
+				(width() - st::dialogsLoadMoreLoading.size.width()) / 2,
+				(height() - st::dialogsLoadMoreLoading.size.height()) / 2),
+			width());
+	} else {
+		if (_hasTextIcon) {
+			const auto size = _textIcon.size() / style::DevicePixelRatio();
+			p.drawImage(
+				(width() - size.width()) / 2,
+				(height() - size.height()) / 2,
+				_textIcon);
+		} else {
+			(over ? _iconOver : _icon).paintInCenter(p, r);
+		}
+	}
+}
+
+[[nodiscard]] static MTPMessagesFilter MediaFilter(SearchMediaFilter media) {
+	using Type = Storage::SharedMediaType;
+	switch (media) {
+	case SearchMediaFilter::Photos:
+		return Api::PrepareSearchFilter(Type::Photo);
+	case SearchMediaFilter::Videos:
+		return Api::PrepareSearchFilter(Type::Video);
+	case SearchMediaFilter::Files:
+		return Api::PrepareSearchFilter(Type::File);
+	case SearchMediaFilter::Music:
+		return Api::PrepareSearchFilter(Type::MusicFile);
+	case SearchMediaFilter::Voice:
+		return Api::PrepareSearchFilter(Type::VoiceFile);
+	case SearchMediaFilter::RoundVideo:
+		return Api::PrepareSearchFilter(Type::RoundFile);
+	case SearchMediaFilter::Links:
+		return Api::PrepareSearchFilter(Type::Link);
+	case SearchMediaFilter::Gifs:
+		return Api::PrepareSearchFilter(Type::GIF);
+	case SearchMediaFilter::All:
+		break;
+	}
+	return MTP_inputMessagesFilterEmpty();
+}
+
+// The server rejects some type filters together with an author, such a type
+// is remembered and checked on the client instead.
+[[nodiscard]] static bool CheckTypeOnClient(
+		SearchMediaFilter media,
+		PeerData *from,
+		const base::flat_set<SearchMediaFilter> &rejected) {
+	return from && rejected.contains(media);
+}
+
+[[nodiscard]] static MTPMessagesFilter ServerMediaFilter(
+		SearchMediaFilter media,
+		PeerData *from,
+		const base::flat_set<SearchMediaFilter> &rejected) {
+	return CheckTypeOnClient(media, from, rejected)
+		? MTPMessagesFilter(MTP_inputMessagesFilterEmpty())
+		: MediaFilter(media);
+}
+
+[[nodiscard]] static std::optional<Storage::SharedMediaType> ClientMediaType(
+		SearchMediaFilter media,
+		PeerData *from,
+		const base::flat_set<SearchMediaFilter> &rejected) {
+	using Type = Storage::SharedMediaType;
+	if (!CheckTypeOnClient(media, from, rejected)) {
+		return std::nullopt;
+	}
+	switch (media) {
+	case SearchMediaFilter::Photos: return Type::Photo;
+	case SearchMediaFilter::Videos: return Type::Video;
+	case SearchMediaFilter::Files: return Type::File;
+	case SearchMediaFilter::Music: return Type::MusicFile;
+	case SearchMediaFilter::Voice: return Type::VoiceFile;
+	case SearchMediaFilter::RoundVideo: return Type::RoundFile;
+	case SearchMediaFilter::Links: return Type::Link;
+	case SearchMediaFilter::Gifs: return Type::GIF;
+	case SearchMediaFilter::All: break;
+	}
+	return std::nullopt;
+}
+
+[[nodiscard]] static std::optional<Storage::SharedMediaType> DeletedMediaType(
+		SearchMediaFilter media) {
+	using Type = Storage::SharedMediaType;
+	switch (media) {
+	case SearchMediaFilter::Photos: return Type::Photo;
+	case SearchMediaFilter::Videos: return Type::Video;
+	case SearchMediaFilter::Files: return Type::File;
+	case SearchMediaFilter::Music: return Type::MusicFile;
+	case SearchMediaFilter::Voice: return Type::VoiceFile;
+	case SearchMediaFilter::RoundVideo: return Type::RoundFile;
+	case SearchMediaFilter::Links: return Type::Link;
+	case SearchMediaFilter::Gifs: return Type::GIF;
+	case SearchMediaFilter::All: break;
+	}
+	return std::nullopt;
+}
+
 Widget::Widget(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller,
@@ -240,7 +514,6 @@ Widget::Widget(
 , _lockUnlock(
 	_searchControls,
 	object_ptr<Ui::IconButton>(this, st::dialogsLock))
-, _chatsFilterForTopBarSuggestion(controller->activeChatsFilterCurrent())
 , _scroll(this)
 , _scrollToTop(_scroll, st::dialogsToUp)
 , _stories((_layout != Layout::Child)
@@ -356,6 +629,14 @@ Widget::Widget(
 	}) | rpl::on_next([=](ChatSearchTab tab) {
 		auto copy = _searchState;
 		copy.tab = tab;
+		applySearchState(std::move(copy));
+	}, lifetime());
+	_inner->changeSearchMediaRequests(
+	) | rpl::filter([=](SearchMediaFilter media) {
+		return _searchState.media != media;
+	}) | rpl::on_next([=](SearchMediaFilter media) {
+		auto copy = _searchState;
+		copy.media = media;
 		applySearchState(std::move(copy));
 	}, lifetime());
 	_inner->changeSearchFilterRequests(
@@ -651,7 +932,6 @@ void Widget::setupSwipeBack() {
 		if (data.translation != 0) {
 			if (data.translation < 0
 				&& _inner
-				&& !_swipeSearchTabs
 				&& (Core::App().settings().quickDialogAction()
 					!= Ui::QuickDialogAction::Disabled)) {
 				_inner->setSwipeContextData(data.msgBareId, std::move(data));
@@ -686,18 +966,10 @@ void Widget::setupSwipeBack() {
 		const auto top = data.cursorPosition.y() - _inner->y();
 		_swipeBackIconMirrored = false;
 		_swipeBackMirrored = false;
-		_swipeSearchTabs = false;
 		if (_childListShown.current()) {
 			return Ui::Controls::SwipeHandlerFinishData();
 		}
 		const auto isRightToLeft = data.direction == Qt::RightToLeft;
-		if (_suggestions && _suggestions->tabsOnly()) {
-			_swipeSearchTabs = true;
-			_swipeBackMirrored = !isRightToLeft;
-			return _suggestions->swipeTabFinishData(data.direction, [=] {
-				_swipeBackData = {};
-			});
-		}
 		const auto action = Core::App().settings().quickDialogAction();
 		const auto isDisabled = action == Ui::QuickDialogAction::Disabled;
 		if (_inner) {
@@ -808,7 +1080,15 @@ void Widget::setupSwipeBack() {
 
 }
 
-void Widget::chosenRow(const ChosenRow &row) {
+void Widget::chosenRow(const ChosenRow &chosen) {
+	auto row = chosen;
+	if (const auto restored = row.key.history()
+		? session().data().message(row.message.fullId)
+		: nullptr; restored && restored->isFreshRestored()) {
+		if (const auto original = restored->history()->freshOriginalId(restored)) {
+			row.message.fullId = FullMsgId(row.message.fullId.peer, original);
+		}
+	}
 	storiesToggleExplicitExpand(false);
 
 	if (!row.sponsoredRandomId.isEmpty()) {
@@ -888,7 +1168,8 @@ void Widget::chosenRow(const ChosenRow &row) {
 		&& row.userpicClick
 		&& (row.message.fullId.msg == ShowAtUnreadMsgId)
 		&& history->peer->hasActiveStories()
-		&& !history->peer->isSelf()) {
+		&& !history->peer->isSelf()
+		&& !AyuSettings::getInstance().disableStories()) {
 		controller()->openPeerStories(history->peer->id);
 		return;
 	} else if (userpicCommunity) {
@@ -997,7 +1278,7 @@ void Widget::chosenRow(const ChosenRow &row) {
 		if (_subsectionTopBar) {
 			_subsectionTopBar->toggleSearch(false, anim::type::instant);
 		} else {
-			escape({ .jumpBackToSearchedChat = true, .leaveSearch = true });
+			escape();
 		}
 	}
 	updateForceDisplayWide();
@@ -1077,7 +1358,7 @@ void Widget::setupTopBarSuggestions() {
 			: owner->chatsListLoadedEvents()
 		) | rpl::filter(_1 == nullptr) | rpl::map([=] {
 			auto on = rpl::combine(
-				_chatsFilterForTopBarSuggestion.value(),
+				controller()->activeChatsFilter(),
 				_openedFolderOrForum.value(),
 				_searchStateForTopBarSuggestion.events_starting_with(
 					!_searchState.query.isEmpty()),
@@ -1524,38 +1805,31 @@ void Widget::setupMainMenuToggle() {
 	Window::OtherAccountsUnreadState(
 		&controller()->session().account()
 	) | rpl::on_next([=](const Window::OthersUnreadState &state) {
-		const auto icon = !state.count
+		auto icon = !state.count
 			? nullptr
 			: !state.allMuted
 			? &st::dialogsMenuToggleUnread
 			: &st::dialogsMenuToggleUnreadMuted;
+
+		const auto &settings = AyuSettings::getInstance();
+		if (settings.hideNotificationCounters()) {
+			icon = nullptr;
+		}
+
 		_mainMenu.toggle->setIconOverride(icon, icon);
 	}, _mainMenu.toggle->lifetime());
 }
 
 void Widget::setupStories() {
+	const auto &settings = AyuSettings::getInstance();
+	if (settings.disableStories()) {
+		return;
+	}
+
 	_stories->verticalScrollEvents(
 	) | rpl::on_next([=](not_null<QWheelEvent*> e) {
 		_scroll->viewportEvent(e);
 	}, _stories->lifetime());
-
-	if (!Core::App().settings().storiesClickTooltipHidden()) {
-		// Don't create tooltip
-		// until storiesClickTooltipHidden can be returned to false.
-		const auto hideTooltip = [=] {
-			Core::App().settings().setStoriesClickTooltipHidden(true);
-			Core::App().saveSettingsDelayed();
-		};
-		InvokeQueued(_stories.get(), [=] {
-			_stories->setShowTooltip(
-				controller()->content(),
-				rpl::combine(
-					Core::App().settings().storiesClickTooltipHiddenValue(),
-					shownValue(),
-					!rpl::mappers::_1 && rpl::mappers::_2),
-				hideTooltip);
-		});
-	}
 
 	_storiesContents.fire(Stories::ContentForSession(
 		&controller()->session(),
@@ -1619,7 +1893,15 @@ void Widget::setupStories() {
 
 	_stories->clicks(
 	) | rpl::on_next([=](uint64 id) {
+		if (FreshStories::HandleStoriesClick(controller(), id)) {
+			return;
+		}
 		controller()->openPeerStories(PeerId(int64(id)), currentSource());
+	}, lifetime());
+
+	_stories->fileDrops(
+	) | rpl::on_next([=](const QList<QUrl> &urls) {
+		FreshStories::StartPostingFromUrls(controller(), urls);
 	}, lifetime());
 
 	_stories->showMenuRequests(
@@ -1641,6 +1923,7 @@ void Widget::setupStories() {
 			storiesToggleExplicitExpand(true);
 			_scroll->setOverscrollDefaults(0, 0);
 		} else {
+			base::Platform::Haptic();
 			_scroll->setOverscrollDefaults(
 				-st::dialogsStoriesFull.height,
 				0);
@@ -1766,7 +2049,7 @@ void Widget::fullSearchRefreshOn(rpl::producer<> events) {
 
 void Widget::updateControlsVisibility(bool fast) {
 	updateLoadMoreChatsVisibility();
-	_scroll->setVisible(!suggestionsCoverList() && _hidingSuggestions.empty());
+	_scroll->setVisible(!_suggestions && _hidingSuggestions.empty());
 	updateStoriesVisibility();
 	if ((_openedFolder || _openedForum || _openedCommunity)
 		&& _searchHasFocus) {
@@ -1941,13 +2224,13 @@ bool Widget::searchActive() const {
 
 void Widget::updateSuggestions(anim::type animated) {
 	const auto suggest = (searchActive() || _searchSuggestionsLocked)
-		&& !_searchState.inChat;
+		&& !_searchState.inChat
+		&& (_inner->state() == WidgetState::Default);
 	if (anim::Disabled() || !session().data().chatsListLoaded()) {
 		animated = anim::type::instant;
 	}
 	if (!suggest && _suggestions) {
-		const auto wasTabsOnly = _suggestions->tabsOnly();
-		if (animated == anim::type::normal && !wasTabsOnly) {
+		if (animated == anim::type::normal) {
 			auto taken = base::take(_suggestions);
 			taken->setVisible(false);
 			storiesExplicitCollapse();
@@ -1974,9 +2257,6 @@ void Widget::updateSuggestions(anim::type animated) {
 			storiesExplicitCollapse();
 			updateControlsVisibility();
 			_scroll->show();
-			if (wasTabsOnly) {
-				updateControlsGeometry();
-			}
 		}
 	} else if (!suggest
 		&& !_hidingSuggestions.empty()
@@ -1987,8 +2267,7 @@ void Widget::updateSuggestions(anim::type animated) {
 		_scroll->show();
 	} else if (suggest && !_suggestions) {
 		_hidingSuggestions.clear();
-		const auto tabsOnly = (_inner->state() != WidgetState::Default);
-		if (animated == anim::type::normal && !tabsOnly) {
+		if (animated == anim::type::normal) {
 			startWidthAnimation();
 		}
 		// Hides stories and passcode lock.
@@ -1998,15 +2277,8 @@ void Widget::updateSuggestions(anim::type animated) {
 			controller(),
 			TopPeersContent(&session()),
 			RecentPeersContent(&session()));
-		if (tabsOnly) {
-			_suggestions->setTabsOnly(true);
-			_suggestions->consumeSearchQuery(currentSearchQuery());
-		}
 		_suggestions->clearSearchQueryRequests() | rpl::on_next([=] {
 			setSearchQuery(QString());
-		}, _suggestions->lifetime());
-		_suggestions->reapplySearchQueryRequests() | rpl::on_next([=] {
-			applySearchUpdate();
 		}, _suggestions->lifetime());
 		_searchSuggestionsLocked = false;
 
@@ -2014,8 +2286,7 @@ void Widget::updateSuggestions(anim::type animated) {
 			_suggestions->topPeerChosen(),
 			_suggestions->recentPeerChosen(),
 			_suggestions->myChannelChosen(),
-			_suggestions->recommendationChosen(),
-			_suggestions->globalChannelChosen()
+			_suggestions->recommendationChosen()
 		) | rpl::on_next([=](not_null<PeerData*> peer) {
 			if (_searchSuggestionsLocked
 				&& (!_suggestions || !_suggestions->persist())) {
@@ -2049,9 +2320,7 @@ void Widget::updateSuggestions(anim::type animated) {
 			});
 		}, _suggestions->lifetime());
 
-		rpl::merge(
-			_suggestions->popularAppChosen(),
-			_suggestions->globalAppChosen()
+		_suggestions->popularAppChosen(
 		) | rpl::on_next([=](not_null<PeerData*> peer) {
 			controller()->showPeerInfo(peer);
 		}, _suggestions->lifetime());
@@ -2060,42 +2329,18 @@ void Widget::updateSuggestions(anim::type animated) {
 			closeSuggestions();
 		}, _suggestions->lifetime());
 
-		_suggestions->persistReleased() | rpl::on_next([=] {
-			processSearchFocusChange();
-		}, _suggestions->lifetime());
-
 		updateControlsGeometry();
 
-		_suggestions->show(
-			tabsOnly ? anim::type::instant : animated,
-			[=] { stopWidthAnimation(); });
-		if (!tabsOnly) {
-			_scroll->hide();
-		}
+		_suggestions->show(animated, [=] {
+			stopWidthAnimation();
+		});
+		_scroll->hide();
 	} else {
-		if (suggest && _suggestions) {
-			const auto tabsOnly = (_inner->state() != WidgetState::Default);
-			if (_suggestions->tabsOnly() != tabsOnly) {
-				_suggestions->setTabsOnly(tabsOnly);
-				stopWidthAnimation();
-				updateControlsGeometry();
-				updateControlsVisibility();
-			}
-		}
 		updateStoriesVisibility();
 	}
-	_inner->setDeselectOnTopUp(_suggestions && _suggestions->tabsOnly());
-}
-
-bool Widget::suggestionsCoverList() const {
-	return _suggestions && !_suggestions->tabsOnly();
 }
 
 void Widget::closeSuggestions() {
-	if (_suggestions && _suggestions->ownsSearchQuery(currentSearchQuery())) {
-		_suggestions->consumeSearchQuery(QString());
-		setSearchQuery(QString());
-	}
 	_searchSuggestionsLocked = false;
 	_searchHasFocus = false;
 	setFocus();
@@ -2399,7 +2644,6 @@ void Widget::showSearchInTopBar(anim::type animated) {
 
 void Widget::switchToChatsFilter(FilterId id) {
 	const auto was = _inner->filterId();
-	_chatsFilterForTopBarSuggestion = id;
 	const auto animated = (was != id)
 		&& !isHidden()
 		&& !_showAnimation
@@ -2419,7 +2663,6 @@ void Widget::switchToChatsFilter(FilterId id) {
 		? st::dialogsFilterSwipeSlideDuration
 		: st::dialogsFilterSlideDuration;
 	_chatsFilterSlideCanvas = nullptr;
-	_innerList->resizeToWidth(_scroll->width());
 	auto wasCache = grabForChatsFilterSlide();
 	_inner->switchToFilter(id);
 	if (_inner->filterId() == was) {
@@ -2458,23 +2701,23 @@ void Widget::startChatsFilterSlide(
 	canvas->setAttribute(Qt::WA_OpaquePaintEvent);
 	canvas->setGeometry(_scroll->geometry());
 	const auto animation
-		= canvas->lifetime().make_state<Window::SlideAnimation>();
-	animation->setDirection(slideLeft
-		? Window::SlideDirection::FromLeft
-		: Window::SlideDirection::FromRight);
-	animation->setPixmaps(std::move(wasCache), std::move(nowCache));
-	animation->setDuration(duration);
+		= canvas->lifetime().make_state<Ui::SlideAnimation>();
+	animation->setSnapshots(std::move(wasCache), std::move(nowCache));
 	canvas->paintOn([=](QPainter &p) {
 		p.fillRect(canvas->rect(), st::dialogsBg);
-		animation->paintContents(p);
+		animation->paintFrame(p, 0, 0, canvas->width());
 	});
 	canvas->show();
 	if (_connecting) {
 		_connecting->raise();
 	}
-	animation->setRepaintCallback([=] { canvas->update(); });
-	animation->setFinishedCallback([=] { _chatsFilterSlideCanvas = nullptr; });
-	animation->start();
+	animation->start(slideLeft, [=] {
+		if (animation->animating()) {
+			canvas->update();
+		} else {
+			_chatsFilterSlideCanvas = nullptr;
+		}
+	}, duration);
 }
 
 QPixmap Widget::grabForFolderSlideAnimation() {
@@ -2506,7 +2749,7 @@ void Widget::checkUpdateStatus() {
 		}
 		_updateTelegram.create(
 			this,
-			tr::lng_update_telegram(tr::now),
+			tr::ayu_UpdateAyuGram(tr::now),
 			st::dialogsUpdateButton,
 			st::dialogsInstallUpdate,
 			st::dialogsInstallUpdateOver,
@@ -2698,12 +2941,12 @@ void Widget::startWidthAnimation() {
 void Widget::stopWidthAnimation() {
 	_widthAnimationCache = QPixmap();
 	if (!_showAnimation) {
-		_scroll->setVisible(!suggestionsCoverList());
+		_scroll->setVisible(!_suggestions);
 		if (_frozenAccountBar) {
-			_frozenAccountBar->setVisible(!suggestionsCoverList());
+			_frozenAccountBar->setVisible(!_suggestions);
 		}
 		if (_chatFilters) {
-			_chatFilters->setVisible(!suggestionsCoverList() && !_openedForum);
+			_chatFilters->setVisible(!_suggestions && !_openedForum);
 		}
 	}
 	updateStoriesVisibility();
@@ -2715,6 +2958,13 @@ void Widget::updateStoriesVisibility() {
 	if (!_stories) {
 		return;
 	}
+
+	const auto &settings = AyuSettings::getInstance();
+	if (settings.disableStories()) {
+		_stories->setVisible(false);
+		return;
+	}
+
 	const auto widthAnimation = !_widthAnimationCache.isNull();
 	const auto suggestionsAnimation = widthAnimation
 		&& !_openedFolder
@@ -2881,11 +3131,7 @@ void Widget::slideFinished() {
 }
 
 void Widget::escape() {
-	escape({ .jumpBackToSearchedChat = true });
-}
-
-void Widget::escape(CancelSearchOptions options) {
-	if (!cancelSearch(options)) {
+	if (!cancelSearch({ .jumpBackToSearchedChat = true })) {
 		if (const auto forum = controller()->shownForum().current()) {
 			const auto id = controller()->windowId();
 			const auto initial = id.forum();
@@ -2919,7 +3165,7 @@ void Widget::escape(CancelSearchOptions options) {
 }
 
 void Widget::submit() {
-	if (suggestionsCoverList()) {
+	if (_suggestions) {
 		_suggestions->chooseRow();
 		return;
 	} else if (_inner->chooseRow()) {
@@ -2984,13 +3230,19 @@ bool Widget::search(bool inCache, SearchRequestDelay delay) {
 	});
 
 	auto result = false;
-	const auto query = _searchState.query.trimmed();
-	const auto trimmed = (query.isEmpty() || query[0] != '#')
-		? query
-		: query.mid(1).trimmed();
 	const auto inPeer = searchInPeer();
 	const auto fromPeer = searchFromPeer();
 	const auto &inTags = searchInTags();
+	const auto spaces = inPeer
+		&& !fromPeer
+		&& inTags.empty()
+		&& _searchState.activeMedia() == SearchMediaFilter::All
+		&& !_searchState.query.isEmpty()
+		&& _searchState.query.trimmed().isEmpty();
+	const auto query = spaces ? u" "_q : _searchState.query.trimmed();
+	const auto trimmed = (query.isEmpty() || query[0] != '#')
+		? query
+		: query.mid(1).trimmed();
 	const auto tab = _searchState.tab;
 	const auto community = _searchState.community
 		? _searchState.community
@@ -2998,12 +3250,17 @@ bool Widget::search(bool inCache, SearchRequestDelay delay) {
 		? _openedCommunity->channel().get()
 		: nullptr;
 	const auto filter = _searchState.filter;
+	const auto media = _searchState.activeMedia();
 	const auto fromArchive = _searchState.fromArchive;
 	const auto fromStartType = SearchRequestType{
 		.start = true,
 		.peer = (inPeer != nullptr),
 	};
-	if (trimmed.isEmpty() && !fromPeer && inTags.empty()) {
+	if (trimmed.isEmpty()
+		&& !spaces
+		&& !fromPeer
+		&& inTags.empty()
+		&& media == SearchMediaFilter::All) {
 		cancelSearchRequest();
 
 		// Otherwise inside first searchApplyEmpty we call searchMode(),
@@ -3043,6 +3300,7 @@ bool Widget::search(bool inCache, SearchRequestDelay delay) {
 			_searchQueryTab = tab;
 			_searchQueryCommunity = community;
 			_searchQueryFilter = filter;
+			_searchQueryMedia = media;
 			_searchQueryFromArchive = fromArchive;
 			process->nextRate = 0;
 			process->full = false;
@@ -3057,6 +3315,7 @@ bool Widget::search(bool inCache, SearchRequestDelay delay) {
 		|| _searchQueryTab != tab
 		|| _searchQueryCommunity != community
 		|| _searchQueryFilter != filter
+		|| _searchQueryMedia != media
 		|| _searchQueryFromArchive != fromArchive) {
 		const auto process = currentSearchProcess();
 		_searchQuery = query;
@@ -3065,6 +3324,7 @@ bool Widget::search(bool inCache, SearchRequestDelay delay) {
 		_searchQueryTab = tab;
 		_searchQueryCommunity = community;
 		_searchQueryFilter = filter;
+		_searchQueryMedia = media;
 		_searchQueryFromArchive = fromArchive;
 		process->nextRate = 0;
 		process->full = false;
@@ -3106,7 +3366,7 @@ bool Widget::search(bool inCache, SearchRequestDelay delay) {
 								Data::ReactionToMTP
 							)),
 						MTP_int(topic ? topic->rootId() : 0),
-						MTP_inputMessagesFilterEmpty(),
+						ServerMediaFilter(media, fromPeer, _typeRejectedWithAuthor),
 						MTP_int(0), // min_date
 						MTP_int(0), // max_date
 						MTP_int(0), // offset_id
@@ -3163,6 +3423,56 @@ bool Widget::search(bool inCache, SearchRequestDelay delay) {
 		_topicSearchQuery = peerQuery;
 		_topicSearchFull = true;
 	}
+
+	const auto isGlobalSearch = !inPeer;
+	const auto idQuery = FreshIdSearch::Parse(query);
+	const auto shouldIdSearch = isGlobalSearch && idQuery.valid();
+
+	if (!isGlobalSearch || _idSearchQuery != query) {
+		if (!_idSearchResults.empty() || !_idSearchQuery.isEmpty()) {
+			_idSearchResults.clear();
+			_idSearchQuery.clear();
+			_inner->idSearchReceived({});
+		}
+	}
+
+	if (shouldIdSearch && !inCache && _idSearchQuery != query) {
+		const auto weak = base::make_weak(this);
+		const auto currentQuery = query;
+		const auto id = idQuery.id;
+		const auto searchType = idQuery.type;
+
+		_idSearchQuery = currentQuery;
+
+		if (idQuery.canBeUser()) {
+			searchUserById(id, &session(), [=](const QString &, PeerData *peer) {
+				crl::on_main(weak, [=] {
+					if (_idSearchQuery != currentQuery) {
+						return;
+					}
+					if (peer && !ranges::contains(_idSearchResults, not_null{ peer })) {
+						_idSearchResults.push_back(peer);
+						_inner->idSearchReceived(_idSearchResults);
+					}
+				});
+			});
+		}
+
+		if (idQuery.canBeChat()) {
+			searchChatById(id, &session(), [=](const QString &, PeerData *peer) {
+				crl::on_main(weak, [=] {
+					if (_idSearchQuery != currentQuery) {
+						return;
+					}
+					if (peer && !ranges::contains(_idSearchResults, not_null{ peer })) {
+						_idSearchResults.push_back(peer);
+						_inner->idSearchReceived(_idSearchResults);
+					}
+				});
+			});
+		}
+	}
+
 	return result;
 }
 
@@ -3249,18 +3559,10 @@ void Widget::searchTopics() {
 		MTP_int(kSearchPerPage)
 	)).done([=](const MTPmessages_ForumTopics &result) {
 		_topicSearchRequest = 0;
-		const auto weak = base::make_weak(this);
-		const auto forum = _openedForum;
-		const auto showsForum = [&] {
-			return weak && (_openedForum == forum);
-		};
 		const auto savedTopicId = _topicSearchOffsetTopicId;
 		const auto byCreation = result.data().is_order_by_create_date();
-		const auto applied = forum->applyReceivedTopics(result, [&](
+		_openedForum->applyReceivedTopics(result, [&](
 				not_null<Data::ForumTopic*> topic) {
-			if (!showsForum()) {
-				return;
-			}
 			_topicSearchOffsetTopicId = topic->rootId();
 			if (byCreation) {
 				_topicSearchOffsetDate = topic->creationDate();
@@ -3273,9 +3575,6 @@ void Widget::searchTopics() {
 			}
 			_inner->appendToFiltered(topic);
 		});
-		if (!applied || !showsForum()) {
-			return;
-		}
 		if (_topicSearchOffsetTopicId != savedTopicId) {
 			_inner->refresh();
 		} else {
@@ -3331,7 +3630,10 @@ void Widget::searchMore() {
 								Data::ReactionToMTP
 							)),
 						MTP_int(topic ? topic->rootId() : 0),
-						MTP_inputMessagesFilterEmpty(),
+						ServerMediaFilter(
+							_searchQueryMedia,
+							fromPeer,
+							_typeRejectedWithAuthor),
 						MTP_int(0), // min_date
 						MTP_int(0), // max_date
 						MTP_int(process->lastId),
@@ -3341,12 +3643,8 @@ void Widget::searchMore() {
 						MTP_int(0), // min_id
 						MTP_long(0)) // hash
 				).done([=](const MTPmessages_Messages &result) {
-					const auto weak = base::make_weak(this);
-					const auto historiesRequest = _historiesRequest;
 					searchReceived(type, result, process);
-					if (weak && _historiesRequest == historiesRequest) {
-						_historiesRequest = 0;
-					}
+					_historiesRequest = 0;
 					finish();
 				}).fail([=](const MTP::Error &error) {
 					searchFailed(type, error, process);
@@ -3389,7 +3687,10 @@ void Widget::searchMore() {
 					MTPInputPeer(), // saved_peer_id
 					MTPVector<MTPReaction>(), // saved_reaction
 					MTPint(), // top_msg_id
-					MTP_inputMessagesFilterEmpty(),
+					ServerMediaFilter(
+					_searchQueryMedia,
+					_searchQueryFrom,
+					_typeRejectedWithAuthor),
 					MTP_int(0), // min_date
 					MTP_int(0), // max_date
 					MTP_int(_migratedProcess.lastId),
@@ -3399,12 +3700,8 @@ void Widget::searchMore() {
 					MTP_int(0), // min_id
 					MTP_long(0)) // hash
 			).done([=](const MTPmessages_Messages &result) {
-				const auto weak = base::make_weak(this);
-				const auto historiesRequest = _historiesRequest;
 				searchReceived(type, result, &_migratedProcess);
-				if (weak && _historiesRequest == historiesRequest) {
-					_historiesRequest = 0;
-				}
+				_historiesRequest = 0;
 				finish();
 			}).fail([=](const MTP::Error &error) {
 				searchFailed(type, error, &_migratedProcess);
@@ -3532,31 +3829,30 @@ void Widget::searchReceived(
 			process->queries.erase(i);
 		}
 	}
-	if (cacheResults && process->requestId) {
-		return;
-	}
-	if (!cacheResults) {
-		// Don't apply cached data!
-		const auto weak = base::make_weak(this);
-		const auto generation = _searchGeneration;
-		const auto owner = &session().data();
-		const auto inPeer = searchInPeer();
-		ApplySearchResultsData(owner, result, inPeer);
-
-		// Applying the data may destroy this widget or cancel its search.
-		if (!weak || _searchGeneration != generation) {
-			return;
-		}
-	}
 	const auto inject = (type.start && !type.posts && !type.migrated)
 		? *_singleMessageSearch.lookup(_searchQuery)
 		: nullptr;
+	if (cacheResults && process->requestId) {
+		return;
+	}
 	if (type.start) {
 		process->lastPeer = nullptr;
 		process->lastId = 0;
+		if (!type.migrated) {
+			_searchClientCount = 0;
+			_searchClientEmptyPages = 0;
+		}
 	}
+	const auto clientMedia = (type.peer || type.migrated)
+		? ClientMediaType(
+			_searchQueryMedia,
+			_searchQueryFrom,
+			_typeRejectedWithAuthor)
+		: std::nullopt;
+	auto received = 0;
 	const auto processList = [&](const MTPVector<MTPMessage> &messages) {
 		auto result = std::vector<not_null<HistoryItem*>>();
+		received = int(messages.v.size());
 		for (const auto &message : messages.v) {
 			const auto msgId = IdFromMessage(message);
 			const auto peerId = PeerFromMessage(message);
@@ -3567,7 +3863,10 @@ void Widget::searchReceived(
 						message,
 						MessageFlags(),
 						NewMessageType::Existing);
-					result.push_back(item);
+					if (!clientMedia
+						|| item->sharedMediaTypes().test(*clientMedia)) {
+						result.push_back(item);
+					}
 				}
 				process->lastPeer = peer;
 			} else {
@@ -3580,17 +3879,33 @@ void Widget::searchReceived(
 	};
 	auto fullCount = 0;
 	auto messages = result.match([&](const MTPDmessages_messages &data) {
+		if (!cacheResults) {
+			// Don't apply cached data!
+			session().data().processUsers(data.vusers());
+			session().data().processChats(data.vchats());
+			if (const auto peer = searchInPeer()) {
+				peer->processTopics(data.vtopics());
+			}
+		}
 		process->full = true;
 		auto list = processList(data.vmessages());
 		fullCount = list.size();
 		return list;
 	}, [&](const MTPDmessages_messagesSlice &data) {
+		if (!cacheResults) {
+			// Don't apply cached data!
+			session().data().processUsers(data.vusers());
+			session().data().processChats(data.vchats());
+			if (const auto peer = searchInPeer()) {
+				peer->processTopics(data.vtopics());
+			}
+		}
 		auto list = processList(data.vmessages());
 		const auto nextRate = data.vnext_rate();
 		const auto rateUpdated = nextRate
 			&& (nextRate->v != process->nextRate);
 		const auto finished = (type.peer || type.migrated || type.posts)
-			? list.empty()
+			? !received
 			: !rateUpdated;
 		if (rateUpdated) {
 			process->nextRate = nextRate->v;
@@ -3601,8 +3916,27 @@ void Widget::searchReceived(
 		fullCount = data.vcount().v;
 		return list;
 	}, [&](const MTPDmessages_channelMessages &data) {
+		if (!cacheResults) {
+			// Don't apply cached data!
+			session().data().processUsers(data.vusers());
+			session().data().processChats(data.vchats());
+			if (const auto peer = searchInPeer()) {
+				if (const auto channel = peer->asChannel()) {
+					channel->ptsReceived(data.vpts().v);
+				} else {
+					LOG(("API Error: "
+						"received messages.channelMessages when no channel "
+						"was passed! (Widget::searchReceived)"));
+				}
+				peer->processTopics(data.vtopics());
+			} else {
+				LOG(("API Error: "
+					"received messages.channelMessages when no channel "
+					"was passed! (Widget::searchReceived)"));
+			}
+		}
 		auto list = processList(data.vmessages());
-		if (list.empty()) {
+		if (!received) {
 			process->full = true;
 		}
 		fullCount = data.vcount().v;
@@ -3613,11 +3947,153 @@ void Widget::searchReceived(
 		process->full = true;
 		return std::vector<not_null<HistoryItem*>>();
 	});
+	if (_searchQueryMedia != SearchMediaFilter::All
+		&& (type.peer || type.migrated)) {
+		LOG(("Search: type %1, author %2, received %3, shown %4, full %5"
+			).arg(int(_searchQueryMedia)
+			).arg(_searchQueryFrom ? 1 : 0
+			).arg(received
+			).arg(int(messages.size())
+			).arg(process->full ? 1 : 0));
+	}
+	if (clientMedia) {
+		if (type.migrated) {
+			fullCount = int(messages.size());
+		} else {
+			_searchClientCount += int(messages.size());
+			fullCount = _searchClientCount;
+		}
+	}
 	_inner->searchReceived(messages, inject, type, fullCount);
 
 	process->requestId = 0;
 	listScrollUpdated();
 	update();
+
+	if (type.start && !type.migrated && !type.posts) {
+		searchDeleted();
+	} else {
+		applyDeletedAll();
+	}
+
+	if (clientMedia && !process->full) {
+		if (!messages.empty()) {
+			_searchClientEmptyPages = 0;
+		} else if (++_searchClientEmptyPages <= kSearchClientEmptyPages) {
+			crl::on_main(this, [=] { searchMore(); });
+		}
+	}
+}
+
+void Widget::searchDeleted() {
+	const auto token = ++_deletedSearchToken;
+	_deletedAll.clear();
+	const auto tab = _searchState.tab;
+	const auto inChat = (tab == ChatSearchTab::ThisPeer)
+		|| (tab == ChatSearchTab::ThisTopic);
+	if (!AyuSettings::getInstance().saveDeletedMessages()
+		|| (!inChat && tab != ChatSearchTab::MyMessages)
+		|| _searchState.inChat.sublist()
+		|| !_searchQueryTags.empty()) {
+		return;
+	}
+	const auto query = _searchQuery.trimmed();
+	const auto typed = DeletedMediaType(_searchQueryMedia);
+	const auto all = inChat
+		&& !_searchQuery.isEmpty()
+		&& query.isEmpty()
+		&& !_searchQueryFrom
+		&& !typed;
+	if (query.isEmpty() && !_searchQueryFrom && !typed && !all) {
+		return;
+	}
+	const auto withMedia = typed && (*typed != Storage::SharedMediaType::Link);
+	const auto limit = (typed || all)
+		? kSearchDeletedTypedLimit
+		: kSearchPerPage;
+	const auto peer = inChat ? searchInPeer() : nullptr;
+	if (inChat && !peer) {
+		return;
+	}
+	const auto topic = searchInTopic();
+	const auto from = _searchQueryFrom;
+	const auto userId = AyuMessages::storageUserId(session().user());
+	const auto dialogId = peer ? getDialogIdFromPeer(peer) : ID(0);
+	const auto topicId = topic ? ID(topic->rootId().bare) : ID(0);
+	const auto fromId = from ? getBareID(from) : ID(0);
+	const auto text = query.toStdString();
+	AyuMessages::flushPending();
+	crl::async([=] {
+		auto rows = AyuMessages::searchDeletedMessages(
+			userId,
+			dialogId,
+			topicId,
+			fromId,
+			text,
+			limit,
+			withMedia);
+		crl::on_main(this, [=, rows = std::move(rows)] {
+			if (token != _deletedSearchToken || _searchQuery.trimmed() != query) {
+				return;
+			}
+			auto items = std::vector<not_null<HistoryItem*>>();
+			items.reserve(rows.size());
+			for (const auto &row : rows) {
+				if (!all && int(items.size()) >= kSearchPerPage) {
+					break;
+				}
+				const auto target = peer
+					? peer
+					: (row.dialogId > 0)
+					? session().data().peerLoaded(
+						peerFromUser(UserId(uint64(row.dialogId))))
+					: [&]() -> PeerData* {
+						const auto bare = uint64(-row.dialogId);
+						if (const auto channel = session().data().peerLoaded(
+								peerFromChannel(ChannelId(bare)))) {
+							return channel;
+						}
+						return session().data().peerLoaded(
+							peerFromChat(ChatId(bare)));
+					}();
+				if (!target) {
+					continue;
+				}
+				const auto history = session().data().history(target);
+				if (const auto item = history->freshDeletedItem(row);
+					item && (!typed || item->sharedMediaTypes().test(*typed))) {
+					items.push_back(item);
+				}
+			}
+			if (all) {
+				_deletedAll = std::move(items);
+				applyDeletedAll();
+			} else {
+				_inner->addDeletedSearchResults(std::move(items));
+			}
+		});
+	});
+}
+
+void Widget::applyDeletedAll() {
+	if (_deletedAll.empty()) {
+		return;
+	}
+	const auto bound = currentSearchProcess()->full
+		? TimeId(0)
+		: _inner->oldestSearchDate();
+	auto ready = std::vector<not_null<HistoryItem*>>();
+	_deletedAll.erase(ranges::remove_if(_deletedAll, [&](
+			not_null<HistoryItem*> item) {
+		if (item->date() < bound) {
+			return false;
+		}
+		ready.push_back(item);
+		return true;
+	}), end(_deletedAll));
+	if (!ready.empty()) {
+		_inner->addDeletedSearchResults(std::move(ready));
+	}
 }
 
 void Widget::peerSearchReceived(Api::PeerSearchResult result) {
@@ -3644,8 +4120,24 @@ void Widget::searchFailed(
 		SearchRequestType type,
 		const MTP::Error &error,
 		not_null<SearchProcessState*> process) {
+	if (_searchQueryMedia != SearchMediaFilter::All) {
+		LOG(("Search: type %1, author %2 failed with %3"
+			).arg(int(_searchQueryMedia)
+			).arg(_searchQueryFrom ? 1 : 0
+			).arg(error.type()));
+	}
 	if (error.type() == u"SEARCH_QUERY_EMPTY"_q) {
 		searchApplyEmpty(type, process);
+	} else if (error.type() == u"INPUT_FILTER_INVALID"_q
+		&& _searchQueryFrom
+		&& _searchQueryMedia != SearchMediaFilter::All
+		&& !_typeRejectedWithAuthor.contains(_searchQueryMedia)) {
+		_typeRejectedWithAuthor.emplace(_searchQueryMedia);
+		process->requestId = 0;
+		_searchQueryMedia = SearchMediaFilter::All;
+		crl::on_main(this, [=] {
+			searchRequested(SearchRequestDelay::Instant);
+		});
 	} else {
 		process->requestId = 0;
 		process->full = true;
@@ -3666,10 +4158,6 @@ void Widget::dragEnterEvent(QDragEnterEvent *e) {
 	} else if (ComputeMimeDataState(data) != MimeDataState::None) {
 		e->setDropAction(Qt::CopyAction);
 		e->accept();
-	} else if (data->hasText()
-		&& !data->hasFormat(u"application/x-telegram-dialog"_q)) {
-		e->setDropAction(Qt::CopyAction);
-		e->accept();
 	}
 	_chooseByDragTimer.cancel();
 }
@@ -3682,7 +4170,7 @@ void Widget::dragMoveEvent(QDragMoveEvent *e) {
 			_chooseByDragTimer.callOnce(ChoosePeerByDragTimeout);
 		}
 		const auto global = mapToGlobal(e->pos());
-		const auto thread = suggestionsCoverList()
+		const auto thread = _suggestions
 			? _suggestions->updateFromParentDrag(global)
 			: _inner->updateFromParentDrag(global);
 		e->setDropAction(thread ? Qt::CopyAction : Qt::IgnoreAction);
@@ -3724,26 +4212,18 @@ void Widget::updateDragInScroll(bool inScroll) {
 }
 
 void Widget::dropEvent(QDropEvent *e) {
-	using namespace Storage;
-
 	_chooseByDragTimer.cancel();
 	if (_scroll->geometry().contains(e->pos())) {
 		const auto globalPosition = mapToGlobal(e->pos());
-		const auto thread = suggestionsCoverList()
+		const auto thread = _suggestions
 			? _suggestions->updateFromParentDrag(globalPosition)
 			: _inner->updateFromParentDrag(globalPosition);
 		if (thread) {
 			e->setDropAction(Qt::CopyAction);
 			e->accept();
-			const auto data = e->mimeData();
-			if (!data->hasFormat(u"application/x-td-forward"_q)
-				&& !data->hasFormat(u"application/x-telegram-dialog"_q)
-				&& ComputeMimeDataState(data) == MimeDataState::None
-				&& data->hasText()) {
-				controller()->content()->textDrop(thread, data);
-			} else {
-				controller()->content()->filesOrForwardDrop(thread, data);
-			}
+			controller()->content()->filesOrForwardDrop(
+				thread,
+				e->mimeData());
 			if (!thread->owningHistory()->isForum()) {
 				hideChildList();
 			}
@@ -3845,7 +4325,9 @@ void Widget::showForum(
 		|| OptionForumHideChatsList.value()) {
 		changeOpenedForum(forum, params.animated);
 		return;
-	} else if (controller()->columns().dialogsWidthRatio(nochat) == 0.) {
+	} else if ((nochat
+		? Core::App().settings().windowColumns().dialogsNoChatWidthRatio
+		: Core::App().settings().windowColumns().dialogsWithChatWidthRatio) == 0.) {
 		changeOpenedForum(forum, params.animated);
 		_childListPostponed = true;
 		return;
@@ -3879,7 +4361,6 @@ void Widget::openChildList(
 			Layout::Child);
 		_childList->showForum(forum, copy);
 		_childListPeerId = forum->peer()->id;
-		controller()->setSearchInChat(_searchState.inChat);
 	}
 
 	_childListShadow = std::make_unique<Ui::RpWidget>(this);
@@ -3945,8 +4426,6 @@ void Widget::closeChildList(anim::type animated) {
 	}
 	_childList = nullptr;
 	_childListShown = 0.;
-	// A destroyed child can't reset the search scope it published.
-	controller()->setSearchInChat(_searchState.inChat);
 	if (hasFocus()) {
 		setInnerFocus();
 		_search->finishAnimating();
@@ -3985,6 +4464,14 @@ bool Widget::applySearchState(SearchState state) {
 		}
 		hideChildList();
 	}
+	if (state.inChat || _searchState.inChat != state.inChat) {
+		if (!_idSearchResults.empty() || !_idSearchQuery.isEmpty()) {
+			_idSearchResults.clear();
+			_idSearchQuery.clear();
+			_inner->idSearchReceived({});
+		}
+	}
+
 	if (state.inChat
 		&& _layout == Layout::Main
 		&& state.inChat.folder() != _openedFolder) {
@@ -3992,12 +4479,6 @@ bool Widget::applySearchState(SearchState state) {
 	}
 
 	// Adjust state to be consistent.
-	if (const auto topic = state.inChat.topic()) {
-		if (topic->creating()) {
-			// A discarded creating topic never fires destroyed().
-			state.inChat = topic->owningHistory();
-		}
-	}
 	if (const auto peer = state.inChat.peer()) {
 		if (const auto to = peer->migrateTo()) {
 			state.inChat = peer->owner().history(to);
@@ -4063,6 +4544,10 @@ bool Widget::applySearchState(SearchState state) {
 	const auto tagsChanged = (_searchState.tags != state.tags);
 	const auto queryChanged = (_searchState.query != state.query);
 	const auto tabChanged = (_searchState.tab != state.tab);
+	if (!state.inChat) {
+		state.media = SearchMediaFilter::All;
+	}
+	const auto mediaChanged = (_searchState.media != state.media);
 	const auto queryEmptyChanged = queryChanged
 		? (_searchState.query.isEmpty() != state.query.isEmpty())
 		: false;
@@ -4145,7 +4630,6 @@ bool Widget::applySearchState(SearchState state) {
 	}
 	if (inChatChanged) {
 		controller()->setSearchInChat(_searchState.inChat);
-		trackSearchInChatDestroyed();
 	}
 	if (queryChanged || inChatChanged) {
 		updateCancelSearch();
@@ -4157,8 +4641,10 @@ bool Widget::applySearchState(SearchState state) {
 
 	const auto searchCleared = state.query.isEmpty()
 		&& !state.fromPeer
-		&& state.tags.empty();
+		&& state.tags.empty()
+		&& state.activeMedia() == SearchMediaFilter::All;
 	if (searchCleared
+		|| mediaChanged
 		|| inChatChanged
 		|| communityChanged
 		|| fromPeerChanged
@@ -4172,12 +4658,7 @@ bool Widget::applySearchState(SearchState state) {
 		_peerSearch.clear();
 	}
 
-	const auto queryTakenBySuggestions = _suggestions
-		&& _searchState.query.isEmpty()
-		&& !_searchState.inChat
-		&& _suggestions->ownsSearchQuery(currentSearchQuery());
-	if (_searchState.query != currentSearchQuery()
-		&& !queryTakenBySuggestions) {
+	if (_searchState.query != currentSearchQuery()) {
 		setSearchQuery(_searchState.query);
 	}
 	_inner->applySearchState(_searchState);
@@ -4211,18 +4692,6 @@ bool Widget::applySearchState(SearchState state) {
 	updateForceDisplayWide();
 	applySearchUpdate();
 	return true;
-}
-
-void Widget::trackSearchInChatDestroyed() {
-	_searchInChatLifetime.destroy();
-	const auto cancel = [=] {
-		cancelSearch({ .forceFullCancel = true });
-	};
-	if (const auto topic = _searchState.inChat.topic()) {
-		_searchInChatLifetime = topic->destroyed() | rpl::on_next(cancel);
-	} else if (const auto sublist = _searchState.inChat.sublist()) {
-		_searchInChatLifetime = sublist->destroyed() | rpl::on_next(cancel);
-	}
 }
 
 void Widget::clearSearchCache(bool clearPosts) {
@@ -4261,16 +4730,20 @@ void Widget::showCalendar() {
 
 void Widget::showSearchFrom() {
 	if (const auto peer = searchInPeer()) {
+		const auto weak = base::make_weak(_searchState.inChat.topic());
 		const auto chat = (!_searchState.inChat && _openedForum)
 			? Key(_openedForum->history())
 			: _searchState.inChat;
-		const auto weak = base::make_weak(chat.entry());
 		auto box = SearchFromBox(
 			peer,
 			crl::guard(this, [=](not_null<PeerData*> from) {
 				controller()->hideLayer();
-				if (const auto strong = weak.get()) {
-					auto copy = _searchState;
+				auto copy = _searchState;
+				if (!chat.topic()) {
+					copy.inChat = chat;
+					copy.fromPeer = from;
+					applySearchState(std::move(copy));
+				} else if (const auto strong = weak.get()) {
 					copy.inChat = strong;
 					copy.fromPeer = from;
 					applySearchState(std::move(copy));
@@ -4346,7 +4819,9 @@ void Widget::resizeEvent(QResizeEvent *e) {
 	updateControlsGeometry();
 	if (_childListPostponed) {
 		const auto nochat = !controller()->mainSectionShown();
-		if (controller()->columns().dialogsWidthRatio(nochat) > 0.) {
+		if ((nochat
+			? Core::App().settings().windowColumns().dialogsNoChatWidthRatio
+			: Core::App().settings().windowColumns().dialogsWithChatWidthRatio) > 0.) {
 			const auto forum = not_null(_openedForum);
 			changeOpenedForum(nullptr, anim::type::instant);
 			showForum(
@@ -4363,7 +4838,6 @@ void Widget::updateLockUnlockVisibility(anim::type animated) {
 	const auto widthAnimation = !_widthAnimationCache.isNull();
 	const auto suggestionsAnimation = widthAnimation
 		&& (!_suggestions || !_hidingSuggestions.empty());
-	// Show verified locking; the layout path only reads the cache.
 	const auto hiddenInstant = _showAnimation
 		|| _openedForum
 		|| (widthAnimation && !suggestionsAnimation)
@@ -4620,19 +5094,9 @@ void Widget::updateControlsGeometry() {
 				&& !searchInPeer())
 				? (_chatFilters->height() * (1. - narrowRatio))
 				: 0);
-		const auto tabsSkip = (_suggestions && _suggestions->tabsOnly())
-			? _suggestions->tabsHeight()
-			: 0;
-		if (tabsSkip) {
-			_suggestions->setGeometry(0, scrollTop, scrollWidth, tabsSkip);
-		}
-		const auto scrollHeight = height() - scrollTop - tabsSkip - bottomSkip;
+		const auto scrollHeight = height() - scrollTop - bottomSkip;
 		const auto wasScrollHeight = _scroll->height();
-		_scroll->setGeometry(
-			0,
-			scrollTop + tabsSkip,
-			scrollWidth,
-			scrollHeight);
+		_scroll->setGeometry(0, scrollTop, scrollWidth, scrollHeight);
 		if (_chatsFilterSlideCanvas) {
 			_chatsFilterSlideCanvas->setGeometry(_scroll->geometry());
 		}
@@ -4642,7 +5106,7 @@ void Widget::updateControlsGeometry() {
 	};
 	_updateScrollGeometryCached();
 
-	if (suggestionsCoverList()) {
+	if (_suggestions) {
 		_suggestions->setGeometry(
 			0,
 			expandedStoriesTop,
@@ -4699,13 +5163,13 @@ void Widget::keyPressEvent(QKeyEvent *e) {
 		escape();
 	} else if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
 		submit();
-	} else if (suggestionsCoverList()
+	} else if (_suggestions
 		&& (e->key() == Qt::Key_Down
 			|| e->key() == Qt::Key_Up
 			|| e->key() == Qt::Key_Left
 			|| e->key() == Qt::Key_Right)) {
 		_suggestions->selectJump(Qt::Key(e->key()));
-	} else if (suggestionsCoverList()
+	} else if (_suggestions
 		&& (e->key() == Qt::Key_PageDown
 			|| e->key() == Qt::Key_PageUp)) {
 		_suggestions->selectJump(
@@ -4769,7 +5233,6 @@ bool Widget::redirectKeyToSearch(QKeyEvent *e) const {
 	}
 	const auto character = !(e->modifiers() & ~Qt::ShiftModifier)
 		&& (e->key() != Qt::Key_Shift)
-		&& (e->text() != u"?"_q)
 		&& RedirectTextToSearch(e->text());
 	if (character) {
 		return true;
@@ -4845,7 +5308,6 @@ void Widget::scrollToEntry(const RowDescriptor &entry) {
 }
 
 void Widget::cancelSearchRequest() {
-	++_searchGeneration;
 	session().api().request(base::take(_searchProcess.requestId)).cancel();
 	session().api().request(base::take(_migratedProcess.requestId)).cancel();
 	session().api().request(base::take(_postsProcess.requestId)).cancel();
@@ -4930,15 +5392,19 @@ void Widget::setSearchQuery(const QString &query, int cursorPosition) {
 bool Widget::cancelSearch(CancelSearchOptions options) {
 	_searchEngaged = false;
 	const auto clearingSuggestionsQuery = _suggestions
-		&& (_suggestions->consumeSearchQuery(QString())
-			|| _suggestions->tabsOnly());
+		&& _suggestions->consumeSearchQuery(QString());
 	if (clearingSuggestionsQuery) {
 		setSearchQuery(QString());
-		if (!options.forceFullCancel && !options.leaveSearch) {
+		if (!options.forceFullCancel) {
 			return true;
 		}
 	}
 	cancelSearchRequest();
+
+	_idSearchQuery.clear();
+	_idSearchResults.clear();
+	_inner->idSearchReceived({});
+
 	auto updatedState = _searchState;
 	const auto clearingQuery = clearingSuggestionsQuery
 		|| !updatedState.query.isEmpty();

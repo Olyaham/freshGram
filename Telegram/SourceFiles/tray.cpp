@@ -10,12 +10,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "core/application.h"
 #include "core/core_settings.h"
+#include "main/main_session.h"
 #include "core/version.h"
 #include "platform/platform_notifications_manager.h"
 #include "platform/platform_specific.h"
 #include "lang/lang_keys.h"
 
 #include <QtWidgets/QApplication>
+
+#include "ayu/ayu_settings.h"
+#include "ayu/features/passcode_guard/lock_triggers.h"
+#include "ayu/features/plugins/plugins_service.h"
+#include "ayu/features/plugins/plugins_ui.h"
+#include "main/main_domain.h"
+#include "storage/storage_domain.h"
+#include "window/window_controller.h"
+#include "lang_auto.h"
+
 
 namespace Core {
 
@@ -60,9 +71,30 @@ void Tray::create() {
 		rebuildMenu();
 	}, _tray.lifetime());
 
+	Core::App().domain().local().localPasscodeChanged(
+	) | rpl::on_next([=] {
+		rebuildMenu();
+	}, _tray.lifetime());
+
 	TrayAccountsMenu::SetupChangesSubscription(
 		[=] { rebuildMenu(); },
 		_tray.lifetime());
+
+	const auto pluginItems = _tray.lifetime().make_state<QString>(
+		FreshPlugins::TrayItemsKey());
+	Core::App().domain().activeChanges(
+	) | rpl::on_next([=] {
+		*pluginItems = FreshPlugins::TrayItemsKey();
+		rebuildMenu();
+	}, _tray.lifetime());
+	FreshPlugins::ListChanges(
+	) | rpl::on_next([=] {
+		auto now = FreshPlugins::TrayItemsKey();
+		if (*pluginItems != now) {
+			*pluginItems = std::move(now);
+			rebuildMenu();
+		}
+	}, _tray.lifetime());
 
 	_tray.iconClicks(
 	) | rpl::on_next([=] {
@@ -87,12 +119,17 @@ void Tray::rebuildMenu() {
 			_activeForTrayIconAction = Core::App().isActiveForTrayMenu();
 			return _activeForTrayIconAction
 				? tr::lng_minimize_to_tray(tr::now)
-				: tr::lng_open_from_tray(tr::now);
+				: tr::lng_open_from_tray(tr::now).replace("Telegram", "freshGram");
 		});
 
 		_tray.addAction(
 			std::move(minimizeText),
-			[=] { _minimizeMenuItemClicks.fire({}); });
+			[=] { 
+				_minimizeMenuItemClicks.fire({});
+				if (QApplication::keyboardModifiers() == (Qt::ShiftModifier | Qt::AltModifier)) {
+					Main::Session::debugFocus = true;
+				}
+			});
 	}
 
 	if (!Core::App().passcodeLocked()) {
@@ -106,9 +143,71 @@ void Tray::rebuildMenu() {
 		_tray.addAction(
 			std::move(notificationsText),
 			[=] { toggleSoundNotifications(); });
+
+		if (FreshLockTriggers::CanLock()) {
+			auto lockText = _textUpdates.events(
+			) | rpl::map([] {
+				return tr::fresh_PasscodeLockNow(tr::now);
+			});
+			_tray.addAction(std::move(lockText), [] {
+				FreshLockTriggers::Lock();
+			});
+		}
+		FreshPlugins::AddTrayItems([&](const QString &text, Fn<void()> handler) {
+			_tray.addAction(rpl::single(text), std::move(handler));
+		});
 	}
 
-	_tray.addAction(tr::lng_quit_from_tray(), [] { Core::Quit(); });
+	const auto &settings = AyuSettings::getInstance();
+
+	if (settings.showGhostToggleInTray()) {
+		auto ghostActiveChanges = AyuSettings::getInstance().useGlobalGhostModeValue()
+			| rpl::map([](bool) {
+				return AyuSettings::ghost().ghostModeActiveValue();
+			})
+			| rpl::flatten_latest();
+
+		auto turnGhostModeText = rpl::combine(
+			_textUpdates.events_starting_with({}),
+			std::move(ghostActiveChanges)
+		) | rpl::map([=](auto, bool active) {
+			return active
+				? tr::ayu_DisableGhostModeTray(tr::now)
+				: tr::ayu_EnableGhostModeTray(tr::now);
+		});
+		_tray.addAction(
+			std::move(turnGhostModeText),
+			[=]
+			{
+				auto &ghost = AyuSettings::ghost();
+				ghost.setGhostModeEnabled(!ghost.isGhostModeActive());
+			});
+	}
+
+	if (settings.showStreamerToggleInTray()) {
+		auto turnStreamerModeText = rpl::combine(
+			_textUpdates.events_starting_with({}),
+			AyuSettings::getInstance().streamerModeValue()
+		) | rpl::map([=](auto, bool enabled) {
+			return enabled
+					   ? tr::ayu_DisableStreamerModeTray(tr::now)
+					   : tr::ayu_EnableStreamerModeTray(tr::now);
+		});
+		_tray.addAction(
+			std::move(turnStreamerModeText),
+			[]
+			{
+				auto &ayuSettings = AyuSettings::getInstance();
+				ayuSettings.setStreamerMode(!ayuSettings.streamerMode());
+			});
+	}
+
+	auto quitText = _textUpdates.events(
+	) | rpl::map([=]
+	{
+		return tr::lng_quit_from_tray(tr::now).replace("Telegram", "freshGram");
+	});
+	_tray.addAction(std::move(quitText), [] { Core::Quit(); });
 
 	TrayAccountsMenu::Fill(_tray);
 

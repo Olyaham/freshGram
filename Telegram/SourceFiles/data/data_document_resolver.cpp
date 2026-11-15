@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_document_resolver.h"
 
+#include "ayu/data/messages_storage.h"
 #include "base/platform/base_platform_info.h"
 #include "boxes/abstract_box.h" // Ui::show().
 #include "chat_helpers/ttl_media_layer_widget.h"
@@ -37,6 +38,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QBuffer>
 #include <QtCore/QMimeType>
 #include <QtCore/QMimeDatabase>
+
+#include "ayu/ui/boxes/plugin_install_box.h"
+#include <QtCore/QFile>
+
 
 namespace Data {
 namespace {
@@ -245,7 +250,7 @@ void ResolveDocument(
 		MsgId topicRootId,
 		PeerId monoforumPeerId,
 		bool showDrawButton) {
-	if (document->isNull()) {
+	if (document->isNull() || AyuMessages::prepareLargeMedia(document)) {
 		return;
 	}
 	const auto msgId = item ? item->fullId() : FullMsgId();
@@ -260,6 +265,23 @@ void ResolveDocument(
 	};
 
 	const auto media = document->createMediaView();
+	const auto openPluginInfo = [&] {
+		if (document->size >= Images::kReadBytesLimit) {
+			return false;
+		}
+		if (controller
+			&& document->filename().endsWith(
+				u".fgpl"_q,
+				Qt::CaseInsensitive)
+			&& !document->filepath(true).isEmpty()) {
+			auto file = QFile(document->location(true).name());
+			if (file.open(QIODevice::ReadOnly)) {
+				AyuUi::ShowPluginInstallBox(controller, file.readAll());
+				return true;
+			}
+		}
+		return false;
+	};
 	const auto &location = document->location(true);
 	if (document->isTheme() && media->loaded(true)) {
 		showDocument();
@@ -285,6 +307,9 @@ void ResolveDocument(
 		}
 	} else {
 		document->saveFromDataSilent();
+		if (openPluginInfo()) {
+			return;
+		}
 		const auto image = CheckImageOpenInApp(
 			document,
 			media);

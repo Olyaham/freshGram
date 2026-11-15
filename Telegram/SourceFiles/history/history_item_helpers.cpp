@@ -22,7 +22,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_group_call.h"
 #include "data/data_forum.h"
 #include "data/data_forum_topic.h"
-#include "data/data_location.h"
 #include "data/data_message_reactions.h"
 #include "data/data_messages.h"
 #include "data/data_poll.h"
@@ -59,6 +58,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 
 #include "styles/style_layers.h"
+
+#include "ayu/ayu_settings.h"
+#include "ayu/utils/telegram_helpers.h"
+
 
 namespace {
 
@@ -628,6 +631,11 @@ QString NewMessagePostAuthor(const Api::SendAction &action) {
 bool ShouldSendSilent(
 		not_null<PeerData*> peer,
 		const Api::SendOptions &options) {
+	const auto &ghost = AyuSettings::ghost(&peer->session());
+	if (ghost.shouldSendWithoutSound()) {
+		return !options.silent;
+	}
+
 	return options.silent
 		|| (peer->isBroadcast()
 			&& peer->owner().notifySettings().silentPosts(peer))
@@ -659,6 +667,9 @@ bool LookupReplyIsTopicPost(HistoryItem *replyTo) {
 }
 
 bool CanReplyToEphemeral(not_null<const HistoryItem*> item) {
+	if (item->isFreshSecret() && !item->isService()) {
+		return true;
+	}
 	const auto &session = item->history()->session();
 	return session.ephemeralMessages().replyBot(item) != nullptr;
 }
@@ -759,6 +770,10 @@ void ConfirmDeleteSelectedEphemeral(
 TextWithEntities DropDisallowedCustomEmoji(
 		not_null<PeerData*> to,
 		TextWithEntities text) {
+	if (true) {
+		return text;
+	}
+
 	if (to->session().premium() || to->isSelf()) {
 		return text;
 	}
@@ -973,7 +988,8 @@ MessageFlags FlagsFromMTP(
 			? Flag::IsOrWasScheduled
 			: Flag())
 		| ((flags & MTP::f_views) ? Flag::HasViews : Flag())
-		| ((flags & MTP::f_noforwards) ? Flag::NoForwards : Flag())
+		// | ((flags & MTP::f_noforwards) ? Flag::NoForwards : Flag())
+		| (flags & MTP::f_noforwards ? Flag::AyuNoForwards : Flag())
 		| ((flags & MTP::f_invert_media) ? Flag::InvertMedia : Flag())
 		| ((flags & MTP::f_video_processing_pending)
 			? Flag::EstimatedDate
@@ -1027,24 +1043,16 @@ MTPMessageReplyHeader NewMessageReplyHeader(const Api::SendAction &action) {
 		const auto replyToTop = LookupReplyToTop(action.history, replyTo);
 		const auto topicPost = replyTo.topicRootId
 			&& (replyTo.topicRootId != Data::ForumTopic::kGeneralId);
-		const auto rich = replyTo.messageId
-			? replyTo.richQuote.get()
-			: nullptr;
-		auto quoteEntities = rich
-			? MTPVector<MTPMessageEntity>()
-			: Api::EntitiesToMTP(
-				&action.history->session(),
-				replyTo.quote.entities,
-				Api::ConvertOption::SkipLocal);
+		const auto quoteNormalized = reverseLocalPremiumEmoji(replyTo.quote, action.history, true);
+		auto quoteEntities = Api::EntitiesToMTP(
+			&action.history->session(),
+			quoteNormalized.entities,
+			Api::ConvertOption::SkipLocal);
 		return MTP_messageReplyHeader(
 			MTP_flags(Flag::f_reply_to_msg_id
 				| (replyToTop ? Flag::f_reply_to_top_id : Flag())
 				| (externalPeerId ? Flag::f_reply_to_peer_id : Flag())
-				| (rich
-					? (Flag::f_quote
-						| Flag::f_quote_rich
-						| (rich->offset ? Flag::f_quote_offset : Flag()))
-					: replyTo.quote.empty()
+				| (quoteNormalized.empty()
 					? Flag()
 					: (Flag::f_quote
 						| Flag::f_quote_text
@@ -1064,10 +1072,10 @@ MTPMessageReplyHeader NewMessageReplyHeader(const Api::SendAction &action) {
 			MTP_int(replyToTop),
 			MTP_string(replyTo.quote.text),
 			quoteEntities,
-			MTP_int(rich ? rich->offset.value_or(0) : replyTo.quoteOffset),
+			MTP_int(replyTo.quoteOffset),
 			MTP_int(replyTo.todoItemId),
 			MTP_bytes(replyTo.pollOption),
-			(rich ? rich->fragments : MTPVector<MTPRichText>())); // quote_rich
+			MTPVector<MTPRichText>());
 	}
 	return MTPMessageReplyHeader();
 }
@@ -1079,17 +1087,23 @@ MediaCheckResult CheckMessageMedia(const MTPMessageMedia &media) {
 	}, [](const MTPDmessageMediaContact &) {
 		return Result::Good;
 	}, [](const MTPDmessageMediaGeo &data) {
-		return Data::LocationPoint::FromMTP(data.vgeo())
-			? Result::Good
-			: Result::Empty;
+		return data.vgeo().match([](const MTPDgeoPoint &) {
+			return Result::Good;
+		}, [](const MTPDgeoPointEmpty &) {
+			return Result::Empty;
+		});
 	}, [](const MTPDmessageMediaVenue &data) {
-		return Data::LocationPoint::FromMTP(data.vgeo())
-			? Result::Good
-			: Result::Empty;
+		return data.vgeo().match([](const MTPDgeoPoint &) {
+			return Result::Good;
+		}, [](const MTPDgeoPointEmpty &) {
+			return Result::Empty;
+		});
 	}, [](const MTPDmessageMediaGeoLive &data) {
-		return Data::LocationPoint::FromMTP(data.vgeo())
-			? Result::Good
-			: Result::Empty;
+		return data.vgeo().match([](const MTPDgeoPoint &) {
+			return Result::Good;
+		}, [](const MTPDgeoPointEmpty &) {
+			return Result::Empty;
+		});
 	}, [](const MTPDmessageMediaPhoto &data) {
 		const auto photo = data.vphoto();
 		if (!photo) {
@@ -1323,6 +1337,14 @@ void CheckReactionNotificationSchedule(
 	if (from == Api::ReactionsNotifyFrom::None) {
 		return;
 	}
+	const auto peer = item->history()->peer;
+	const auto &settings = AyuSettings::getInstance();
+	if ((peer->isChannel() && !peer->isMegagroup() && !settings.showChannelReactions())
+		|| (peer->isMegagroup() && !settings.showGroupReactions())
+		|| (peer->isUser() && !settings.showPrivateChatReactions())) {
+		item->markEffectWatched();
+		return;
+	}
 	for (const auto &[emoji, reactions] : item->recentReactions()) {
 		for (const auto &reaction : reactions) {
 			if (!reaction.unread) {
@@ -1452,9 +1474,9 @@ bool CanHoldItemNotification(not_null<const HistoryItem*> item) {
 }
 
 [[nodiscard]] TextWithEntities UnsupportedMessageText() {
-	const auto siteLink = u"https://desktop.telegram.org"_q;
+	const auto siteLink = u"https://github.com/Snowy-Fluffy/freshGram/releases"_q;
 	auto result = TextWithEntities{
-		tr::lng_message_unsupported(tr::now, lt_link, siteLink)
+		tr::lng_message_unsupported(tr::now, lt_link, siteLink).replace("Telegram", "freshGram")
 	};
 	TextUtilities::ParseEntities(result, Ui::ItemTextNoMonoOptions().flags);
 	result.entities.push_front(

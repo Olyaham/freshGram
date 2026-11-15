@@ -198,6 +198,7 @@ public:
 
 private:
 	mutable Ui::Text::String _nameText;
+	mutable int _nameTextHiding = 0;
 
 };
 
@@ -452,6 +453,11 @@ struct HistoryMessageTranslation
 	bool requested = false;
 	bool failed = false;
 	bool used = false;
+};
+
+struct HistoryMessagePluginDisplay
+: RuntimeComponent<HistoryMessagePluginDisplay, HistoryItem> {
+	TextWithEntities text;
 };
 
 struct HistoryMessageReplyMarkup

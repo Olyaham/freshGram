@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/media/history_view_web_page.h"
+#include "ayu/ayu_ui_settings.h"
 
 #include "base/unixtime.h"
 #include "core/application.h"
@@ -42,6 +43,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
 #include "styles/style_chat.h"
+
+#include "ayu/ayu_settings.h"
+
 
 namespace HistoryView {
 namespace {
@@ -161,7 +165,7 @@ constexpr auto kLogEntryPreviewLines = 2;
 
 [[nodiscard]] TextWithEntities PageToPhrase(not_null<WebPageData*> page) {
 	const auto type = page->type;
-	const auto text = tr::upper(page->iv
+	const auto text = AyuUiSettings::upperInTelegramDesign(page->iv
 		? tr::lng_view_button_iv(tr::now)
 		: page->uniqueGift
 		? tr::lng_view_button_collectible(tr::now)
@@ -191,6 +195,8 @@ constexpr auto kLogEntryPreviewLines = 2;
 		? tr::lng_view_button_voice_chat_channel(tr::now)
 		: (type == WebPageType::ConferenceCall)
 		? tr::lng_view_button_call(tr::now)
+		: (type == WebPageType::Bot)
+		? tr::lng_view_button_bot(tr::now)
 		: (type == WebPageType::User)
 		? tr::lng_view_button_user(tr::now)
 		: (type == WebPageType::BotApp)
@@ -237,6 +243,7 @@ constexpr auto kLogEntryPreviewLines = 2;
 		|| (type == WebPageType::ChannelBoost)
 		|| (type == WebPageType::ChannelWithRequest)
 		|| (type == WebPageType::Giftcode)
+		// || (type == WebPageType::Bot)
 		|| (type == WebPageType::User)
 		|| (type == WebPageType::VoiceChat)
 		|| (type == WebPageType::Livestream)
@@ -412,9 +419,8 @@ QSize WebPage::countOptimalSize() {
 		|| (sponsored && !sponsored->hasMedia && _data->photo));
 
 	// Detect _openButtonWidth before counting paddings.
-	const auto mediaEditor = (_parent->context() == Context::MediaEditor);
 	_openButton = Ui::Text::String();
-	if (!mediaEditor && HasButton(_data)) {
+	if (HasButton(_data)) {
 		const auto context = Core::TextContext({
 			.session = &_data->session(),
 			.customEmojiLoopLimit = 1,
@@ -424,10 +430,10 @@ QSize WebPage::countOptimalSize() {
 			PageToPhrase(_data),
 			kMarkupTextOptions,
 			context);
-	} else if (!mediaEditor
-		&& sponsored
-		&& !sponsored->buttonText.isEmpty()) {
-		auto phrase = TextWithEntities{ tr::upper(sponsored->buttonText) };
+	} else if (sponsored && !sponsored->buttonText.isEmpty()) {
+		auto phrase = TextWithEntities{
+			AyuUiSettings::upperInTelegramDesign(sponsored->buttonText),
+		};
 		if (!sponsored->isLinkInternal) {
 			phrase.append(st::historyExternalLinkIcon);
 		}
@@ -690,7 +696,7 @@ QSize WebPage::countOptimalSize() {
 	const auto articleMinHeight = siteNameHeight
 		+ titleMinHeight
 		+ descriptionMinHeight;
-	const auto articlePhotoMaxWidth = asArticle()
+	const auto articlePhotoMaxWidth = _asArticle
 		? (st::webPagePhotoDelta
 			+ std::max(
 				ArticleThumbWidth(_data->photo, articleMinHeight),
@@ -739,9 +745,7 @@ QSize WebPage::countOptimalSize() {
 		accumulate_max(maxWidth, maxMediaWidth);
 		minHeight += _attach->minHeight() - rect::m::sum::v(bubble);
 	}
-	if (_data->type == WebPageType::Video
-		&& _data->duration
-		&& !mediaEditor) {
+	if (_data->type == WebPageType::Video && _data->duration) {
 		_duration = Ui::FormatDurationText(_data->duration);
 		_durationWidth = st::msgDateFont->width(_duration);
 	}
@@ -1039,7 +1043,8 @@ void WebPage::draw(Painter &p, const PaintContext &context) const {
 			useColorIndex ? (colorIndex + 1) : 0)];
 	Ui::Text::ValidateQuotePaintCache(*cache, _st);
 	Ui::Text::FillQuotePaint(p, outer, *cache, _st);
-	if (backgroundEmojiData) {
+	const auto &settings = AyuSettings::getInstance();
+	if (!settings.simpleQuotesAndReplies() && backgroundEmojiData) {
 		ValidateBackgroundEmoji(
 			backgroundEmojiId,
 			colorCollectible,
@@ -1055,9 +1060,7 @@ void WebPage::draw(Painter &p, const PaintContext &context) const {
 				*backgroundEmojiCache,
 				backgroundEmojiData->firstGiftFrame);
 		}
-	} else if (factcheck
-		&& factcheck->expandable
-		&& (_parent->context() != Context::MediaEditor)) {
+	} else if (factcheck && factcheck->expandable) {
 		const auto &icon = factcheck->expanded ? _st.collapse : _st.expand;
 		const auto &position = factcheck->expanded
 			? _st.collapsePosition
@@ -1070,7 +1073,7 @@ void WebPage::draw(Painter &p, const PaintContext &context) const {
 	}
 
 	if (_ripple) {
-		_ripple->paint(p, outer.x(), outer.y(), width(), &cache->bg);
+		_ripple->paint(p, outer.x(), outer.y(), width(), &cache->bg2);
 		if (_ripple->empty()) {
 			_ripple = nullptr;
 		}
@@ -1340,8 +1343,7 @@ void WebPage::draw(Painter &p, const PaintContext &context) const {
 			&& _collage.empty()
 			&& _data->photo
 			&& !_data->document) {
-			if (_attach->isReadyForOpen()
-				&& (_parent->context() != Context::MediaEditor)) {
+			if (_attach->isReadyForOpen()) {
 				if (_data->siteName == u"YouTube"_q) {
 					st->youtubeIcon().paint(
 						p,
@@ -1436,9 +1438,7 @@ WebPage::FactcheckData *WebPage::factcheckData() const {
 }
 
 WebPage::HintData *WebPage::hintData() const {
-	if (_parent->context() == Context::MediaEditor) {
-		return nullptr;
-	} else if (const auto sponsored = sponsoredData()) {
+	if (const auto sponsored = sponsoredData()) {
 		return sponsored->hint.link ? &sponsored->hint : nullptr;
 	} else if (const auto factcheck = factcheckData()) {
 		return factcheck->hint.link ? &factcheck->hint : nullptr;
@@ -1785,7 +1785,7 @@ bool WebPage::toggleSelectionByHandlerClick(const ClickHandlerPtr &p) const {
 
 bool WebPage::allowTextSelectionByHandler(
 		const ClickHandlerPtr &p,
-		bool fromTouch) const {
+		bool) const {
 	return (p == _openl);
 }
 

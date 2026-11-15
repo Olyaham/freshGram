@@ -8,7 +8,8 @@
     <file alias="art/logo_256.png">../../art/logo_256.png</file>
     <file alias="art/logo_256_no_margin.png">../../art/logo_256_no_margin.png</file>
     <file alias="art/themeimage.jpg">../../art/themeimage.jpg</file>
-    <file alias="art/round_placeholder.jpg">../../art/round_placeholder.jpg</file>
+    <file alias="Google Day.tdesktop-theme">../../Google Day.tdesktop-theme</file>
+    <file alias="Google Dark.tdesktop-theme">../../Google Dark.tdesktop-theme</file>
     <file alias="art/cocoon.webp">../../art/cocoon.webp</file>
     <file alias="art/premium/flecks.png">../../art/premium/flecks.png</file>
     <file alias="art/premium/star_texture.svg">../../art/premium/star_texture.svg</file>
@@ -98,6 +99,6 @@
   </qresource>
   <qresource prefix="/misc">
     <file alias="default_shortcuts-custom.json">../../default_shortcuts-custom.json</file>
-    <file alias="org.telegram.desktop.desktop">../../../../lib/xdg/org.telegram.desktop.desktop</file>
+    <file alias="io.github.snowy_fluffy.freshgram.desktop">../../../../lib/xdg/io.github.snowy_fluffy.freshgram.desktop</file>
   </qresource>
 </RCC>

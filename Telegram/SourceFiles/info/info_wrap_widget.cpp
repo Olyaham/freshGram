@@ -16,12 +16,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/info_memento.h"
 #include "info/info_top_bar.h"
 #include "settings/cloud_password/settings_cloud_password_email_confirm.h"
-#include "boxes/keys_legend.h"
 #include "settings/sections/settings_chat.h"
 #include "settings/sections/settings_information.h"
 #include "settings/sections/settings_main.h"
 #include "settings/sections/settings_premium.h"
-#include "settings/sections/settings_shortcuts.h"
 #include "settings/settings_search.h"
 #include "ui/effects/ripple_animation.h" // MaskByDrawer.
 #include "ui/widgets/menu/menu_add_action_callback.h"
@@ -58,6 +56,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_info.h"
 #include "styles/style_layers.h"
 
+#include "ayu/ayu_settings.h"
+#include "ayu/features/filters/filters_cache_controller.h"
+#include "ayu/ui/settings/filters/edit_filter.h"
+#include "ayu/ui/settings/filters/settings_filters_list.h"
+#include "ayu/utils/telegram_helpers.h"
+#include "inline_bots/bot_attach_web_view.h"
+#include "styles/style_ayu_settings.h"
+#include "window/window_peer_menu.h"
+
+
 namespace Info {
 namespace {
 
@@ -78,16 +86,6 @@ const style::InfoTopBar &TopBarStyle(Wrap wrap) {
 			&& controller->key().storiesAlbumId() != Stories::ArchiveId()
 			&& controller->key().storiesPeer()
 			&& controller->key().storiesPeer()->isSelf());
-}
-
-[[nodiscard]] bool CloseWindowRootedAt(
-		not_null<Window::SessionController*> controller,
-		not_null<Data::Thread*> thread) {
-	if (controller->windowId().thread != thread) {
-		return false;
-	}
-	Core::App().closeWindow(&controller->window());
-	return true;
 }
 
 [[nodiscard]] Fn<Ui::StringWithNumbers(int)> SelectedTitleForMedia(
@@ -163,21 +161,13 @@ WrapWidget::WrapWidget(
 
 void WrapWidget::subscribeToThreadDestroyed() {
 	_threadDestroyedLifetime.destroy();
-	_mementoThreadLifetimes.clear();
 	if (const auto topic = _controller->topic()) {
-		_mementoThreadLifetimes.push_back(Memento::WatchThread(
-			topic,
-			topic->destroyed()));
 		topic->destroyed(
 		) | rpl::on_next([=] {
 			if (_wrap.current() == Wrap::Layer) {
 				_controller->parentController()->hideSpecialLayer();
 			} else if (_wrap.current() == Wrap::Narrow) {
-				const auto parent = _controller->parentController();
-				if (CloseWindowRootedAt(parent, topic)) {
-					return;
-				}
-				parent->showBackFromStack(
+				_controller->parentController()->showBackFromStack(
 					Window::SectionShow(
 						anim::type::normal,
 						anim::activation::background));
@@ -186,17 +176,11 @@ void WrapWidget::subscribeToThreadDestroyed() {
 			}
 		}, _threadDestroyedLifetime);
 	} else if (const auto sublist = _controller->sublist()) {
-		_mementoThreadLifetimes.push_back(Memento::WatchThread(
-			sublist,
-			sublist->destroyed()));
 		sublist->destroyed(
 		) | rpl::on_next([=] {
-			const auto parent = _controller->parentController();
-			if (CloseWindowRootedAt(parent, sublist)) {
-				return;
-			}
 			auto keep = base::take(_threadDestroyedLifetime);
 			auto removeRequests = base::take(_removeRequests);
+			const auto parent = _controller->parentController();
 			parent->hideSpecialLayer();
 			parent->showBackFromStack(
 				Window::SectionShow(
@@ -207,50 +191,6 @@ void WrapWidget::subscribeToThreadDestroyed() {
 				anim::type::instant));
 			removeRequests.fire({});
 		}, _threadDestroyedLifetime);
-	}
-	subscribeToStackThreadsDestroyed();
-}
-
-void WrapWidget::subscribeToStackThreadsDestroyed() {
-	auto topics = base::flat_set<not_null<Data::ForumTopic*>>();
-	auto sublists = base::flat_set<not_null<Data::SavedSublist*>>();
-	for (const auto &item : _historyStack) {
-		if (const auto topic = item.section->topic()) {
-			topics.emplace(topic);
-		} else if (const auto sublist = item.section->sublist()) {
-			sublists.emplace(sublist);
-		}
-	}
-	const auto remove = [=](not_null<Data::Thread*> thread) {
-		removeThreadFromStack(thread);
-	};
-	for (const auto &topic : topics) {
-		_mementoThreadLifetimes.push_back(Memento::WatchThread(
-			topic,
-			topic->destroyed(),
-			remove));
-	}
-	for (const auto &sublist : sublists) {
-		_mementoThreadLifetimes.push_back(Memento::WatchThread(
-			sublist,
-			sublist->destroyed(),
-			remove));
-	}
-}
-
-void WrapWidget::removeThreadFromStack(not_null<Data::Thread*> thread) {
-	const auto was = _historyStack.size();
-	for (auto i = begin(_historyStack); i != end(_historyStack);) {
-		const auto content = i->section.get();
-		if ((content->topic() == thread) || (content->sublist() == thread)) {
-			i = _historyStack.erase(i);
-		} else {
-			++i;
-		}
-	}
-	if (_historyStack.size() != was && !hasStackHistory() && _content) {
-		setupTop();
-		finishShowContent();
 	}
 }
 
@@ -532,29 +472,68 @@ void WrapWidget::setupTopBarMenuToggle() {
 			button->addClickHandler([=] {
 				_controller->showSettings(::Settings::Search::Id());
 			});
-		} else if (section.settingsType() == ::Settings::ShortcutsId()) {
-			const auto &st = (wrap() == Wrap::Layer)
-				? st::infoLayerTopBarKeysLegend
-				: st::infoTopBarKeysLegend;
-			const auto button = _topBar->addButton(
-				base::make_unique_q<Ui::IconButton>(_topBar, st));
-			button->setAccessibleName(tr::lng_keys_legend_title(tr::now));
-			button->addClickHandler([=] {
-				ShowKeysLegend(&_controller->parentController()->window());
-			});
 		} else if (section.settingsType() == ::Settings::InformationId()) {
 			const auto controller = _controller->parentController();
 			const auto self = controller->session().user();
+			if (!self->username().isEmpty()) {
+				const auto show = controller->uiShow();
+				const auto &st = (wrap() == Wrap::Layer)
+					? st::infoLayerTopBarQr
+					: st::infoTopBarQr;
+				const auto button = _topBar->addButton(
+					base::make_unique_q<Ui::IconButton>(_topBar, st));
+				button->setAccessibleName(tr::lng_group_invite_context_qr(tr::now));
+				button->addClickHandler([show, self] {
+					Ui::DefaultShowFillPeerQrBoxCallback(show, self);
+				});
+			}
+		} else if (section.settingsType() == ::Settings::AyuFiltersList::Id()) {
+			const auto controller = _controller->parentController();
+			const auto &st = st::filtersAddIcon;
+			const auto button = _topBar->addButton(base::make_unique_q<Ui::IconButton>(_topBar, st));
+
 			const auto show = controller->uiShow();
-			const auto &st = (wrap() == Wrap::Layer)
-				? st::infoLayerTopBarQr
-				: st::infoTopBarQr;
-			const auto button = _topBar->addButton(
-				base::make_unique_q<Ui::IconButton>(_topBar, st));
-			button->setAccessibleName(tr::lng_group_invite_context_qr(tr::now));
-			button->addClickHandler([show, self] {
-				Ui::DefaultShowFillPeerQrBoxCallback(show, self);
-			});
+			if (controller->shadowBan) {
+				auto types = InlineBots::PeerTypes();
+				types |= InlineBots::PeerType::Bot;
+				types |= InlineBots::PeerType::User;
+
+				button->addClickHandler([=]
+				{
+					Window::ShowChooseRecipientBox(
+						controller,
+						[=](not_null<Data::Thread*> thread)
+						{
+							const auto peer = thread->peer();
+							const auto realId = getDialogIdFromPeer(peer);
+
+							AyuSettings::getInstance().addShadowBan(realId);
+							return true;
+						},
+						tr::ayu_FiltersMenuSelectChat(),
+						nullptr,
+						types
+					);
+				});
+			} else {
+				button->addClickHandler([=]
+				{
+					show->show(::Settings::RegexEditBox(nullptr, nullptr, controller->dialogId));
+				});
+			}
+
+
+			if (controller->showExclude.has_value() && controller->showExclude.value()) {
+				auto icon = base::make_unique_q<Ui::IconButton>(_topBar, st::filtersExcludeIcon);
+
+				const auto excludeButton = _topBar->addButton(std::move(icon));
+				excludeButton->addClickHandler([=, content = _content.data()]
+				{
+					// open new
+					controller->showExclude = false;
+					controller->showSettings(::Settings::AyuFiltersList::Id());
+				});
+			}
 		}
 		setupShortcuts();
 	} else if (key.storiesPeer()
@@ -781,6 +760,10 @@ void WrapWidget::removeFromStack(const std::vector<Section> &sections) {
 	}
 }
 
+not_null<Ui::RpWidget*> WrapWidget::topWidget() const {
+	return _topBar;
+}
+
 void WrapWidget::showContent(object_ptr<ContentWidget> content) {
 	if (auto old = std::exchange(_content, std::move(content))) {
 		if (Ui::InFocusChain(old)) {
@@ -809,7 +792,6 @@ void WrapWidget::finishShowContent() {
 		_topBar->setTitle({
 			.title = _content->title(),
 			.subtitle = _content->subtitle(),
-			.badge = _content->titleBadge(),
 		});
 		_topBar->setStories(_content->titleStories());
 	}
@@ -833,6 +815,23 @@ void WrapWidget::finishShowContent() {
 	_content->scrollBottomSkipValue(
 	) | rpl::on_next([=] {
 		updateContentGeometry();
+	}, _content->lifetime());
+
+	FiltersCacheController::updates() | rpl::on_next([=]
+	{
+		auto contentMemento = _content->createMemento();
+		if (!contentMemento) {
+			return;
+		}
+
+		std::vector<std::shared_ptr<ContentMemento>> stack;
+		stack.push_back(std::move(contentMemento));
+		const auto sectionMemento = std::make_shared<Memento>(std::move(stack));
+		const auto params = Window::SectionShow(
+			Window::SectionShow::Way::Backward,
+			anim::type::instant);
+
+		showInternal(sectionMemento.get(), params);
 	}, _content->lifetime());
 }
 
@@ -991,6 +990,12 @@ bool WrapWidget::showInternal(
 	return false;
 }
 
+void WrapWidget::highlightTopBar() {
+	if (_topBar) {
+		_topBar->highlight();
+	}
+}
+
 std::shared_ptr<Window::SectionMemento> WrapWidget::createMemento() {
 	auto stack = std::vector<std::shared_ptr<ContentMemento>>();
 	stack.reserve(_historyStack.size() + 1);
@@ -1007,9 +1012,7 @@ std::shared_ptr<Window::SectionMemento> WrapWidget::createMemento() {
 	// after it.
 	_mementoTaken = true;
 
-	return std::make_shared<Memento>(
-		std::move(stack),
-		base::take(_mementoThreadLifetimes));
+	return std::make_shared<Memento>(std::move(stack));
 }
 
 SendMenu::Details WrapWidget::sendMenuDetails() const {

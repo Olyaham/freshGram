@@ -27,6 +27,7 @@ struct now_t;
 class DocumentData;
 class HistoryItem;
 class PeerData;
+struct PeerId;
 class UserData;
 
 namespace Main {
@@ -104,6 +105,12 @@ std::shared_ptr<Ui::ChatStyle> InitMessageField(
 	not_null<Window::SessionController*> controller,
 	not_null<Ui::InputField*> field,
 	Fn<bool(not_null<DocumentData*>)> allowPremiumEmoji);
+void InitMessageFieldGeometry(
+	not_null<Ui::InputField*> field,
+	int minHeight);
+
+// From the top of a st::historyComposeField set up by InitMessageField.
+[[nodiscard]] int MessageFieldPlaceholderBaseline();
 
 void InitSpellchecker(
 	std::shared_ptr<Main::SessionShow> show,
@@ -219,7 +226,10 @@ enum class FrozenWriteRestrictionType {
 	std::shared_ptr<ChatHelpers::Show> show,
 	FrozenWriteRestrictionType type,
 	FreezeInfoStyleOverride st = {});
-
+std::unique_ptr<Ui::AbstractButton> AyuForwardWriteRestriction(
+	not_null<QWidget *> parent,
+	const PeerId &peer,
+	const Main::Session &session);
 void SelectTextInFieldWithMargins(
 	not_null<Ui::InputField*> field,
 	const TextSelection &selection);

@@ -62,6 +62,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtWidgets/QApplication>
 
+#include "ayu/ayu_settings.h"
+
+
 namespace SendMenu {
 namespace {
 
@@ -745,10 +748,14 @@ FillMenuResult FillSendMenu(
 		: st::defaultComposeIcons;
 
 	if (sending && type != Type::Reminder) {
+		const auto &ghost = maybeShow
+			? AyuSettings::ghost(&maybeShow->session())
+			: AyuSettings::ghost();
+		const auto sendWithoutSound = ghost.shouldSendWithoutSound();
 		menu->addAction(
-			tr::lng_send_silent_message(tr::now),
+			sendWithoutSound ? tr::ayu_SendWithSound(tr::now) : tr::lng_send_silent_message(tr::now),
 			[=] { action({ Api::SendOptions{ .silent = true } }, details); },
-			&icons.menuMute);
+			sendWithoutSound ? &icons.menuUnmute : &icons.menuMute);
 	}
 	if (sending && type != Type::SilentOnly) {
 		menu->addAction(
@@ -766,11 +773,11 @@ FillMenuResult FillSendMenu(
 				details); },
 			&icons.menuWhenOnline);
 	}
-	if (sending && details.replyToForward) {
+	if (sending && details.aiComposeAllowed) {
 		menu->addAction(
-			tr::lng_send_reply_to_forward(tr::now),
-			[=] { action({ .type = ActionType::ReplyToForward }, details); },
-			&icons.menuReply);
+			tr::lng_ai_compose_title(tr::now),
+			[=] { action({ .type = ActionType::AiCompose }, details); },
+			&st::menuIconTranslate);
 	}
 
 	if ((type != Type::Disabled)
@@ -929,29 +936,29 @@ void SetupReadAllMenu(
 		Fn<Data::Thread*()> currentThread,
 		const QString &text,
 		Fn<void(not_null<Data::Thread*>, Fn<void()>)> sendReadRequest) {
-	using Entries = base::flat_set<base::weak_ptr<Data::Thread>>;
-	const auto menu = std::make_shared<base::unique_qptr<Ui::PopupMenu>>();
-	const auto sentForEntries = std::make_shared<Entries>();
+	struct State {
+		base::unique_qptr<Ui::PopupMenu> menu;
+		base::flat_set<base::weak_ptr<Data::Thread>> sentForEntries;
+	};
+	const auto state = std::make_shared<State>();
 	const auto showMenu = [=] {
 		const auto thread = base::make_weak(currentThread());
 		if (!thread) {
 			return;
 		}
-		*menu = base::make_unique_q<Ui::PopupMenu>(
+		state->menu = base::make_unique_q<Ui::PopupMenu>(
 			button,
 			st::popupMenuWithIcons);
-		// The action can't own the menu that owns it: the last reference
-		// would go inside ~QWidget of the menu and delete it once again.
-		(*menu)->addAction(text, [=] {
+		state->menu->addAction(text, [=] {
 			const auto strong = thread.get();
-			if (!strong || !sentForEntries->emplace(thread).second) {
+			if (!strong || !state->sentForEntries.emplace(thread).second) {
 				return;
 			}
 			sendReadRequest(strong, [=] {
-				sentForEntries->remove(thread);
+				state->sentForEntries.remove(thread);
 			});
 		}, &st::menuIconMarkRead);
-		(*menu)->popup(QCursor::pos());
+		state->menu->popup(QCursor::pos());
 	};
 
 	base::install_event_filter(button, [=](not_null<QEvent*> e) {

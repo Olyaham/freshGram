@@ -6,8 +6,8 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/controls/history_view_compose_controls.h"
-
-#include "history/view/controls/history_view_bot_menu_button.h"
+#include "ayu/features/plugins/plugins_ui.h"
+#include "ayu/features/plugins/plugins_service.h"
 
 #include "base/call_delayed.h"
 #include "base/event_filter.h"
@@ -44,8 +44,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/notify/data_notify_settings.h"
 #include "data/data_birthday.h"
 #include "data/data_changes.h"
-#include "data/data_compose_stash.h"
 #include "data/data_drafts.h"
+#include "ayu/features/compose_stash/compose_stash.h"
 #include "data/data_group_call.h"
 #include "data/data_messages.h"
 #include "data/data_message_reactions.h"
@@ -67,7 +67,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/stickers/data_custom_emoji.h"
 #include "data/data_web_page.h"
 #include "storage/storage_account.h"
-#include "api/api_forward_reply.h"
 #include "api/api_global_privacy.h"
 #include "apiwrap.h"
 #include "api/api_chat_participants.h"
@@ -85,9 +84,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/controls/history_view_characters_limit.h"
 #include "history/view/controls/history_view_compose_ai_button.h"
 #include "history/view/controls/history_view_compose_ai_tooltip.h"
-#include "history/view/controls/history_view_bot_menu_hold.h"
 #include "history/view/controls/history_view_compose_media_edit_manager.h"
-#include "history/view/controls/history_view_compose_stash_hint.h"
+#include "ayu/features/compose_stash/compose_stash_hint.h"
 #include "history/view/controls/history_view_forward_panel.h"
 #include "history/view/controls/history_view_rich_draft_preview.h"
 #include "history/view/controls/history_view_draft_options.h"
@@ -110,6 +108,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/session/send_as_peers.h"
 #include "media/audio/media_audio_capture.h"
 #include "media/audio/media_audio.h"
+#include "menu/menu_checked_action.h"
 #include "mtproto/mtproto_config.h"
 #include "menu/menu_send.h"
 #include "settings/sections/settings_premium.h"
@@ -121,6 +120,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/ui_utility.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/dropdown_menu.h"
+#include "ui/widgets/popup_menu.h"
 #include "ui/text/format_values.h"
 #include "ui/controls/compose_ai_button_factory.h"
 #include "ui/controls/emoji_button.h"
@@ -132,23 +132,31 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/reaction_fly_animation.h"
 #include "webrtc/webrtc_environment.h"
 #include "window/window_adaptive.h"
-#include "window/window_columns.h"
 #include "window/window_peer_menu.h"
 #include "window/window_session_controller.h"
+#include "window/window_columns.h"
 #include "mainwindow.h"
 #include "styles/style_calls.h"
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
+#include "styles/style_ayu_styles.h"
 #include "styles/style_credits.h"
 #include "styles/style_iv.h"
 #include "styles/style_layers.h"
+#include "styles/style_menu_icons.h"
+
+#include "data/data_ai_compose_tones.h"
+#include "ayu/ayu_settings.h"
+#include "ayu/features/translator/compose_translate.h"
+#include "history/history_item_components.h"
+
 
 namespace HistoryView {
 namespace {
 
 constexpr auto kSaveDraftTimeout = crl::time(1000);
 constexpr auto kSaveDraftAnywayTimeout = 5 * crl::time(1000);
-constexpr auto kSaveCloudDraftIdleTimeout = 14 * crl::time(1000);
+constexpr auto kSaveCloudDraftIdleTimeout = 12 * crl::time(1000);
 constexpr auto kDisplayEditTimeWarningMs = 300 * 1000;
 constexpr auto kFullDayInMs = 86400 * 1000;
 constexpr auto kMouseEvents = {
@@ -187,6 +195,25 @@ using SendActionUpdate = ComposeControls::SendActionUpdate;
 using SetHistoryArgs = ComposeControls::SetHistoryArgs;
 using VoiceRecordBar = Controls::VoiceRecordBar;
 using ForwardPanel = Controls::ForwardPanel;
+
+#define SWITCH_BUTTON(button, show_v) \
+	if (show_v) { \
+		(button)->show(); \
+	} else { \
+		(button)->hide(); \
+	}
+
+[[nodiscard]] QString FirstEmoji(const QString &s) {
+	const auto begin = s.data();
+	const auto end = begin + s.size();
+	for (auto ch = begin; ch != end; ch++) {
+		auto length = 0;
+		if (const auto e = Ui::Emoji::Find(ch, end, &length)) {
+			return e->text();
+		}
+	}
+	return QString();
+}
 
 } // namespace
 
@@ -407,7 +434,7 @@ void FieldHeader::init() {
 		} else if (isEditingMessage()) {
 			st::historyEditIcon.paint(p, position, width());
 		} else if (const auto reply = displayedReplyingToMessage(); reply.replying()) {
-			if (!HistoryView::Reply::ComposePreviewQuote(reply).empty()) {
+			if (!reply.quote.empty()) {
 				st::historyQuoteIcon.paint(p, position, width());
 			} else {
 				st::historyReplyIcon.paint(p, position, width());
@@ -446,6 +473,7 @@ void FieldHeader::init() {
 	_data->session().changes().messageUpdates(
 		Data::MessageUpdate::Flag::Edited
 		| Data::MessageUpdate::Flag::Destroyed
+		| Data::MessageUpdate::Flag::Deleted
 	) | rpl::filter([=](const Data::MessageUpdate &update) {
 		const auto fullId = update.item->fullId();
 		return (update.item == _shownMessage)
@@ -455,7 +483,11 @@ void FieldHeader::init() {
 		const auto fullId = update.item->fullId();
 		const auto realReply = _replyTo.current();
 		const auto externalReply = _replyToExternal.current();
-		if (update.flags & Data::MessageUpdate::Flag::Destroyed) {
+		if (update.flags & Data::MessageUpdate::Flag::Deleted) {
+			if (_editMsgId.current() == fullId) {
+				_editCancelled.fire({});
+			}
+		} else if (update.flags & Data::MessageUpdate::Flag::Destroyed) {
 			if (_editMsgId.current() == fullId) {
 				_editCancelled.fire({});
 			}
@@ -579,12 +611,11 @@ void FieldHeader::updateShownMessageText() {
 		.repaint = [=] { customEmojiRepaint(); },
 	});
 	const auto reply = displayedReplyingToMessage();
-	const auto &quote = HistoryView::Reply::ComposePreviewQuote(reply);
 	_shownMessageText.setMarkedText(
 		st::messageTextStyle,
-		((isEditingMessage() || quote.empty())
+		((isEditingMessage() || reply.quote.empty())
 			? _shownMessage->inReplyText()
-			: quote),
+			: reply.quote),
 		Ui::DialogTextOptions(),
 		context);
 }
@@ -1239,6 +1270,12 @@ ComposeControls::ComposeControls(
 , _discardRichDraft(Ui::CreateChild<Ui::IconButton>(
 	_wrap.get(),
 	st::historyDiscardRichDraftButton))
+, _translate(_features.richEditor
+	? Ui::CreateChild<Ui::IconButton>(
+		_wrap.get(),
+		st::historyTranslateButton)
+	: nullptr)
+, _translator(std::make_unique<Ayu::ComposeTranslator>())
 , _like(_features.likes
 	? Ui::CreateChild<Ui::IconButton>(_wrap.get(), _st.like)
 	: nullptr)
@@ -1440,16 +1477,6 @@ ComposeControls::ComposeControls(
 		}, _wrap->lifetime());
 	}
 	init();
-
-	session().data().botCommandsChanges(
-	) | rpl::filter([=](not_null<PeerData*> peer) {
-		return _history && (_history->peer == peer);
-	}) | rpl::on_next([=] {
-		if (refreshBotMenuButton()) {
-			updateControlsVisibility();
-			updateControlsGeometry(_wrap->size());
-		}
-	}, _sessionLifetime);
 }
 
 rpl::producer<> ComposeControls::showScheduledRequests() const {
@@ -1485,6 +1512,7 @@ void ComposeControls::updateTopicRootId(MsgId topicRootId) {
 	updateFieldVisibility();
 	updateSendButtonType();
 	updateFieldPlaceholder();
+	refreshPluginsToggle();
 }
 
 void ComposeControls::updateShortcutId(BusinessShortcutId shortcutId) {
@@ -1516,6 +1544,7 @@ void ComposeControls::setHistory(SetHistoryArgs &&args) {
 	if (_history == history) {
 		return;
 	}
+	_translator->cancel();
 	untrackThreadFieldVisibility();
 	unregisterDraftSources();
 	_history = history;
@@ -1536,6 +1565,7 @@ void ComposeControls::setHistory(SetHistoryArgs &&args) {
 	updateLikeShown();
 	updateMessagesTTLShown();
 	refreshSendGiftToggle();
+	refreshPluginsToggle();
 	updateControlsGeometry(_wrap->size());
 	updateControlsVisibility();
 	updateFieldPlaceholder();
@@ -2197,7 +2227,10 @@ rpl::producer<Api::SendOptions> ComposeControls::scrollToMaxRequests() const {
 rpl::producer<Api::SendOptions> ComposeControls::sendRequests() const {
 	return sendContentRequests(
 		SendRequestType::Text
-	) | rpl::filter([=] {
+	) | rpl::filter([=](const Api::SendOptions &options) {
+		return !const_cast<ComposeControls*>(this)->autoTranslateBeforeSend(
+			options);
+	}) | rpl::filter([=] {
 		if (!_chosenStarsCount) {
 			return true;
 		}
@@ -2214,10 +2247,6 @@ rpl::producer<Api::SendOptions> ComposeControls::sendRequests() const {
 		const_cast<ComposeControls*>(this)->editStarsFrom(required);
 		return false;
 	});
-}
-
-rpl::producer<> ComposeControls::replyToForwardRequests() const {
-	return _replyToForwardRequests.events();
 }
 
 rpl::producer<VoiceToSend> ComposeControls::sendVoiceRequests() const {
@@ -2240,23 +2269,8 @@ rpl::producer<MessageToEdit> ComposeControls::editRequests() const {
 }
 
 rpl::producer<std::optional<bool>> ComposeControls::attachRequests() const {
-	const auto hideDuration = _st.attach.ripple.hideDuration;
 	return rpl::merge(
-		_attachToggle->clicks() | rpl::filter([=] {
-			const auto menu = _attachBotsMenu.get();
-			if (!menu) {
-				return true;
-			}
-			const auto show = menu->isHidden();
-			base::call_delayed(hideDuration, menu, [=] {
-				if (show) {
-					menu->showAnimated();
-				} else {
-					menu->hideAnimated();
-				}
-			});
-			return !show;
-		}) | rpl::map_to(std::optional<bool>()),
+		_attachToggle->clicks() | rpl::map_to(std::optional<bool>()),
 		_attachRequests.events()
 	) | rpl::filter([=] {
 		if (isEditingMessage()) {
@@ -2317,9 +2331,7 @@ void ComposeControls::offerRichPaste(not_null<const QMimeData*> data) {
 	crl::on_main(_wrap.get(), [=] {
 		const auto now = _field->getTextWithTags();
 		const auto parent = _pasteToastParent.data();
-		if ((now == was)
-			|| !parent
-			|| !_richPasteOfferThrottle.take()) {
+		if ((now == was) || !parent) {
 			return;
 		}
 		ChatHelpers::ShowRichPasteToast({
@@ -2426,12 +2438,6 @@ void ComposeControls::showStarted() {
 	if (_autocomplete) {
 		_autocomplete->hideFast();
 	}
-	if (_aiTooltipManager) {
-		_aiTooltipManager->hideFast();
-	}
-	if (_sendAsFileTooltipManager) {
-		_sendAsFileTooltipManager->hideFast();
-	}
 	_wrap->hide();
 	if (_writeRestricted) {
 		_writeRestricted->hide();
@@ -2460,10 +2466,10 @@ void ComposeControls::showFinished() {
 	_expand->raise();
 	_discardRichDraft->raise();
 	if (_aiTooltipManager) {
-		_aiTooltipManager->showFinished();
+		_aiTooltipManager->raise();
 	}
 	if (_sendAsFileTooltipManager) {
-		_sendAsFileTooltipManager->showFinished();
+		_sendAsFileTooltipManager->raise();
 	}
 	_voiceRecordBar->orderControls();
 }
@@ -2483,12 +2489,6 @@ void ComposeControls::raisePanels() {
 	}
 	if (_emojiSuggestions) {
 		_emojiSuggestions->raise();
-	}
-	if (_aiTooltipManager) {
-		_aiTooltipManager->raise();
-	}
-	if (_sendAsFileTooltipManager) {
-		_sendAsFileTooltipManager->raise();
 	}
 }
 
@@ -2859,11 +2859,49 @@ void ComposeControls::show() {
 	}
 }
 
+void ComposeControls::refreshPluginsToggle() {
+	const auto has = _history
+		&& _regularWindow
+		&& (_mode == Mode::Normal)
+		&& FreshPlugins::HasComposerItems(&_history->session(), _history->peer);
+	auto changed = false;
+	if (has && !_pluginsToggle) {
+		_pluginsToggle = base::make_unique_q<FreshPlugins::ComposerButtons>(
+			_wrap.get(),
+			_regularWindow);
+		_pluginsToggle->setReply([=] {
+			const auto reply = replyingToMessage();
+			return (_history && reply.messageId.peer == _history->peer->id)
+				? reply.messageId.msg
+				: MsgId();
+		}, [=] {
+			cancelReplyMessage();
+		});
+		_pluginsToggle->show();
+		orderControls();
+		changed = true;
+	} else if (!has && _pluginsToggle) {
+		_pluginsToggle = nullptr;
+		changed = true;
+	}
+	if (_pluginsToggle && _pluginsToggle->refresh(_history->peer, _topicRootId)) {
+		changed = true;
+	}
+	if (!changed) {
+		return;
+	}
+	updateControlsVisibility();
+	updateControlsGeometry(_wrap->size());
+}
+
 void ComposeControls::init() {
-	if (session().settings().shouldShowStashHint()) {
+	FreshPlugins::ListChanges(
+	) | rpl::on_next([=] {
+		refreshPluginsToggle();
+	}, _wrap->lifetime());
+	if (Controls::StashHintManager::ShouldShow()) {
 		_stashHintManager = std::make_unique<Controls::StashHintManager>(
 			Controls::StashHintDescriptor{
-				.session = _session,
 				.toastParent = [=]() -> QWidget* {
 					return _pasteToastParent.data();
 				},
@@ -2883,6 +2921,7 @@ void ComposeControls::init() {
 	initSendAsFileButton();
 	initExpandButton();
 	initDiscardRichDraftButton();
+	initTranslateButton();
 	initWriteRestriction();
 	initVoiceRecordBar();
 	initKeyHandler();
@@ -3082,6 +3121,41 @@ void ComposeControls::init() {
 		updateAttachBotsMenu();
 	}, _wrap->lifetime());
 
+	rpl::merge(
+		AyuSettings::getInstance().showAttachButtonInMessageFieldChanges() | rpl::to_empty,
+		AyuSettings::getInstance().showCommandsButtonInMessageFieldChanges() | rpl::to_empty,
+		AyuSettings::getInstance().showEmojiButtonInMessageFieldChanges() | rpl::to_empty,
+		AyuSettings::getInstance().showMicrophoneButtonInMessageFieldChanges() | rpl::to_empty,
+		AyuSettings::getInstance().showAutoDeleteButtonInMessageFieldChanges() | rpl::to_empty,
+		session().data().aiComposeTones().updated() | rpl::to_empty,
+		AyuSettings::getInstance().showAiEditorButtonInMessageFieldChanges() | rpl::to_empty,
+		AyuSettings::getInstance().showTranslateButtonInMessageFieldChanges() | rpl::to_empty,
+		AyuSettings::getInstance().showAttachPopupChanges() | rpl::to_empty,
+		AyuSettings::getInstance().showEmojiPopupChanges() | rpl::to_empty,
+		AyuSettings::getInstance().channelBottomButtonChanges() | rpl::to_empty,
+		AyuSettings::getInstance().materialBubblesChanges() | rpl::to_empty
+	) | rpl::on_next([=] {
+		updateSendButtonType();
+		updateControlsVisibility();
+		updateControlsGeometry(_wrap->size());
+		orderControls();
+	}, _wrap->lifetime());
+
+	AyuSettings::getInstance().translationProviderChanges(
+	) | rpl::on_next([=](TranslationProvider) {
+		if (_history) {
+			for (const auto &block : _history->blocks) {
+				for (const auto &view : block->messages) {
+					const auto item = view->data();
+					if (item->Has<HistoryMessageTranslation>()) {
+						item->removeTranslationBit();
+						_history->owner().requestItemTextRefresh(item);
+					}
+				}
+			}
+		}
+	}, _wrap->lifetime());
+
 	orderControls();
 }
 
@@ -3091,6 +3165,11 @@ void ComposeControls::orderControls() {
 }
 
 bool ComposeControls::showRecordButton() const {
+	const auto &settings = AyuSettings::getInstance();
+	if (!settings.showMicrophoneButtonInMessageField()) {
+		return false;
+	}
+
 	return _features.recordMediaMessage
 		&& (_recordAvailability != Webrtc::RecordAvailability::None)
 		&& !_voiceRecordBar->isListenState()
@@ -3147,11 +3226,7 @@ void ComposeControls::initKeyHandler() {
 			(keyEvent->modifiers()
 				& ~(Qt::KeypadModifier | Qt::GroupSwitchModifier)));
 		if (key == Qt::Key_O && isCtrl) {
-			if (isEditingMessage() && _replaceMedia) {
-				startMediaReplace();
-			} else {
-				_attachRequests.fire({});
-			}
+			_attachRequests.fire({});
 			return;
 		}
 		if (key == Qt::Key_Up && !hasModifiers) {
@@ -3517,12 +3592,14 @@ void ComposeControls::fieldChanged() {
 	const auto silentVisible = _silent && !_silent->isHidden();
 	const auto scheduledVisible = _scheduled && !_scheduled->isHidden();
 	const auto ttlVisible = _ttlInfo && _ttlInfo->isVisible();
+	_translator->cancel();
+	_translator->textChanged(_field->getLastText());
 	updateSendButtonType();
 	_hasSendText = _field->isVisible() && HasSendText(_field);
-	_fieldCharsCountManager.setCount(Ui::ComputeFieldCharacterCount(_field));
 	const auto commandShown = updateBotCommandShown();
 	const auto menuRefreshed = refreshBotMenuButton();
 	const auto likeShown = updateLikeShown();
+	_fieldCharsCountManager.setCount(Ui::ComputeFieldCharacterCount(_field));
 	// Must repeat the rule from updateControlsVisibility().
 	const auto hideExtra = hideExtraButtons()
 		|| isEditingMessage()
@@ -4089,10 +4166,13 @@ void ComposeControls::initTabbedSelector() {
 						}
 						return;
 					}
+					const auto effectiveFrom = options.scheduled
+						? Ui::MessageSendingAnimationFrom()
+						: from;
 					_fileChosen.fire({
 						.document = document,
 						.options = options,
-						.messageSendingFrom = from,
+						.messageSendingFrom = effectiveFrom,
 						.caption = std::move(caption),
 					});
 				}));
@@ -4175,7 +4255,9 @@ void ComposeControls::setupSendMenu(
 		Fn<void(Api::SendOptions)> send) {
 	using namespace SendMenu;
 	const auto sendAction = [=](Action action, Details details) {
-		if (action.type == ActionType::ChangePrice) {
+		if (action.type == ActionType::AiCompose) {
+			showAiComposeBox();
+		} else if (action.type == ActionType::ChangePrice) {
 			_chosenStarsCount = details.price.value_or(0);
 			updateSendButtonType();
 		} else if (action.type == ActionType::CaptionUp
@@ -4185,8 +4267,6 @@ void ComposeControls::setupSendMenu(
 			|| action.type == ActionType::EditCover
 			|| action.type == ActionType::RemoveCover) {
 			_header->mediaEditManagerApply(action);
-		} else if (action.type == ActionType::ReplyToForward) {
-			_replyToForwardRequests.fire({});
 		} else {
 			if (action.type != ActionType::Send
 				&& _showScheduleSendError
@@ -4199,12 +4279,7 @@ void ComposeControls::setupSendMenu(
 	SendMenu::SetupMenuAndShortcuts(
 		button,
 		_show,
-		[=] {
-			auto result = sendButtonMenuDetails();
-			result.replyToForward = (button == _send.get())
-				&& canReplyToForward();
-			return result;
-		},
+		[=] { return sendButtonMenuDetails(); },
 		sendAction,
 		&_st.tabbed.menu,
 		&_st.tabbed.icons);
@@ -4504,7 +4579,7 @@ void ComposeControls::initVoiceRecordBar() {
 		updateAiButtonVisibility();
 		updateSendAsFileVisibility();
 		updateExpandButtonVisibility();
-	}, _recordingStateLifetime);
+	}, _wrap->lifetime());
 
 	_voiceRecordBar->setStartRecordingFilter([=] {
 		const auto error = [&]() -> Data::SendError {
@@ -4591,8 +4666,7 @@ void ComposeControls::initVoiceRecordBar() {
 		return Ui::AppInFocus();
 	}) | rpl::on_next([=](not_null<Shortcuts::Request*> request) {
 		using Command = Shortcuts::Command;
-		if (_history
-			&& showRecordButton()
+		if (showRecordButton()
 			&& Data::CanSendAnything(_history->peer, !_topicRootId)) {
 			const auto isVoice = request->check(Command::RecordVoice, 1);
 			const auto isRound = !isVoice
@@ -4605,10 +4679,9 @@ void ComposeControls::initVoiceRecordBar() {
 				return false;
 			});
 		}
-		_history
-			&& _field
+		_field
 			&& _field->isVisible()
-			&& Data::CanSendTexts(_history->peer, !_topicRootId)
+			&& Data::CanSendTexts(_history->peer)
 			&& request->check(Command::ComposeAiApplyInPlace, 1)
 			&& request->handle([=] {
 				triggerAiApplyInPlace();
@@ -4621,15 +4694,11 @@ void ComposeControls::initVoiceRecordBar() {
 				return true;
 			});
 		_preview
-			&& (_previewShown
-				|| _preview->draft().removed
-				|| _preview->disabled())
+			&& (_previewShown || _preview->draft().removed)
 			&& request->check(Command::ToggleWebPagePreview, 1)
 			&& request->handle([=] {
 				if (_previewShown) {
 					_preview->apply({ .removed = true });
-				} else if (_preview->disabled()) {
-					_preview->setDisabled(false);
 				} else {
 					_preview->apply({}, true);
 				}
@@ -4651,7 +4720,7 @@ void ComposeControls::initAiButton() {
 	});
 
 	_aiTooltipManager = std::make_unique<Controls::AiTooltipManager>(
-		_parent,
+		_wrap.get(),
 		_aiButton,
 		tr::lng_ai_compose_tooltip(tr::rich),
 		"ai_compose_tooltip_hidden"_cs,
@@ -4673,11 +4742,94 @@ void ComposeControls::initSendAsFileButton() {
 	});
 
 	_sendAsFileTooltipManager = std::make_unique<Controls::AiTooltipManager>(
-		_parent,
+		_wrap.get(),
 		_sendAsFile,
 		tr::lng_send_as_file_tooltip(tr::rich),
 		"send_as_file_tooltip_hidden"_cs,
 		[=] { return _wrap->width(); });
+}
+
+void ComposeControls::initTranslateButton() {
+	if (!_translate) {
+		return;
+	}
+	_translate->hide();
+	_translate->setAccessibleName(
+		tr::fresh_MessageFieldElementTranslate(tr::now));
+	_translate->setAcceptBoth(true);
+	_translate->clicks(
+	) | rpl::on_next([=](Qt::MouseButton button) {
+		if (button == Qt::RightButton) {
+			if (_regularWindow) {
+				Ayu::OpenTranslateSettings(_regularWindow);
+			}
+		} else {
+			translateField();
+		}
+	}, _translate->lifetime());
+	AyuSettings::getInstance().autoTranslateOutgoingValue(
+	) | rpl::on_next([=] {
+		updateTranslateActive();
+	}, _translate->lifetime());
+}
+
+void ComposeControls::translateField(bool silent, Fn<void()> done) {
+	if (!_history || _translator->busy()) {
+		return;
+	}
+	const auto history = _history;
+	const auto original = prepareTextForEditMsg();
+	_translator->start(_show, history->peer, original, crl::guard(_wrap.get(), [=](
+			std::optional<TextWithEntities> result) {
+		if (!result
+			|| _history != history
+			|| prepareTextForEditMsg() != original) {
+			return;
+		}
+		setFieldText({
+			result->text,
+			TextUtilities::ConvertEntitiesToTextTags(result->entities),
+		}, TextUpdateEvent::SaveDraft, Ui::InputField::HistoryAction::NewEntry);
+		_translator->remember(_field->getLastText());
+		if (done) {
+			done();
+		}
+	}), silent);
+}
+
+bool ComposeControls::autoTranslateBeforeSend(Api::SendOptions options) {
+	const auto &settings = AyuSettings::getInstance();
+	if (!_translate
+		|| !settings.autoTranslateOutgoing()
+		|| !settings.showTranslateButtonInMessageField()
+		|| !_history
+		|| isEditingMessage()
+		|| _voiceRecordBar->isListenState()
+		|| shouldShowRichDraftPreview()
+		|| session().supportMode()
+		|| !hasVisibleSendText()) {
+		return false;
+	}
+	if (_translator->isRemembered(_field->getLastText())
+		|| !Ayu::WorthTranslating(prepareTextForEditMsg())) {
+		return false;
+	}
+	if (!_translator->busy()) {
+		translateField(true, crl::guard(_wrap.get(), [=] {
+			_sendCustomRequests.fire_copy(options);
+		}));
+	}
+	return true;
+}
+
+void ComposeControls::updateTranslateActive() {
+	if (!_translate) {
+		return;
+	}
+	const auto active = AyuSettings::getInstance().autoTranslateOutgoing();
+	_translate->setIconOverride(
+		active ? &st::historyTranslateIconOn : nullptr,
+		active ? &st::historyTranslateIconOn : nullptr);
 }
 
 void ComposeControls::initDiscardRichDraftButton() {
@@ -4992,17 +5144,6 @@ SendMenu::Details ComposeControls::sendButtonMenuDetails() const {
 	return result;
 }
 
-bool ComposeControls::canReplyToForward() const {
-	return _replyToForwardRequests.has_consumers()
-		&& _history
-		&& !shownRichMessage()
-		&& !showStopButton()
-		&& !_voiceRecordBar->isListenState()
-		&& !_history->peer->slowmodeApplied()
-		&& (computeSendButtonType() == Ui::SendButton::Type::Send)
-		&& Api::CanReplyToForward(forwardItems());
-}
-
 void ComposeControls::updateSendButtonType() {
 	using Type = Ui::SendButton::Type;
 	const auto type = showStopButton()
@@ -5053,7 +5194,7 @@ void ComposeControls::updateSendButtonType() {
 		return perMessage * messages;
 	}();
 	_send->setState({
-		.type = (delay > 0) ? Type::Slowmode : type,
+		.type = type,
 		.fillBgOverride = (_chosenStarsCount.value_or(0)
 			? Ui::ColorFromSerialized(StarsColoringForCount(
 				appConfig.groupCallColorings(),
@@ -5086,29 +5227,34 @@ void ComposeControls::updateControlsGeometry(QSize size) {
 	// (_commentsShown) (_attachToggle|_replaceMedia) (_sendAs) -- _inlineResults ------ _tabbedPanel -- _fieldBarCancel (_starsReaction)
 	// (_attachDocument|_attachPhoto) _field (_ttlInfo) (_scheduled) (_silent|_botCommandStart) _tabbedSelectorToggle _send
 
+	const auto &settings = AyuSettings::getInstance();
+
 	const auto oldComposeHeight = composeFieldHeight();
 	const auto commentsShown = _commentsShown
 		&& !_commentsShown->isHidden();
 	const auto giftToUser = _giftToUser
 		&& !_giftToUser->isHidden();
+	const auto translateShown = _translate && !_translate->isHidden();
 	const auto fieldWidth = size.width()
 		- (commentsShown
 			? (_commentsShown->width() + _st.commentsSkip)
 			: 0)
-		- ((_attachToggle || _sendAs) ? _st.padding.left() : _st.fieldLeft)
+		- (((_attachToggle && settings.showAttachButtonInMessageField()) || _sendAs) ? _st.padding.left() : _st.fieldLeft)
 		- (_botMenu
 			? (st::historyBotMenuSkip + _botMenu->width())
 			: 0)
-		- (_attachToggle ? _attachToggle->width() : 0)
+		- (_attachToggle && settings.showAttachButtonInMessageField() ? _attachToggle->width() : 0)
 		- (_sendAs ? _sendAs->width() : 0)
 		- _st.padding.right()
 		- _send->width()
 		- (_editStars ? _editStars->width() : 0)
-		- (_tabbedSelectorToggle->isHidden()
-			? 0
-			: _tabbedSelectorToggle->width())
+		- ((settings.showEmojiButtonInMessageField()
+			&& !_tabbedSelectorToggle->isHidden())
+			? _tabbedSelectorToggle->width()
+			: 0)
 		- (_likeShown ? _like->width() : 0)
-		- (_botCommandShown ? _botCommandStart->width() : 0)
+		- (_botCommandShown && settings.showCommandsButtonInMessageField() ? _botCommandStart->width() : 0)
+		- (translateShown ? _translate->width() : 0)
 		- ((_silent && !_silent->isHidden()) ? _silent->width() : 0)
 		- ((_toggleSuggestPost && !_toggleSuggestPost->isHidden())
 			? _toggleSuggestPost->width()
@@ -5117,9 +5263,16 @@ void ComposeControls::updateControlsGeometry(QSize size) {
 		- ((_scheduled && !_scheduled->isHidden())
 			? _scheduled->width()
 			: 0)
+		- ((_pluginsToggle && !_pluginsToggle->isHidden())
+			? _pluginsToggle->width()
+			: 0)
 		- (_botKeyboardShow ? _botKeyboardShow->width() : 0)
 		- (_botKeyboardHide ? _botKeyboardHide->width() : 0)
-		- ((_ttlInfo && _ttlInfo->isVisible()) ? _ttlInfo->width() : 0)
+		- ((_ttlInfo
+			&& _ttlInfo->isVisible()
+			&& settings.showAutoDeleteButtonInMessageField())
+			? _ttlInfo->width()
+			: 0)
 		- (_starsReaction
 			? (_st.starsSkip + _starsReaction->width())
 			: 0);
@@ -5155,7 +5308,7 @@ void ComposeControls::updateControlsGeometry(QSize size) {
 	if (_replaceMedia) {
 		_replaceMedia->moveToLeft(left, buttonsTop);
 	}
-	if (_attachToggle) {
+	if (_attachToggle && settings.showAttachButtonInMessageField()) {
 		_attachToggle->moveToLeft(left, buttonsTop);
 		left += _attachToggle->width();
 	}
@@ -5191,9 +5344,11 @@ void ComposeControls::updateControlsGeometry(QSize size) {
 		_editStars->moveToRight(right, buttonsTop);
 		right += _editStars->width();
 	}
-	_tabbedSelectorToggle->moveToRight(right, buttonsTop);
-	if (!_tabbedSelectorToggle->isHidden()) {
-		right += _tabbedSelectorToggle->width();
+	if (settings.showEmojiButtonInMessageField()) {
+		_tabbedSelectorToggle->moveToRight(right, buttonsTop);
+		if (!_tabbedSelectorToggle->isHidden()) {
+			right += _tabbedSelectorToggle->width();
+		}
 	}
 	if (_like) {
 		using Type = Controls::WriteRestrictionType;
@@ -5208,9 +5363,13 @@ void ComposeControls::updateControlsGeometry(QSize size) {
 	}
 	if (_botCommandStart) {
 		_botCommandStart->moveToRight(right, buttonsTop);
-		if (_botCommandShown) {
+		if (_botCommandShown && settings.showCommandsButtonInMessageField()) {
 			right += _botCommandStart->width();
 		}
+	}
+	if (translateShown) {
+		_translate->moveToRight(right, buttonsTop);
+		right += _translate->width();
 	}
 	if (_silent) {
 		_silent->moveToRight(right, buttonsTop);
@@ -5242,7 +5401,13 @@ void ComposeControls::updateControlsGeometry(QSize size) {
 			right += _scheduled->width();
 		}
 	}
-	if (_ttlInfo) {
+	if (_pluginsToggle) {
+		_pluginsToggle->moveToRight(right, buttonsTop);
+		if (!_pluginsToggle->isHidden()) {
+			right += _pluginsToggle->width();
+		}
+	}
+	if (_ttlInfo && settings.showAutoDeleteButtonInMessageField()) {
 		_ttlInfo->move(size.width() - right - _ttlInfo->width(), buttonsTop);
 	}
 	updateAiButtonGeometry();
@@ -5257,15 +5422,21 @@ void ComposeControls::updateControlsGeometry(QSize size) {
 }
 
 void ComposeControls::updateControlsVisibility() {
+	const auto &settings = AyuSettings::getInstance();
+
 	const auto hide = hideExtraButtons()
 		|| isEditingMessage()
 		|| textExceedsMaxSize();
 	const auto showGiftToUser = (_mode == Mode::Normal) && !hide;
 	if (_botCommandStart) {
-		_botCommandStart->setVisible(_botCommandShown);
+		SWITCH_BUTTON(_botCommandStart, _botCommandShown && settings.showCommandsButtonInMessageField());
 	}
 	if (_silent) {
 		_silent->setVisible(!hide);
+	}
+	if (_translate) {
+		_translate->setVisible(
+			_history && settings.showTranslateButtonInMessageField());
 	}
 	if (_like) {
 		_like->setVisible(_likeShown);
@@ -5274,7 +5445,8 @@ void ComposeControls::updateControlsVisibility() {
 		_editStars->show();
 	}
 	if (_ttlInfo) {
-		_ttlInfo->setVisible(!hide);
+		_ttlInfo->setVisible(
+			!hide && settings.showAutoDeleteButtonInMessageField());
 	}
 	if (_sendAs) {
 		_sendAs->show();
@@ -5286,10 +5458,14 @@ void ComposeControls::updateControlsVisibility() {
 		_botMenu->show();
 	}
 	if (_attachToggle) {
-		_attachToggle->setVisible(!_replaceMedia);
+		SWITCH_BUTTON(_attachToggle, settings.showAttachButtonInMessageField() && !_replaceMedia);
 	}
 	if (_scheduled) {
 		_scheduled->setVisible(!hide);
+	}
+	if (_pluginsToggle) {
+		_pluginsToggle->setVisible(
+			!isEditingMessage() && !shouldShowRichDraftPreview());
 	}
 	if (_giftToUser) {
 		_giftToUser->setVisible(showGiftToUser);
@@ -5303,6 +5479,7 @@ void ComposeControls::updateControlsVisibility() {
 	if (_starsReaction) {
 		_starsReaction->show();
 	}
+	SWITCH_BUTTON(_tabbedSelectorToggle, settings.showEmojiButtonInMessageField() && !_botKeyboardHide);
 	updateAiButtonVisibility();
 	updateSendAsFileVisibility();
 	updateExpandButtonVisibility();
@@ -5351,7 +5528,9 @@ bool ComposeControls::canShowRichEditor() const {
 }
 
 void ComposeControls::updateExpandButtonVisibility() {
-	const auto hidden = !canShowRichEditor() || !hasEnoughLinesForExpand();
+	const auto hidden = !AyuSettings::getInstance().showAiEditorButtonInMessageField()
+		|| !canShowRichEditor()
+		|| !hasEnoughLinesForExpand();
 	if (_expand->isHidden() != hidden) {
 		_expand->setVisible(!hidden);
 	}
@@ -5582,29 +5761,23 @@ bool ComposeControls::refreshBotMenuButton() {
 	constexpr auto kSmallMenuAfter = 10;
 	const auto user = _history ? _history->peer->asUser() : nullptr;
 	const auto bot = (user && user->isBot()) ? user : nullptr;
-	if (!_regularWindow) {
-		const auto changed = (_botMenu != nullptr);
-		_botMenu = nullptr;
-		return changed;
-	}
-	auto buttonChanged = false;
-	if (!bot
+	if (!_regularWindow
+		|| !bot
 		|| (_mode != Mode::Normal)
 		|| (bot->botInfo->botMenuButtonUrl.isEmpty()
 			&& bot->botInfo->commands.empty())) {
-		buttonChanged = (_botMenu != nullptr);
-		_botMenu = nullptr;
-		_botMenuPeer = 0;
-	} else if (!_botMenu || _botMenuPeer != bot->id) {
-		buttonChanged = true;
+		const auto changed = (_botMenu != nullptr);
+		_botMenu.reset();
+		return changed;
+	}
+	const auto small = (fieldCharacterCount() > kSmallMenuAfter);
+	if (!_botMenu) {
 		_botMenu = std::make_unique<BotMenuButton>(
 			_wrap.get(),
 			bot->botInfo->botMenuButtonText,
-			fieldCharacterCount() > kSmallMenuAfter,
+			small,
 			[=] {
-				const auto user = _history
-					? _history->peer->asUser()
-					: nullptr;
+				const auto user = _history ? _history->peer->asUser() : nullptr;
 				const auto bot = (user && user->isBot()) ? user : nullptr;
 				if (bot && !bot->botInfo->botMenuButtonUrl.isEmpty()) {
 					session().attachWebView().open({
@@ -5618,32 +5791,18 @@ bool ComposeControls::refreshBotMenuButton() {
 				} else if (_autocomplete && !_autocomplete->isHidden()) {
 					_autocomplete->hideAnimated();
 				} else if (_autocomplete) {
-					_autocomplete->showFiltered(_history->peer, u"/"_q, true);
-				}
-			},
-			[=] { updateControlsGeometry(_wrap->size()); },
-			session().data().customEmojiManager().factory());
-		_botMenu->lifetime().make_state<Controls::BotMenuHoldTracker>(
-			_botMenu.get(),
-			Controls::kBotMenuHoldDuration,
-			[=] {
-				if (!_autocomplete) {
-					return;
-				} else if (_autocomplete->isHidden()) {
 					_autocomplete->showFiltered(
 						_history->peer,
 						u"/"_q,
 						true);
 				}
-				_autocomplete->startPressDragSelect();
-			});
-		_botMenuPeer = bot->id;
+			},
+			[=] { updateControlsGeometry(_wrap->size()); },
+			Ui::Text::CustomEmojiFactory());
 		orderControls();
+		return true;
 	}
-	const auto textSmall = fieldCharacterCount() > kSmallMenuAfter;
-	const auto textChanged = _botMenu
-		&& _botMenu->refresh(bot->botInfo->botMenuButtonText, textSmall);
-	return buttonChanged || textChanged;
+	return _botMenu->refresh(bot->botInfo->botMenuButtonText, small);
 }
 
 void ComposeControls::updateOuterGeometry(QRect rect) {
@@ -5656,12 +5815,6 @@ void ComposeControls::updateOuterGeometry(QRect rect) {
 	}
 	if (_attachBotsMenu) {
 		_attachBotsMenu->moveToLeft(0, bottom - _attachBotsMenu->height());
-	}
-	if (_aiTooltipManager) {
-		_aiTooltipManager->updateGeometry();
-	}
-	if (_sendAsFileTooltipManager) {
-		_sendAsFileTooltipManager->updateGeometry();
 	}
 }
 
@@ -5701,7 +5854,8 @@ void ComposeControls::refreshSendGiftToggle() {
 		&& !user->isBot()
 		&& ((disallowed & Type::SendHide)
 			|| (session().user()->disallowedGiftTypes() & Type::SendHide)
-			|| Data::IsBirthdayToday(user->birthday()))
+			|| (Data::IsBirthdayToday(user->birthday())
+				&& !AyuSettings::getInstance().hideBirthdayNotifications()))
 		&& ((disallowed & all) != all);
 	if (!_giftToUser && has) {
 		_giftToUser = base::make_unique_q<Ui::IconButton>(
@@ -5891,7 +6045,7 @@ void ComposeControls::toggleTabbedSelectorMode() {
 	if (_tabbedPanel) {
 		if (_regularWindow->canShowThirdSection()
 				&& !_regularWindow->adaptive().isOneColumn()) {
-			_regularWindow->columns().setTabbedSelectorSectionEnabled(true);
+			Core::App().settings().setTabbedSelectorSectionEnabled(true);
 			Core::App().saveSettingsDelayed();
 			const auto thread = _history->threadFor(
 				_topicRootId,
@@ -6021,22 +6175,18 @@ bool ComposeControls::updateReplaceMediaButton() {
 	const auto hideDuration = st::historyReplaceMedia.ripple.hideDuration;
 	_replaceMedia->setClickedCallback([=] {
 		base::call_delayed(hideDuration, _wrap.get(), [=] {
-			startMediaReplace();
+			const auto queryToEdit = _header->queryToEdit();
+			EditCaptionBox::StartMediaReplace(
+				_regularWindow,
+				_editingId,
+				_field->getTextWithTags(),
+				_header->suggestOptions(),
+				queryToEdit.spoilered,
+				queryToEdit.options.invertCaption,
+				crl::guard(_wrap.get(), [=] { cancelEditMessage(); }));
 		});
 	});
 	return true;
-}
-
-void ComposeControls::startMediaReplace() {
-	const auto queryToEdit = _header->queryToEdit();
-	EditCaptionBox::StartMediaReplace(
-		_regularWindow,
-		_editingId,
-		_field->getTextWithTags(),
-		_header->suggestOptions(),
-		queryToEdit.spoilered,
-		queryToEdit.options.invertCaption,
-		crl::guard(_wrap.get(), [=] { cancelEditMessage(); }));
 }
 
 void ComposeControls::cancelEditMessage() {
@@ -6438,7 +6588,7 @@ Ui::RpWidget *ComposeControls::likeAnimationTarget() const {
 }
 
 int ComposeControls::fieldCharacterCount() const {
-	return _fieldCharsCountManager.count();
+	return Ui::ComputeFieldCharacterCount(_field);
 }
 
 bool ComposeControls::preventsClose(Fn<void()> &&continueCallback) const {
@@ -6726,6 +6876,51 @@ rpl::producer<bool> SendDisabledBySlowmode(not_null<PeerData*> peer) {
 			channel->slowmodeAppliedValue(),
 			std::move(hasSendingMessage),
 			_1 && _2);
+}
+
+void ShowPhotoEditSpoilerMenu(
+		not_null<Ui::RpWidget*> parent,
+		not_null<HistoryItem*> item,
+		const std::optional<bool> &override,
+		Fn<void(bool)> callback) {
+	const auto media = item->media();
+	const auto hasPreview = media && media->hasReplyPreview();
+	const auto preview = hasPreview ? media->replyPreview() : nullptr;
+	if (!preview) {
+		return;
+	}
+	const auto spoilered = override
+		? (*override)
+		: (preview && media->hasSpoiler());
+	const auto menu = Ui::CreateChild<Ui::PopupMenu>(
+		parent,
+		st::popupMenuWithIcons);
+	Menu::AddCheckedAction(
+		menu,
+		tr::lng_context_spoiler_effect(tr::now),
+		[=] { callback(!spoilered); },
+		&st::menuIconSpoiler,
+		spoilered);
+	menu->popup(QCursor::pos());
+}
+
+Image *MediaPreviewWithOverriddenSpoiler(
+		not_null<HistoryItem*> item,
+		bool spoiler) {
+	if (const auto media = item->media()) {
+		if (const auto photo = media->photo()) {
+			return photo->getReplyPreview(
+				item->fullId(),
+				item->history()->peer,
+				spoiler);
+		} else if (const auto document = media->document()) {
+			return document->getReplyPreview(
+				item->fullId(),
+				item->history()->peer,
+				spoiler);
+		}
+	}
+	return nullptr;
 }
 
 } // namespace HistoryView

@@ -14,9 +14,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "history/history_item.h"
+#include "lang/lang_keys.h"
 #include "lang/translate_mtproto_provider.h"
 #include "lang/translate_url_provider.h"
 #include "platform/platform_translate_provider.h"
+
+#include "ayu/ayu_settings.h"
+#include "ayu/features/plugins/plugins_translate.h"
+#include "ayu/features/recognition/text_translation.h"
+#include "ayu/features/translator/ayu_translate_provider.h"
+#include "ayu/features/translator/local_translate_provider.h"
+
 
 namespace {
 
@@ -27,22 +35,112 @@ base::options::option<QString> OptionTranslateUrlTemplate({
 		" Supports %q text, %f source language and %t target language.",
 });
 
+[[nodiscard]] TranslationProvider ResolveTranslateProvider() {
+	const auto provider = AyuSettings::getInstance().translationProvider();
+	if ((provider == TranslationProvider::Native)
+		&& !Platform::IsTranslateProviderAvailable()) {
+		return TranslationProvider::Telegram;
+	}
+	if ((provider == TranslationProvider::Local)
+		&& !FreshRecognition::TextTranslationAvailable()) {
+		return TranslationProvider::Telegram;
+	}
+	if ((provider == TranslationProvider::Plugin)
+		&& !FreshPlugins::TranslatorAvailable(
+			AyuSettings::getInstance().translationPlugin())) {
+		return TranslationProvider::Telegram;
+	}
+	return provider;
+}
+
+[[nodiscard]] QString ProviderIdentity(
+		TranslationProvider provider,
+		const QString &urlTemplate) {
+	if (!urlTemplate.isEmpty() && urlTemplate.contains(u"%q"_q)) {
+		return u"url:"_q + urlTemplate;
+	} else if (provider == TranslationProvider::Plugin) {
+		return u"plugin:"_q + AyuSettings::getInstance().translationPlugin();
+	}
+	return u"provider:"_q + QString::number(int(provider));
+}
+
 } // namespace
 
 namespace Ui {
 
 std::unique_ptr<TranslateProvider> CreateTranslateProvider(
-		not_null<Main::Session*> session) {
+		not_null<Main::Session*> session,
+		const QString &requiredIdentity) {
 	const auto urlTemplate = OptionTranslateUrlTemplate.value();
+	const auto provider = ResolveTranslateProvider();
+	if (!requiredIdentity.isEmpty()
+		&& ProviderIdentity(provider, urlTemplate) != requiredIdentity) {
+		return nullptr;
+	}
 	if (!urlTemplate.isEmpty()
 		&& urlTemplate.contains(u"%q"_q)) {
 		return CreateUrlTranslateProvider(urlTemplate);
 	}
-	if (Core::App().settings().usePlatformTranslation()
-		&& Platform::IsTranslateProviderAvailable()) {
-		return Platform::CreateTranslateProvider();
+	switch (provider) {
+	case TranslationProvider::Google:
+	case TranslationProvider::Yandex:
+		return CreateAyuTranslateProvider(session, provider);
+	case TranslationProvider::Native:
+		if (auto native = Platform::CreateTranslateProvider()) {
+			return native;
+		}
+		if (!requiredIdentity.isEmpty()) {
+			return nullptr;
+		}
+		break;
+	case TranslationProvider::Local:
+		return Ayu::Translator::CreateLocalTranslateProvider();
+	case TranslationProvider::Plugin:
+		return FreshPlugins::CreatePluginTranslateProvider(
+			session,
+			AyuSettings::getInstance().translationPlugin());
+	case TranslationProvider::Telegram:
+		break;
 	}
 	return CreateMTProtoTranslateProvider(session);
+}
+
+QString TranslateProviderIdentity() {
+	return ProviderIdentity(
+		ResolveTranslateProvider(),
+		OptionTranslateUrlTemplate.value());
+}
+
+bool TranslateProviderIsLocal() {
+	const auto urlTemplate = OptionTranslateUrlTemplate.value();
+	return (urlTemplate.isEmpty() || !urlTemplate.contains(u"%q"_q))
+		&& (ResolveTranslateProvider() == TranslationProvider::Local);
+}
+
+QString TranslateProviderName() {
+	const auto urlTemplate = OptionTranslateUrlTemplate.value();
+	if (!urlTemplate.isEmpty() && urlTemplate.contains(u"%q"_q)) {
+		return tr::fresh_SecretTranslateCustomServer(tr::now);
+	}
+	switch (ResolveTranslateProvider()) {
+	case TranslationProvider::Google:
+		return u"Google"_q;
+	case TranslationProvider::Yandex:
+		return u"Yandex"_q;
+	case TranslationProvider::Native:
+		if (!Platform::IsTranslateProviderAvailable()) {
+			return u"Telegram"_q;
+		}
+		return tr::fresh_SecretTranslateSystem(tr::now);
+	case TranslationProvider::Local:
+		return tr::fresh_TranslateProviderLocal(tr::now);
+	case TranslationProvider::Plugin:
+		return FreshPlugins::TranslatorName(
+			AyuSettings::getInstance().translationPlugin());
+	case TranslationProvider::Telegram:
+		return u"Telegram"_q;
+	}
+	return u"Telegram"_q;
 }
 
 TranslateProviderRequest PrepareTranslateProviderRequest(

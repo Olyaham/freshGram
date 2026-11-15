@@ -105,6 +105,7 @@ void StandaloneLayerStack::showBox(
 		_entries.back().panel->hideForStacking();
 	}
 	auto panel = base::make_unique_q<SeparatePanel>(SeparatePanelArgs{
+		.anchorGeometry = _anchorGeometry,
 		.transientParent = _transientParent,
 	});
 	panel->setWindowFlag(Qt::WindowStaysOnTopHint, false);
@@ -179,12 +180,14 @@ void StandaloneLayerStack::hidePanel(
 }
 
 void StandaloneLayerStack::setAnchor(
+		std::optional<QRect> geometry,
 		std::optional<QSize> outerSize,
 		Platform::ForeignParent transientParent) {
+	_anchorGeometry = std::move(geometry);
 	_anchorOuterSize = std::move(outerSize);
 	_transientParent = std::move(transientParent);
 	for (const auto &entry : _entries) {
-		entry.panel->setAnchorData(_transientParent);
+		entry.panel->setAnchorData(_anchorGeometry, _transientParent);
 	}
 }
 
@@ -225,7 +228,9 @@ void StandaloneLayerStack::closeEntry(SeparatePanel *panel) {
 	hidePanel(std::move(entry.panel));
 	_boxClosed.fire({});
 	if (wasTop && !_entries.empty()) {
-		_entries.back().panel->setAnchorData(_transientParent);
+		_entries.back().panel->setAnchorData(
+			_anchorGeometry,
+			_transientParent);
 		_entries.back().panel->showAndActivate();
 	}
 }

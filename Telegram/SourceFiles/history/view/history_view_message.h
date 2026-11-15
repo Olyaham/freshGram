@@ -106,9 +106,6 @@ struct HistoryMessageRichPage
 	rpl::lifetime highlightReadyLifetime;
 	int paletteVersion = -1;
 	TimeId registeredFormattedDateUpdate = 0;
-	// Probing at the max width again would undo the final bubble layout.
-	mutable int textualWidth = 0;
-	mutable uint16 demandedTextWidth = 0;
 	bool hasUnsupportedBlocks = false;
 	mutable ClickHandlerPtr handler;
 	mutable std::optional<Iv::Markdown::MarkdownArticleHorizontalScrollHit> handlerHorizontalScrollHit;
@@ -120,8 +117,6 @@ struct HistoryMessageRichPage
 	mutable Iv::Markdown::MediaActivation handlerMediaActivation;
 	mutable Iv::Markdown::PreparedPlaceholderBlockId handlerPlaceholderId;
 	mutable QPoint handlerPlaceholderPoint;
-	mutable Iv::Markdown::PreparedPlaceholderBlockId pressedPlaceholderId;
-	mutable ClickHandlerPtr pressedPlaceholderHandler;
 	mutable Iv::Markdown::MarkdownArticleButtonRowHit handlerButtonRow;
 	mutable ClickHandlerPtr handlerButtonRowHandler;
 	mutable Iv::Markdown::MarkdownArticleButtonRowHit pressedButtonRow;
@@ -148,6 +143,7 @@ struct RightBadge : RuntimeComponent<RightBadge, Element> {
 	BadgeRole role = BadgeRole::User;
 	bool overridden = false;
 	bool special = false;
+	bool channel = false;
 	mutable std::unique_ptr<Ui::RippleAnimation> ripple;
 	mutable QPoint lastPoint;
 };
@@ -236,8 +232,6 @@ public:
 		const MessageSelection &selection) const override;
 	TextSelection selectionFromQuote(
 		const SelectedQuote &quote) const override;
-	HighlightYRange richQuoteHighlightYRange(
-		const Ui::ChatPaintRichQuote &quote) const override;
 	TextSelection adjustSelection(
 		TextSelection selection,
 		TextSelectType type) const override;
@@ -295,6 +289,7 @@ public:
 	[[nodiscard]] bool isSignedAuthorElided() const override;
 
 	void itemDataChanged() override;
+
 
 	void applyGroupAdminChanges(
 		const base::flat_set<UserId> &changes) override;
@@ -380,12 +375,6 @@ private:
 		Painter &p,
 		QRect &trect,
 		const PaintContext &context) const;
-	void paintFromNameVerification(
-		Painter &p,
-		DocumentId iconId,
-		QPoint position,
-		QColor color,
-		crl::time now) const;
 	void paintEphemeralBadge(
 		Painter &p,
 		QRect &trect,
@@ -459,9 +448,6 @@ private:
 
 	void updateMediaInBubbleState();
 	void updateRichPageInBubbleState();
-	[[nodiscard]] auto countRichPageBubbleEdges() const
-	-> Iv::Markdown::MarkdownArticleBubbleEdges;
-	[[nodiscard]] bool richPageInfoRow() const;
 	QRect countGeometry() const;
 	[[nodiscard]] Ui::BubbleRounding countMessageRounding() const;
 	[[nodiscard]] Ui::BubbleRounding countBubbleRounding(
@@ -543,8 +529,6 @@ private:
 	[[nodiscard]] int rightBadgeWidth() const;
 	void validateFromNameText(PeerData *from) const;
 	void ensureFromNameStatusLink(not_null<PeerData*> peer) const;
-	[[nodiscard]] EmojiStatusId fromNameStatusId(
-		not_null<PeerData*> from) const;
 
 	mutable std::unique_ptr<RightAction> _rightAction;
 	mutable ClickHandlerPtr _fastReplyLink;
@@ -556,7 +540,8 @@ private:
 	mutable std::unique_ptr<TranscribeButton> _summarize;
 
 	mutable Ui::Text::String _fromName;
-	mutable std::unique_ptr<Ui::Text::CustomEmoji> _fromNameVerification;
+	mutable ClickHandlerPtr _revealNameLink;
+	mutable bool _fromNameRevealed = false;
 	mutable std::unique_ptr<FromNameStatus> _fromNameStatus;
 	mutable std::unique_ptr<Ui::RoundCheckbox> _selectionRoundCheckbox;
 	mutable uint32 _fromNameVersion : 16 = 0;

@@ -15,24 +15,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_view_top_toast.h"
 #include "history/history.h"
 #include "chat_helpers/field_characters_count_manager.h"
-#include "chat_helpers/rich_paste_toast.h"
 #include "data/data_report.h"
 #include "window/section_widget.h"
 #include "window/window_session_controller.h"
-#include "history/view/controls/history_view_bot_menu_button.h"
-#include "ui/effects/message_sending_history.h"
 #include "ui/widgets/fields/input_field.h"
 #include "mtproto/sender.h"
-#include "tgw/tgw_scroll.h"
 
 enum class SendMediaType;
+class SendFilesBox;
 class MessageLinksParser;
 struct InlineBotQuery;
-class SendFilesBox;
 
 namespace MTP {
 class Error;
 } // namespace MTP
+
+namespace Ayu {
+class ComposeTranslator;
+} // namespace Ayu
 
 namespace Data {
 class ForumTopic;
@@ -69,6 +69,10 @@ class Autocomplete;
 struct Contact;
 } // namespace Support
 
+namespace FreshPlugins {
+class ComposerButtons;
+} // namespace FreshPlugins
+
 namespace Ui {
 class InnerDropdown;
 class DropdownMenu;
@@ -92,7 +96,6 @@ class ChooseThemeController;
 class ElasticScroll;
 struct ChatPaintHighlight;
 class ChatStyle;
-struct MessageSendingReveal;
 template <typename Widget>
 class SlideWrap;
 } // namespace Ui
@@ -140,16 +143,20 @@ class WebpageProcessor;
 class CharactersLimitLabel;
 class PhotoEditSpoilerManager;
 class ComposeAiButton;
+class StashHintManager;
+class StashManager;
 class ComposeTooltipManager;
 class RichDraftPreview;
-class StashManager;
-class StashHintManager;
 using AiTooltipManager = ComposeTooltipManager;
 struct VoiceToSend;
 } // namespace HistoryView::Controls
 
 class BotKeyboard;
 class HistoryInner;
+
+namespace Tgw {
+class ListScroll;
+} // namespace Tgw
 
 class HistoryWidget final
 	: public Window::AbstractSectionWidget
@@ -199,7 +206,6 @@ public:
 	void delayedShowAt(MsgId showAtMsgId, const Window::SectionShow &params);
 
 	bool updateReplaceMediaButton();
-	void startMediaReplace();
 	void updateFieldPlaceholder();
 
 	bool confirmSendingFiles(const QStringList &files);
@@ -316,6 +322,7 @@ public:
 
 	void forwardSelected();
 	void confirmDeleteSelected();
+	void messageShotSelected();
 	void clearSelected();
 
 	[[nodiscard]] SendMenu::Details sendMenuDetails() const override;
@@ -388,6 +395,10 @@ private:
 		Data::ReportInput reportInput;
 		Fn<void(std::vector<MsgId>)> callback;
 		bool active = false;
+	};
+	struct ItemRevealAnimation {
+		Ui::Animations::Simple animation;
+		int startHeight = 0;
 	};
 	enum class TextUpdateEvent {
 		SaveDraft = (1 << 0),
@@ -491,6 +502,7 @@ private:
 	void setMembersShowAreaActive(bool active);
 	void handleHistoryChange(not_null<const History*> history);
 	void showAboutTopPromotion();
+	void hideFieldIfVisible();
 	void unreadCountUpdated();
 	void closeCurrent();
 
@@ -505,6 +517,9 @@ private:
 	void unblockUser();
 	void sendBotStartCommand();
 	void joinChannel();
+	void goToDiscussionGroup();
+
+	[[nodiscard]] bool hasDiscussionGroup() const;
 
 	void supportInitAutocomplete();
 	void supportInsertText(const QString &text);
@@ -585,6 +600,10 @@ private:
 	void updateExpandButtonGeometry();
 	[[nodiscard]] bool canShowRichEditor() const;
 	void showRichEditor();
+	void initTranslateButton();
+	void translateField(bool silent = false, Fn<void()> done = nullptr);
+	[[nodiscard]] bool autoTranslateBeforeSend(Api::SendOptions options);
+	void updateTranslateActive();
 	void initDiscardRichDraftButton();
 	void updateDiscardRichDraftVisibility();
 	void updateDiscardRichDraftGeometry();
@@ -609,6 +628,7 @@ private:
 	// Request to show results in the emoji panel.
 	void applyInlineBotQuery(UserData *bot, const QString &query);
 
+	void cancelReplyAfterMediaSend(bool lastKeyboardUsed);
 	[[nodiscard]] HistoryItem *lookupReplyNavItem(FullMsgId itemId) const;
 	bool replyToPreviousMessage();
 	bool replyToNextMessage();
@@ -691,18 +711,11 @@ private:
 	void updateSendRestriction();
 	[[nodiscard]] Data::SendError computeSendRestriction() const;
 	void updateHistoryGeometry(bool initial = false, bool loadedDown = false, const ScrollChange &change = { ScrollChangeNone, 0 });
-	struct ListRevealHold;
-	[[nodiscard]] bool holdListReveal();
-	void scheduleListReveal(not_null<ListRevealHold*> hold);
-	void finishListReveal(not_null<ListRevealHold*> hold);
-	void resumeListReveal();
-	bool updateListSize(const Tgw::ScrollSnapshot *restore = nullptr);
+	void updateListSize();
 	void startItemRevealAnimations();
 	void revealItemsCallback();
-	void liftItemReveal(not_null<HistoryItem*> item, int lift);
 
-	std::optional<Ui::MessageSendingReveal> startMessageSendingAnimation(
-		not_null<HistoryItem*> item);
+	void startMessageSendingAnimation(not_null<HistoryItem*> item);
 
 	// Does any of the shown histories has this flag set.
 	bool hasPendingResizedItems() const;
@@ -752,10 +765,7 @@ private:
 	friend class Tgw::ListScroll;
 	HistoryItem *getItemFromHistoryOrMigrated(MsgId genericMsgId) const;
 	void animatedScrollToItem(MsgId msgId);
-	void animatedScrollToY(
-		int scrollTo,
-		HistoryItem *attachTo = nullptr,
-		Fn<std::optional<int>()> placement = nullptr);
+	void animatedScrollToY(int scrollTo, HistoryItem *attachTo = nullptr);
 
 	// when scroll position or scroll area size changed this method
 	// updates the boundings of the visible area in HistoryInner
@@ -793,6 +803,7 @@ private:
 
 	void setupScheduledToggle();
 	void refreshScheduledToggle();
+	bool refreshPluginsToggle();
 	void refreshSendGiftToggle();
 	void refreshSuggestPostToggle();
 	void applySuggestOptions(
@@ -893,10 +904,9 @@ private:
 	object_ptr<HistoryView::TopBarWidget> _topBar;
 	object_ptr<Ui::ElasticScroll> _scroll;
 	QPointer<HistoryInner> _list;
-	base::weak_ptr<ListRevealHold> _listRevealHold;
 	History *_migrated = nullptr;
 	History *_history = nullptr;
-	mutable base::weak_ptr<Data::ForumTopic> _creatingBotTopic;
+	mutable Data::ForumTopic *_creatingBotTopic = nullptr;
 	rpl::lifetime _historySponsoredPreloading;
 
 	// Initial updateHistoryGeometry() was called.
@@ -910,7 +920,6 @@ private:
 
 	crl::time _lastUserScrolled = 0;
 	bool _synteticScrollEvent = false;
-	Tgw::ScrollFlight _scrollToFlight;
 	Ui::Animations::Simple _scrollToAnimation;
 
 	HistoryView::CornerButtons _cornerButtons;
@@ -939,6 +948,8 @@ private:
 	Ui::IconButton * const _sendAsFile = nullptr;
 	Ui::IconButton * const _expand = nullptr;
 	Ui::IconButton * const _discardRichDraft = nullptr;
+	Ui::IconButton * const _translate = nullptr;
+	const std::unique_ptr<Ayu::ComposeTranslator> _translator;
 	object_ptr<Ui::FlatButton> _unblock;
 	object_ptr<Ui::FlatButton> _botStart;
 	object_ptr<Ui::FlatButton> _joinChannel;
@@ -946,9 +957,14 @@ private:
 	QPointer<Ui::IconButton> _giftToChannel;
 	QPointer<Ui::IconButton> _directMessage;
 	rpl::lifetime _directMessageLifetime;
+	QPointer<Ui::IconButton> _giftToChannelDiscuss;
+	object_ptr<Ui::FlatButton> _discuss;
 	object_ptr<Ui::FlatButton> _reportMessages;
-	std::unique_ptr<HistoryView::BotMenuButton> _botMenu;
-	PeerId _botMenuPeer = 0;
+	struct {
+		object_ptr<Ui::RoundButton> button = { nullptr };
+		QString text;
+		bool small = false;
+	} _botMenu;
 	object_ptr<Ui::IconButton> _attachToggle;
 	object_ptr<Ui::IconButton> _replaceMedia = { nullptr };
 	object_ptr<Ui::SendAsButton> _sendAs = { nullptr };
@@ -960,6 +976,7 @@ private:
 	object_ptr<Ui::IconButton> _giftToUser = { nullptr };
 	object_ptr<Ui::SilentToggle> _silent = { nullptr };
 	object_ptr<Ui::IconButton> _scheduled = { nullptr };
+	object_ptr<FreshPlugins::ComposerButtons> _pluginsToggle = { nullptr };
 	std::unique_ptr<HistoryView::Controls::TTLButton> _ttlInfo;
 	const std::unique_ptr<VoiceRecordBar> _voiceRecordBar;
 	const std::unique_ptr<ForwardPanel> _forwardPanel;
@@ -970,7 +987,6 @@ private:
 	rpl::lifetime _subsectionTopicsLifetime;
 	std::unique_ptr<HistoryView::Controls::AiTooltipManager> _aiTooltipManager;
 	std::unique_ptr<HistoryView::Controls::AiTooltipManager> _sendAsFileTooltipManager;
-	std::unique_ptr<HistoryView::Controls::StashHintManager> _stashHintManager;
 	std::shared_ptr<Ui::ChatStyle> _fieldChatStyle;
 	bool _cmdStartShown = false;
 	object_ptr<Ui::InputField> _field;
@@ -1002,6 +1018,7 @@ private:
 	std::unique_ptr<TabbedPanel> _tabbedPanel;
 	std::unique_ptr<Ui::DropdownMenu> _attachBotsMenu;
 	std::unique_ptr<HistoryView::Controls::StashManager> _stash;
+	std::unique_ptr<HistoryView::Controls::StashHintManager> _stashHintManager;
 	QPointer<SendFilesBox> _sendFilesBox;
 
 	DragArea::Areas _attachDragAreas;
@@ -1033,14 +1050,12 @@ private:
 	base::flat_set<not_null<HistoryItem*>> _itemRevealPending;
 	base::flat_map<
 		not_null<HistoryItem*>,
-		Ui::ItemRevealAnimation> _itemRevealAnimations;
+		ItemRevealAnimation> _itemRevealAnimations;
 	int _itemsRevealHeight = 0;
-	rpl::event_stream<> _itemsRevealHeightChanges;
 
 
 	bool _sponsoredMessagesStateKnown = false;
 	bool _justMarkingAsRead = false;
-	ChatHelpers::RichPasteOfferThrottle _richPasteOfferThrottle;
 
 	object_ptr<Ui::PlainShadow> _topShadow;
 	bool _inGrab = false;
@@ -1050,7 +1065,5 @@ private:
 	SendPaymentHelper _sendPayment;
 
 	rpl::event_stream<> _cancelRequests;
-	// Last, so the handler ends before any members it uses are destroyed.
-	rpl::lifetime _recordingStateLifetime;
 
 };

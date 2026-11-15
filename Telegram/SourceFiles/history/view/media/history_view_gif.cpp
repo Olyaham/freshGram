@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "apiwrap.h"
 #include "api/api_transcribes.h"
+#include "ayu/features/recognition/transcription_backend.h"
 #include "lang/lang_keys.h"
 #include "mainwindow.h"
 #include "main/main_session.h"
@@ -69,12 +70,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QSvgRenderer>
 #include <QtWidgets/QApplication>
 
+#include "ayu/features/message_shot/message_shot.h"
+
+
 namespace HistoryView {
 namespace {
 
 constexpr auto kMaxGifForwardedBarLines = 4;
 constexpr auto kUseNonBlurredThreshold = 240;
-constexpr auto kMaxInlineArea = 1920 * 1920;
+constexpr auto kMaxInlineArea = 1920 * 1080;
+constexpr auto kMaxInstantViewInlineArea = 1920 * 1920;
 constexpr auto kSeekPreviewInterval = crl::time(100);
 
 using ::Media::ValidFrameSize;
@@ -133,10 +138,10 @@ using ::Media::ValidFrameSize;
 		const auto centerRect = r - centerMargins;
 		const auto &icon = context.imageStyle()->historyVideoMessageTtlIcon;
 		const auto iconRect = QRect(
-			rect::right(centerRect) - icon.width() * 0.75,
-			rect::bottom(centerRect) - icon.height() * 0.75,
-			icon.width(),
-			icon.height());
+			rect::right(centerRect) - icon.width() * 1.2,
+			rect::bottom(centerRect) - icon.height() * 1.2,
+			icon.width() / 3,
+			icon.height() / 3);
 		{
 			auto hq = PainterHighQualityEnabler(p);
 			auto path = QPainterPath();
@@ -211,6 +216,7 @@ Gif::Gif(
 		const auto fullId = _realParent->fullId();
 		const auto &data = &_parent->data()->history()->owner();
 		const auto isOut = _parent->data()->out();
+		_parent->data()->removeFromSharedMediaIndex();
 		setDocumentLinks(_data, realParent, [=] {
 			auto lifetime = std::make_shared<rpl::lifetime>();
 			TTLVoiceStops(fullId) | rpl::on_next([=]() mutable {
@@ -218,7 +224,8 @@ Gif::Gif(
 					base::take(lifetime)->destroy();
 				}
 				if (!isOut) {
-					if (const auto item = data->message(fullId)) {
+					if (const auto item = data->message(fullId);
+						item && !item->keepsUnburnt()) {
 						// Destroys this.
 						item->clearMediaAsExpired();
 					}
@@ -332,12 +339,18 @@ DocumentData *Gif::ChooseInlineQuality(
 	return result;
 }
 
+int Gif::maxInlineArea() const {
+	return IsHostedInstantViewMedia(_parent)
+		? kMaxInstantViewInlineArea
+		: kMaxInlineArea;
+}
+
 bool Gif::canPlayInline() const {
 	return !_inlineOverCap
 		&& ChooseInlineQuality(
 			_data,
 			_realParent,
-			kMaxInlineArea,
+			maxInlineArea(),
 			Core::App().settings().videoQuality()) != nullptr;
 }
 
@@ -578,9 +591,7 @@ bool Gif::underCursor(bool fullFeatured) const {
 }
 
 bool Gif::autoplayEnabled() const {
-	if (_parent->context() == Context::MediaEditor) {
-		return false;
-	} else if (_realParent->isSponsored()) {
+	if (_realParent->isSponsored()) {
 		return true;
 	}
 	return Data::AutoDownload::ShouldAutoPlay(
@@ -630,7 +641,6 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 	const auto sti = context.imageStyle();
 	const auto cornerDownload = downloadInCorner();
 	const auto autoplay = autoplayEligible(true);
-	const auto mediaEditor = (_parent->context() == Context::MediaEditor);
 	const auto activeRoundPlaying = activeRoundStreamed();
 
 	auto paintx = 0, painty = 0, paintw = width(), painth = height();
@@ -642,9 +652,11 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 
 	const auto inWebPageWithoutOwnRounding = inWebPage
 		&& bubbleRounding() == Ui::BubbleRounding();
-	const auto rounding = (inWebPageWithoutOwnRounding && !hostedInstantView)
+	const auto rounding = hostedInstantView
+		? std::optional<Ui::BubbleRounding>(Ui::BubbleRounding())
+		: inWebPageWithoutOwnRounding
 		? std::optional<Ui::BubbleRounding>()
-		: std::optional<Ui::BubbleRounding>(adjustedBubbleRounding());
+		: adjustedBubbleRounding();
 
 	auto usex = 0, usew = paintw;
 	const auto unwrapped = isUnwrapped();
@@ -671,7 +683,7 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 
 	const auto inTTLViewer = _parent->delegate()->elementContext()
 		== Context::TTLViewer;
-	const auto revealed = mediaEditor ? 1. : revealedProgress();
+	const auto revealed = revealedProgress();
 	const auto fullHiddenBySpoiler = (revealed == 0.);
 	if (revealed < 1.) {
 		validateSpoilerImageCache(rthumb.size(), rounding);
@@ -706,7 +718,6 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 		: nullptr;
 
 	if (displayLoading
-		&& !mediaEditor
 		&& (!streamedForWaiting
 			|| item->isSending()
 			|| _data->uploading()
@@ -788,10 +799,10 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 		validateThumbCache({ usew, painth }, isRound, rounding);
 		p.drawImage(rthumb, _thumbCache);
 	}
-	if (isRound && !mediaEditor) {
+	if (isRound) {
 		paintRoundPlaybackProgress(p, context, rthumb, inTTLViewer);
 	}
-	if (!isRound && !mediaEditor) {
+	if (!isRound) {
 		paintTimestampMark(p, rthumb, rounding);
 	}
 
@@ -820,12 +831,11 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 
 	const auto ttlCovered = _ttlCover && (revealed < 1.);
 	const auto paintInCenter = !_sensitiveSpoiler
-		&& !mediaEditor
 		&& (radial
 			|| (!streamingMode
 				&& ((!loaded && !_data->loading()) || !autoplay))
 			|| ttlCovered);
-	if (paintInCenter) {
+	if (paintInCenter && !AyuFeatures::MessageShot::isTakingShot()) {
 		const auto radialRevealed = 1.;
 		const auto opacity = (item->isSending() || _data->uploading())
 			? 1.
@@ -899,12 +909,12 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 			}
 		}
 		p.setOpacity(1.);
-	} else if (_sensitiveSpoiler && !mediaEditor) {
+	} else if (_sensitiveSpoiler) {
 		drawSpoilerTag(p, rthumb, context, [&] {
 			return spoilerTagBackground();
 		});
 	}
-	if (displayMute) {
+	if (displayMute && !AyuFeatures::MessageShot::isTakingShot()) {
 		auto muteRect = style::rtlrect(rthumb.x() + (rthumb.width() - st::historyVideoMessageMuteSize) / 2, rthumb.y() + st::msgDateImgDelta, st::historyVideoMessageMuteSize, st::historyVideoMessageMuteSize, width());
 		p.setPen(Qt::NoPen);
 		p.setBrush(sti->msgDateImgBg);
@@ -920,10 +930,10 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 		drawPurchasedTag(p, rthumb, context);
 	}
 
-	if (!unwrapped && !skipDrawingSurrounding) {
+	if (!unwrapped && !skipDrawingSurrounding && !AyuFeatures::MessageShot::ignoreRender(AyuFeatures::MessageShot::RenderPart::Date)) {
 		const auto sponsoredSkip = !_data->isVideoFile()
 			&& _realParent->isSponsored();
-		if ((!isRound || !inWebPage) && !sponsoredSkip && !mediaEditor) {
+		if ((!isRound || !inWebPage) && !sponsoredSkip) {
 			if (ttlCovered) {
 				PaintTtlLabel(p, QPoint(), width(), _realParent, context);
 			} else {
@@ -931,7 +941,7 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 			}
 		}
 	} else if (!skipDrawingSurrounding) {
-		if (isRound && !mediaEditor) {
+		if (isRound && !AyuFeatures::MessageShot::ignoreRender(AyuFeatures::MessageShot::RenderPart::Date)) {
 			const auto mediaUnread = item->hasUnreadMediaFlag();
 			const auto statusText = _seeking
 				? Ui::FormatDurationText(1 + int64(base::SafeRound(
@@ -1050,7 +1060,7 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 			}
 		}
 	}
-	if (!inWebPage && !skipDrawingSurrounding) {
+	if (!inWebPage && !skipDrawingSurrounding && !AyuFeatures::MessageShot::ignoreRender(AyuFeatures::MessageShot::RenderPart::Date)) {
 		auto fullRight = paintx + usex + usew;
 		auto fullBottom = painty + painth;
 		auto maxRight = _parent->width() - st::msgMargin.left();
@@ -1119,7 +1129,7 @@ void Gif::draw(Painter &p, const PaintContext &context) const {
 			paintTranscribe(p, usex, fullBottom, false, context);
 		}
 	}
-	if (_drawTtl && !mediaEditor) {
+	if (_drawTtl) {
 		_drawTtl(p, rthumb, context);
 	}
 }
@@ -1360,7 +1370,10 @@ void Gif::drawCornerStatus(
 			: nullptr),
 		.download = download,
 		.loading = _data->loading(),
-		.mute = (_streamed && _data->isVideoFile() && !download),
+		.mute = (_streamed
+			&& _data->isVideoFile()
+			&& !download
+			&& !AyuFeatures::MessageShot::isTakingShot()),
 	});
 }
 
@@ -1780,7 +1793,6 @@ void Gif::drawGrouped(
 		not_null<QPixmap*> cache) const {
 	ensureDataMediaCreated();
 	const auto item = _parent->data();
-	const auto mediaEditor = (_parent->context() == Context::MediaEditor);
 	const auto loaded = dataLoaded();
 	const auto displayLoading = item->isSending()
 		|| item->hasFailed()
@@ -1790,7 +1802,7 @@ void Gif::drawGrouped(
 	_smallGroupPart = !fullFeaturedGrouped(sides);
 	const auto cornerDownload = !_smallGroupPart && downloadInCorner();
 
-	const auto revealed = mediaEditor ? 1. : revealedProgress();
+	const auto revealed = revealedProgress();
 	const auto fullHiddenBySpoiler = (revealed == 0.);
 	if (revealed < 1.) {
 		validateSpoilerImageCache(geometry.size(), rounding);
@@ -1821,7 +1833,6 @@ void Gif::drawGrouped(
 		: nullptr;
 
 	if (displayLoading
-		&& !mediaEditor
 		&& (!streamedForWaiting
 			|| item->isSending()
 			|| _data->uploading()
@@ -1898,11 +1909,10 @@ void Gif::drawGrouped(
 	}
 
 	const auto paintInCenter = !_sensitiveSpoiler
-		&& !mediaEditor
 		&& (radial
 			|| (!streamingMode
 				&& ((!loaded && !_data->loading()) || !autoplay)));
-	if (paintInCenter) {
+	if (paintInCenter && !AyuFeatures::MessageShot::isTakingShot()) {
 		const auto radialRevealed = 1.;
 		const auto opacity = (item->isSending() || _data->uploading())
 			? 1.
@@ -1983,7 +1993,7 @@ void Gif::drawGrouped(
 		}
 		p.setOpacity(1.);
 	}
-	if (!_smallGroupPart && !mediaEditor) {
+	if (!_smallGroupPart) {
 		drawCornerStatus(p, context, geometry.topLeft());
 	}
 }
@@ -2101,6 +2111,12 @@ void Gif::hideSpoilers() {
 	}
 }
 
+void Gif::revealSpoilers() {
+	if (_spoiler) {
+		_spoiler->revealed = true;
+	}
+}
+
 bool Gif::needsBubble() const {
 	if (_storyId) {
 		return true;
@@ -2108,7 +2124,8 @@ bool Gif::needsBubble() const {
 		return false;
 	}
 	const auto item = _parent->data();
-	return _parent->hasCommentsButton()
+	return item->repliesAreComments()
+		|| item->externalReply()
 		|| item->viaBot()
 		|| !item->emptyText()
 		|| _parent->displayReply()
@@ -2522,7 +2539,7 @@ void Gif::createStreamedPlayer() {
 	const auto chosen = ChooseInlineQuality(
 		_data,
 		_realParent,
-		kMaxInlineArea,
+		maxInlineArea(),
 		quality);
 	if (!chosen || (_streamed && _streamed->chosen == chosen)) {
 		return;
@@ -2656,7 +2673,7 @@ void Gif::streamingReady(::Media::Streaming::Information &&info) {
 	const auto effective = measured.isEmpty()
 		? InlineFrameSize(chosen)
 		: measured;
-	if (!ValidFrameSize(effective, kMaxInlineArea)) {
+	if (!ValidFrameSize(effective, maxInlineArea())) {
 		// A document with no VideoData can't remember the measurement,
 		// so the refusal is remembered on the element instead. Such a
 		// document never has a quality list, so nothing to step down to.
@@ -2716,18 +2733,27 @@ bool Gif::needInfoDisplay() const {
 }
 
 bool Gif::needCornerStatusDisplay() const {
+	if (AyuFeatures::MessageShot::ignoreRender(AyuFeatures::MessageShot::RenderPart::Date)) {
+		return false;
+	}
+
 	return _data->isVideoFile()
 		|| needInfoDisplay();
 }
 
 void Gif::ensureTranscribeButton() const {
+	if (AyuFeatures::MessageShot::isTakingShot()) {
+		_transcribe = nullptr;
+		return;
+	}
+
 	const auto media = _parent->data()->media();
 	if (_data->isVideoMessage()
 		&& (!media || !media->ttlSeconds())
 		&& !_parent->data()->isScheduled()
 		&& !_parent->data()->isAdminLogEntry()
-		&& (_parent->context() != Context::MediaEditor)
 		&& (_data->session().premium()
+			|| AyuRecognition::UsesClientTranscription(_realParent)
 			|| _data->session().api().transcribes().trialsSupport())) {
 		if (!_transcribe) {
 			_transcribe = std::make_unique<TranscribeButton>(

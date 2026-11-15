@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/themes/window_theme.h"
+#include "ayu/ayu_ui_settings.h"
 
 #include "window/themes/window_theme_preview.h"
 #include "window/themes/window_themes_chat.h"
@@ -54,7 +55,7 @@ namespace Theme {
 namespace {
 
 constexpr auto kBackgroundSizeLimit = 25 * 1024 * 1024;
-constexpr auto kNightThemeFile = ":/gui/night.tdesktop-theme"_cs;
+constexpr auto kNightThemeFile = ":/gui/Google Dark.tdesktop-theme"_cs;
 constexpr auto kDarkValueThreshold = 0.5;
 
 struct Applying {
@@ -1481,7 +1482,9 @@ void Revert() {
 }
 
 QString NightThemePath() {
-	return kNightThemeFile.utf16();
+	return AyuUiSettings::isTelegramDesign()
+		? u":/gui/night.tdesktop-theme"_q
+		: kNightThemeFile.utf16();
 }
 
 bool IsNonDefaultBackground() {
@@ -1700,7 +1703,7 @@ std::shared_ptr<FilePrepareResult> PrepareWallPaper(
 
 	QByteArray jpeg;
 	QBuffer jpegBuffer(&jpeg);
-	image.save(&jpegBuffer, "JPG", 87);
+	image.save(&jpegBuffer, "JPG", 100);
 
 	const auto scaled = [&](int size) {
 		return image.scaled(

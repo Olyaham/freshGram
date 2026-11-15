@@ -176,6 +176,9 @@ public:
 
 	void setItemsRevealHeight(int revealHeight);
 	void changeItemsRevealHeight(int revealHeight);
+	[[nodiscard]] rpl::producer<> itemsRevealHeightChanges() const {
+		return _itemsRevealHeightChanges.events();
+	}
 	void checkActivation();
 	void recountHistoryGeometry(bool initial = false);
 	void updateSize();
@@ -615,6 +618,7 @@ private:
 	int _historyMarginTop = 0;
 	int _historyMarginBottom = 0;
 	int _revealHeight = 0;
+	rpl::event_stream<> _itemsRevealHeightChanges;
 	int _forumThreadBarWidth = 0;
 	Ui::PeerUserpicView _forumThreadBarUserpicView;
 
@@ -740,6 +744,7 @@ private:
 	[[nodiscard]] HistoryView::ElementOverlayHost &ensureOverlayHost();
 	std::unique_ptr<HistoryView::ElementOverlayHost> _overlayHost;
 
+	bool _wasForceClickPreview = false;
 	void setupThanosEffect();
 	void collapseGapsUpdated();
 	[[nodiscard]] const std::vector<CollapseGap> &collapseGaps() const;

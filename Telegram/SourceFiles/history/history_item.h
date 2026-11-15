@@ -23,6 +23,7 @@ struct HistoryMessageViews;
 struct HistoryMessageMarkupData;
 struct HistoryMessageReplyMarkup;
 struct HistoryMessageTranslation;
+struct HistoryMessagePluginDisplay;
 struct HistoryMessageForwarded;
 struct HistoryMessageSuggestion;
 struct HistoryServiceDependentData;
@@ -188,7 +189,7 @@ public:
 	void dependencyItemRemoved(not_null<HistoryItem*> dependency);
 	void dependencyStoryRemoved(not_null<Data::Story*> dependency);
 	void updateDependencyItem();
-	void updateDependentServiceText();
+	[[nodiscard]] MsgId dependencyMsgId() const;
 	[[nodiscard]] bool notificationReady() const;
 	[[nodiscard]] PeerData *specialNotificationPeer() const;
 	void checkStoryForwardInfo();
@@ -220,6 +221,8 @@ public:
 	void setRealShortcutId(BusinessShortcutId id);
 	void setCustomServiceLink(ClickHandlerPtr link);
 
+	[[nodiscard]] bool isAyuNoForwards() const;
+
 	void addLogEntryOriginal(
 		WebPageId localId,
 		const QString &label,
@@ -247,6 +250,7 @@ public:
 	void setMainView(not_null<HistoryView::Element*> view) {
 		_mainView = view;
 	}
+	void refreshMainView();
 	void clearMainView();
 	void removeMainView(
 		Data::ViewRemovalReason reason = Data::ViewRemovalReason::Removed);
@@ -269,6 +273,8 @@ public:
 	[[nodiscard]] bool unread(not_null<Data::Thread*> thread) const;
 	[[nodiscard]] bool showNotification() const;
 	void markClientSideAsRead();
+	[[nodiscard]] bool isFreshSecret() const;
+	void setFreshSecretRead();
 	[[nodiscard]] bool mentionsMe() const;
 	[[nodiscard]] bool isUnreadMention() const;
 	[[nodiscard]] bool hasUnreadReaction() const;
@@ -279,6 +285,7 @@ public:
 	bool markEmojiInteractionWatched();
 	[[nodiscard]] bool isUnreadMedia() const;
 	[[nodiscard]] bool isIncomingUnreadMedia() const;
+	[[nodiscard]] bool keepsUnburnt() const;
 	[[nodiscard]] bool hasUnreadMediaFlag() const;
 	[[nodiscard]] bool isTtlCoveredMedia() const;
 	[[nodiscard]] TimeId mediaDestroyAt() const;
@@ -343,9 +350,15 @@ public:
 	[[nodiscard]] bool hasFailed() const {
 		return _flags & MessageFlag::SendingFailed;
 	}
-	[[nodiscard]] bool hideEditedBadge() const {
-		return (_flags & MessageFlag::HideEdited);
+	[[nodiscard]] bool hideEditedBadge() const;
+	void freshShowEditedBadge();
+	[[nodiscard]] TimeId freshDeletedAt() const {
+		return _freshDeletedAt;
 	}
+	void freshSetDeletedAt(TimeId date) {
+		_freshDeletedAt = date;
+	}
+	void freshSetFromRank(const QString &rank);
 	[[nodiscard]] bool hideDisplayDate() const {
 		return isEmpty() || (_flags & MessageFlag::HideDisplayDate);
 	}
@@ -358,8 +371,8 @@ public:
 	[[nodiscard]] bool isFakeHistoryItem() const {
 		return _flags & MessageFlag::FakeHistoryItem;
 	}
-	[[nodiscard]] bool isLegacyMessage() const {
-		return _flags & MessageFlag::Legacy;
+	[[nodiscard]] bool isFreshRestored() const {
+		return _deleted && isLocal() && !isService();
 	}
 	[[nodiscard]] bool canBeSelected() const;
 	[[nodiscard]] bool isFakeAboutView() const {
@@ -397,6 +410,7 @@ public:
 	void setCommentsPossibleMaxId(MsgId possibleMaxId);
 	[[nodiscard]] bool areCommentsUnread() const;
 
+	[[nodiscard]] FullMsgId commentsItemId() const;
 	void setCommentsItemId(FullMsgId id);
 
 	[[nodiscard]] bool needCheck() const;
@@ -473,6 +487,13 @@ public:
 		MsgId replyToTop,
 		bool isForumPost);
 	void setPostAuthor(const QString &author);
+	void setDeleted();
+	[[nodiscard]] bool isDeleted() const;
+	[[nodiscard]] bool isBurnt() const;
+	[[nodiscard]] bool wasDeletedAnimated() const;
+	void markDeletedAnimated();
+	void applyTTL(TimeId destroyAt);
+	void setAyuHint(const QString &hint);
 	void setRealId(MsgId newId);
 	void markEphemeralSent();
 	void markTextAppearingStarted();
@@ -508,6 +529,8 @@ public:
 		not_null<Data::Thread*> to) const;
 	[[nodiscard]] Data::SendError errorTextForForwardIgnoreRights(
 		not_null<Data::Thread*> to) const;
+	void setPluginDisplay(std::optional<TextWithEntities> text);
+	[[nodiscard]] const TextWithEntities *pluginDisplay() const;
 	[[nodiscard]] const HistoryMessageTranslation *translation() const;
 	[[nodiscard]] bool translationShowRequiresCheck(LanguageId to) const;
 	bool translationShowRequiresRequest(LanguageId to);
@@ -609,7 +632,6 @@ public:
 
 	[[nodiscard]] bool showForwardsFromSender(
 		not_null<const HistoryMessageForwarded*> forwarded) const;
-	[[nodiscard]] bool displayForwardedFrom() const;
 
 	[[nodiscard]] bool isEmpty() const;
 	[[nodiscard]] MessageGroupId groupId() const;
@@ -679,11 +701,22 @@ public:
 		return _ttlDestroyAt;
 	}
 
+	[[nodiscard]] int unsupportedTTL() const {
+		return _unsupportedTTL;
+	}
+	[[nodiscard]] const std::vector<char> &freshSavedMedia() const {
+		return _freshSavedMedia;
+	}
+	void removeTranslationBit();
+
 	[[nodiscard]] int boostsApplied() const {
 		return _boostsApplied;
 	}
 
 	[[nodiscard]] QString fromRank() const;
+	[[nodiscard]] bool isLegacyMessage() const {
+		return _flags & MessageFlag::Legacy;
+	}
 
 	MsgId id;
 
@@ -699,14 +732,12 @@ private:
 	void setupForwardedComponent(const CreateConfig &config);
 	void applyInitialEffectWatched();
 
-	[[nodiscard]] MsgId notificationTopicRootId() const;
 	[[nodiscard]] bool generateLocalEntitiesByReply() const;
 	[[nodiscard]] TextWithEntities withLocalEntities(
 		const TextWithEntities &textWithEntities) const;
 	void detectTextLinks(const TextWithEntities &textWithEntities);
 	void setTextValue(TextWithEntities text, bool force = false);
 	[[nodiscard]] bool isTooOldForEdit(TimeId now) const;
-
 	[[nodiscard]] bool checkDiscussionLink(ChannelId id) const;
 	void updateSentContent(
 		const TextWithEntities &textWithEntities,
@@ -733,6 +764,7 @@ private:
 	[[nodiscard]] HistoryServiceDependentData *GetServiceDependentData();
 	[[nodiscard]] auto GetServiceDependentData() const
 		-> const HistoryServiceDependentData *;
+	void updateDependentServiceText();
 	void updateServiceDependent(bool force = false);
 	void setServiceText(PreparedServiceText &&prepared);
 
@@ -743,9 +775,6 @@ private:
 	void clearDependencyMessage();
 	void setupChatThemeChange();
 	void setupTTLChange();
-	void setupTonConnectRequest();
-	void armTonConnectRequestExpiry();
-	void updateTonConnectRequestText();
 
 	void translationToggle(
 		not_null<HistoryMessageTranslation*> translation,
@@ -783,8 +812,6 @@ private:
 	void applyTTL(const MTPDmessage &data);
 	void applyTTL(const MTPDmessageService &data);
 
-	void applyTTL(TimeId destroyAt);
-
 	// For an invoice button we replace the button text with a "Receipt" key.
 	// It should show the receipt for the payed invoice. Still let mobile apps do that.
 	void replaceBuyWithReceiptInMarkup();
@@ -794,7 +821,6 @@ private:
 	[[nodiscard]] PreparedServiceText preparePaymentSentText();
 	[[nodiscard]] PreparedServiceText prepareGramTransferText(
 		bool includeComment = true);
-	[[nodiscard]] PreparedServiceText prepareTonConnectRequestText();
 	[[nodiscard]] PreparedServiceText prepareStoryMentionText();
 	[[nodiscard]] PreparedServiceText prepareInvitedToCallText(
 		const std::vector<not_null<UserData*>> &users,
@@ -829,13 +855,20 @@ private:
 	std::unique_ptr<Data::MessageReactions> _reactions;
 	crl::time _reactionsLastRefreshed = 0;
 
+	bool _deleted = false;
+	bool _deletedAnimated = false;
+	int _unsupportedTTL = 0;
+	bool _freshExpired = false;
+	mutable signed char _freshEditedBadge = -1;
+	TimeId _freshDeletedAt = 0;
+	std::vector<char> _freshSavedMedia;
+	bool _freshSecretRead = false;
+
 	TimeId _date = 0;
 	TimeId _ttlDestroyAt = 0;
 	int _boostsApplied = 0;
 	int _starsPaid = 0;
 	BusinessShortcutId _shortcutId = 0;
-	// Service-styled regular messages still accept ordinary content updates.
-	bool _isServiceMessage = false;
 
 	MessageGroupId _groupId = MessageGroupId();
 	EffectId _effectId = 0;

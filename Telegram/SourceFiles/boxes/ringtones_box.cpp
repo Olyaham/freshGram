@@ -292,7 +292,7 @@ void RingtonesBox(
 			{
 				&st::settingsIconAdd,
 				Settings::IconType::Round,
-				&st::windowBgActive
+				Settings::RoundAddIconBg()
 			}),
 		style::margins());
 	upload->addClickHandler([=] {

@@ -11,7 +11,6 @@ using "boxes/boxes.style";
 using "ui/controls/userpic_button.style";
 using "ui/widgets/widgets.style";
 using "ui/chat/chat.style"; // GroupCallUserpics.
-using "chat_helpers/chat_helpers.style"; // EmojiPan.
 using "dialogs/dialogs.style"; // dialogsDateFont.
 
 InfoToggle {
@@ -41,8 +40,6 @@ InfoTopBar {
 	titleWithSubtitlePosition: point;
 	subtitle: FlatLabel;
 	subtitlePosition: point;
-	badge: FlatLabel;
-	badgeSkip: pixels;
 	bg: color;
 	mediaCancel: IconButton;
 	mediaActionsSkip: pixels;
@@ -54,6 +51,8 @@ InfoTopBar {
 	storiesUnpin: IconButton;
 	search: IconButton;
 	searchRow: SearchFieldRow;
+	highlightBg: color;
+	highlightDuration: int;
 	radius: pixels;
 }
 
@@ -192,10 +191,6 @@ infoTopBarQr: IconButton(infoTopBarMenu) {
 	iconPosition: point(8px, -1px);
 	rippleAreaPosition: point(0px, 6px);
 }
-infoTopBarKeysLegend: IconButton(infoTopBarQr) {
-	icon: icon {{ "menu/faq", boxTitleCloseFg }};
-	iconOver: icon {{ "menu/faq", boxTitleCloseFgOver }};
-}
 infoTopBarEdit: IconButton(infoTopBarMenu) {
 	width: 48px;
 	icon: icon {{ "menu/edit", boxTitleCloseFg }};
@@ -219,8 +214,8 @@ infoTopBarSaveStories: IconButton(infoTopBarForward) {
 	iconOver: icon {{ "info/info_stories_to_profile", boxTitleCloseFgOver }};
 }
 infoTopBarArchiveStories: IconButton(infoTopBarForward) {
-	icon: icon {{ "menu/archive", boxTitleCloseFg }};
-	iconOver: icon {{ "menu/archive", boxTitleCloseFgOver }};
+	icon: icon {{ "info/info_stories_to_archive", boxTitleCloseFg }};
+	iconOver: icon {{ "info/info_stories_to_archive", boxTitleCloseFgOver }};
 }
 infoTopBarPinStories: IconButton(infoTopBarForward) {
 	icon: icon {{ "menu/pin", boxTitleCloseFg }};
@@ -244,10 +239,6 @@ infoTopBar: InfoTopBar {
 		maxHeight: 20px;
 	}
 	subtitlePosition: point(16px, 28px);
-	badge: FlatLabel(defaultFlatLabel) {
-		textFg: windowSubTextFg;
-	}
-	badgeSkip: 8px;
 	bg: windowBg;
 	mediaCancel: infoTopBarMediaCancel;
 	mediaActionsSkip: 4px;
@@ -259,6 +250,8 @@ infoTopBar: InfoTopBar {
 	storiesUnpin: infoTopBarUnpinStories;
 	search: infoTopBarSearch;
 	searchRow: infoTopBarSearchRow;
+	highlightBg: windowBgOver;
+	highlightDuration: 240;
 	radius: 0px;
 }
 infoTopBarScale: 0.7;
@@ -305,10 +298,6 @@ infoLayerTopBarQr: IconButton(infoLayerTopBarClose) {
 	iconOver: icon {{ "menu/qr_code", boxTitleCloseFgOver }};
 	iconPosition: point(8px, -1px);
 }
-infoLayerTopBarKeysLegend: IconButton(infoLayerTopBarQr) {
-	icon: icon {{ "menu/faq", boxTitleCloseFg }};
-	iconOver: icon {{ "menu/faq", boxTitleCloseFgOver }};
-}
 infoLayerTopBarSearch: IconButton(infoLayerTopBarClose) {
 	width: 48px;
 	icon: icon {{ "top_bar_search", boxTitleCloseFg }};
@@ -341,8 +330,8 @@ infoLayerTopBarSaveStories: IconButton(infoLayerTopBarForward) {
 	iconOver: icon {{ "info/info_stories_to_profile", boxTitleCloseFgOver }};
 }
 infoLayerTopBarArchiveStories: IconButton(infoLayerTopBarForward) {
-	icon: icon {{ "menu/archive", boxTitleCloseFg }};
-	iconOver: icon {{ "menu/archive", boxTitleCloseFgOver }};
+	icon: icon {{ "info/info_stories_to_archive", boxTitleCloseFg }};
+	iconOver: icon {{ "info/info_stories_to_archive", boxTitleCloseFgOver }};
 }
 infoLayerTopBarPinStories: IconButton(infoLayerTopBarForward) {
 	icon: icon {{ "menu/pin", boxTitleCloseFg }};
@@ -662,17 +651,22 @@ infoMembersButton: IconButton(defaultIconButton) {
 	width: 38px;
 	height: 38px;
 	iconPosition: point(-1px, -1px);
-	rippleAreaPosition: point(0px, 0px);
-	rippleAreaSize: 38px;
+	rippleAreaPosition: point(2px, 2px);
+	rippleAreaSize: 34px;
 	ripple: defaultRippleAnimation;
 }
 infoMembersAddMember: IconButton(infoMembersButton) {
 	icon: icon {{ "info/info_add_member", windowBoldFg }};
-	iconOver: icon {{ "info/info_add_member", windowBoldFg }};
 }
+infoMembersSearchIconTg: icon {{ "info/info_search", windowBoldFg }};
 infoMembersSearch: IconButton(infoMembersButton) {
-	icon: icon {{ "info/info_search", windowBoldFg }};
-	iconOver: icon {{ "info/info_search", windowBoldFg }};
+	icon: icon {{ "menu/search", windowBoldFg }};
+}
+infoMembersAdmins: IconButton(infoMembersButton) {
+	icon: icon {{ "menu/admin", windowBoldFg }};
+}
+infoMembersLog: IconButton(infoMembersButton) {
+	icon: icon {{ "menu/group_log", windowBoldFg }};
 }
 infoMembersSearchField: InputField(defaultMultiSelectSearchField) {
 }
@@ -1110,8 +1104,10 @@ inviteLinkRevokedTitlePadding: margins(22px, 16px, 10px, 4px);
 inviteLinkLimitMargin: margins(22px, 8px, 22px, 8px);
 inviteLinkSubscriptionSize: 18px;
 
+inviteLinkQrPixel: 8px;
 inviteLinkQrSkip: 24px;
 inviteLinkQrMargin: margins(0px, 0px, 0px, 13px);
+inviteLinkQrValuePadding: margins(22px, 0px, 22px, 12px);
 
 inviteLinkCreditsField: InputField(defaultInputField) {
 	textMargins: margins(23px, 10px, 0px, 0px);
@@ -1166,8 +1162,8 @@ shortInfoLabeledPadding: margins(24px, 16px, 24px, 0px);
 shortInfoScroll: ScrollArea(defaultScrollArea) {
 	deltat: 3px;
 	deltab: 0px;
-	round: 1px;
-	width: 8px;
+	round: 0px;
+	width: 9px;
 	deltax: 3px;
 
 	duration: 150;
@@ -1342,10 +1338,21 @@ collectionSubTabs: SubTabs(defaultSubTabs) {
 earnTonIconSize: 16px;
 earnTonIconMargin: margins(0px, 2px, 0px, 0px);
 
-memberTagPillPadding: margins(5px, -1px, 5px, 0px);
+infoMusicButtonRipple: universalRippleAnimation;
+infoMusicButtonPadding: margins(12px, 8px, 24px, 8px);
+infoMusicButtonPerformer: FlatLabel(defaultFlatLabel) {
+	textFg: windowSubTextFg;
+	maxHeight: 20px;
+}
+infoMusicButtonTitle: FlatLabel(defaultFlatLabel) {
+	textFg: windowBoldFg;
+	style: semiboldTextStyle;
+	maxHeight: 20px;
+}
+infoMusicButtonBottom: 8px;
+infoMusicButtonLine: 2px;
 
-infoSecurityRiskIconSize: 16px;
-infoSecurityRiskIconMargin: margins(0px, 2px, 0px, 0px);
+memberTagPillPadding: margins(5px, -1px, 5px, 0px);
 
 peerQrEmojiPan: EmojiPan(statusEmojiPan) {
 	bg: transparent;
@@ -1373,3 +1380,6 @@ peerQrEmojiStripSkip: 34px;
 peerQrEmojiStripSize: 26px;
 peerQrEmojiStripPadding: 9px;
 peerQrEmojiStripBottom: 18px;
+
+infoSecurityRiskIconSize: 16px;
+infoSecurityRiskIconMargin: margins(0px, 2px, 0px, 0px);

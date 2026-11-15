@@ -33,6 +33,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/mtproto_response.h"
 #include "boxes/abstract_box.h" // Ui::show().
 
+#include "ayu/utils/telegram_helpers.h"
+
+#include <map>
+
+
 namespace Api {
 namespace {
 
@@ -168,9 +173,10 @@ mtpRequestId SuggestMedia(
 	const auto api = &session->api();
 
 	const auto text = textWithEntities.text;
+	const auto textNormalized = reverseLocalPremiumEmoji(textWithEntities, item->history());
 	const auto sentEntities = EntitiesToMTP(
 		session,
-		textWithEntities.entities,
+		textNormalized.entities,
 		ConvertOption::SkipLocal);
 
 	const auto updateRecentStickers = inputMedia
@@ -317,9 +323,10 @@ mtpRequestId EditMessage(
 	const auto api = &session->api();
 
 	const auto text = textWithEntities.text;
+	const auto textNormalized = reverseLocalPremiumEmoji(textWithEntities, item->history());
 	const auto sentEntities = EntitiesToMTP(
 		session,
-		textWithEntities.entities,
+		textNormalized.entities,
 		ConvertOption::SkipLocal);
 	const auto media = item->media();
 
@@ -403,40 +410,59 @@ mtpRequestId EditMessage(
 		inputMedia);
 }
 
+[[nodiscard]] std::map<FullMsgId, Fn<void(const QString &)>> &EditMediaCompletions() {
+	static auto result = std::map<FullMsgId, Fn<void(const QString &)>>();
+	return result;
+}
+
+[[nodiscard]] Fn<void(const QString &)> TakeEditMediaCompletion(
+		FullMsgId itemId) {
+	auto &all = EditMediaCompletions();
+	const auto i = all.find(itemId);
+	if (i == all.end()) {
+		return nullptr;
+	}
+	auto result = std::move(i->second);
+	all.erase(i);
+	return result;
+}
+
 void EditMessageWithUploadedMedia(
 		not_null<HistoryItem*> item,
 		SendOptions options,
 		MTPInputMedia media) {
-	const auto session = &item->history()->session();
-	const auto peer = item->history()->peer;
 	const auto itemId = item->fullId();
 	const auto done = [=](Fn<void()> applyUpdates) {
-		if (const auto item = session->data().message(itemId)) {
+		if (item) {
 			item->removeFromSharedMediaIndex();
 			item->clearSavedMedia();
 			item->addToSharedMediaIndex();
 			item->setIsLocalUpdateMedia(true);
-		}
-		applyUpdates();
-		if (const auto item = session->data().message(itemId)) {
+			applyUpdates();
 			item->setIsLocalUpdateMedia(false);
+		}
+		if (const auto completion = TakeEditMediaCompletion(itemId)) {
+			completion(QString());
 		}
 	};
 	const auto fail = [=](const QString &error) {
+		const auto session = &item->history()->session();
 		const auto notModified = (error == u"MESSAGE_NOT_MODIFIED"_q);
 		const auto mediaInvalid = (error == u"MEDIA_NEW_INVALID"_q);
+		const auto completion = TakeEditMediaCompletion(itemId);
 		if (notModified || mediaInvalid) {
-			if (const auto item = session->data().message(itemId)) {
-				item->returnSavedMedia();
-			}
+			item->returnSavedMedia();
 			session->data().sendHistoryChangeNotifications();
-			if (mediaInvalid) {
+			if (mediaInvalid && !completion) {
 				Ui::show(
 					Ui::MakeInformBox(tr::lng_edit_media_invalid_file()),
 					Ui::LayerOption::KeepOther);
 			}
 		} else {
-			session->api().sendMessageFail(error, peer);
+			session->api().sendMessageFail(error, item->history()->peer);
+		}
+		if (completion) {
+			completion(error);
 		}
 	};
 
@@ -444,6 +470,16 @@ void EditMessageWithUploadedMedia(
 }
 
 } // namespace
+
+void SetEditMediaCompletion(
+		FullMsgId itemId,
+		Fn<void(const QString &error)> done) {
+	if (done) {
+		EditMediaCompletions()[itemId] = std::move(done);
+	} else {
+		EditMediaCompletions().erase(itemId);
+	}
+}
 
 void RescheduleMessage(
 		not_null<HistoryItem*> item,
@@ -574,17 +610,16 @@ mtpRequestId EditTextMessage(
 		auto takeInputMedia = Fn<std::optional<MTPInputMedia>()>(nullptr);
 		auto takeFileReference = Fn<QByteArray()>(nullptr);
 		auto refreshCover = Fn<void(Fn<void(PhotoData*)>)>(nullptr);
-		const auto ttlSeconds = media->ttlSeconds();
 		if (const auto photo = media->photo()) {
 			using Flag = MTPDinputMediaPhoto::Flag;
 			const auto flags = Flag()
-				| (ttlSeconds ? Flag::f_ttl_seconds : Flag())
+				| (media->ttlSeconds() ? Flag::f_ttl_seconds : Flag())
 				| (spoilered ? Flag::f_spoiler : Flag());
 			takeInputMedia = [=] {
 				return MTP_inputMediaPhoto(
 					MTP_flags(flags),
 					photo->mtpInput(),
-					MTP_int(ttlSeconds),
+					MTP_int(media->ttlSeconds()),
 					MTPInputDocument()); // video
 			};
 			takeFileReference = [=] { return photo->fileReference(); };
@@ -597,7 +632,7 @@ mtpRequestId EditTextMessage(
 				: media->videoCover());
 			const auto videoTimestamp = media->videoTimestamp();
 			const auto flags = Flag()
-				| (ttlSeconds ? Flag::f_ttl_seconds : Flag())
+				| (media->ttlSeconds() ? Flag::f_ttl_seconds : Flag())
 				| (spoilered ? Flag::f_spoiler : Flag())
 				| (videoTimestamp ? Flag::f_video_timestamp : Flag())
 				| (*cover ? Flag::f_video_cover : Flag());
@@ -608,7 +643,7 @@ mtpRequestId EditTextMessage(
 					(*cover
 						? (*cover)->mtpInput()
 						: MTPInputPhoto()),
-					MTP_int(ttlSeconds),
+					MTP_int(media->ttlSeconds()),
 					MTP_int(videoTimestamp),
 					MTPstring()); // query
 			};
@@ -634,18 +669,10 @@ mtpRequestId EditTextMessage(
 			: QByteArray();
 		const auto coverRefreshed = std::make_shared<bool>(false);
 		const auto origin = item->fullId();
-		const auto session = &item->history()->session();
-		const auto api = &session->api();
+		const auto api = &item->history()->session().api();
 		const auto performRequest = [=](
 				const auto &repeatRequest,
 				mtpRequestId originalRequestId) -> mtpRequestId {
-			const auto item = session->data().message(origin);
-			if (!item) {
-				if (fail) {
-					fail(u"MESSAGE_ID_INVALID"_q, originalRequestId);
-				}
-				return originalRequestId;
-			}
 			const auto handleReference = [=](
 					const QString &error,
 					mtpRequestId requestId) {
@@ -758,10 +785,7 @@ mtpRequestId EditRichMessage(
 			const auto &repeatRequest,
 			mtpRequestId originalRequestId,
 			bool refreshed) -> mtpRequestId {
-		const auto item = session->data().message(origin);
-		const auto current = (item && richMessage)
-			? richMessage()
-			: std::nullopt;
+		const auto current = richMessage ? richMessage() : std::nullopt;
 		const auto requestId = originalRequestId ? originalRequestId : 0;
 		if (!current) {
 			if (fail) {

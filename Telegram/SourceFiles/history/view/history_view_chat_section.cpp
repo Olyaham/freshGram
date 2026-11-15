@@ -7,12 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_chat_section.h"
 
+#include "ayu/features/plugins/plugins_ui.h"
+
 #include "history/admin_log/history_admin_log_section.h"
 #include "history/view/controls/history_view_top_controls.h"
 #include "history/view/controls/history_view_bottom_controls.h"
 #include "history/view/controls/history_view_compose_controls.h"
 #include "history/view/controls/history_view_compose_search.h"
-#include "history/view/controls/history_view_compose_stash.h"
+#include "ayu/features/compose_stash/compose_stash_manager.h"
 #include "history/view/controls/history_view_draft_options.h"
 #include "history/view/controls/history_view_suggest_options.h"
 #include "history/view/history_view_about_view.h"
@@ -55,7 +57,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/text/format_values.h"
 #include "ui/text/text_utilities.h"
 #include "ui/effects/message_sending_animation_controller.h"
-#include "ui/effects/message_sending_text_flight.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
 #include "ui/screen_reader_mode.h"
@@ -64,7 +65,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_bot.h"
 #include "api/api_chat_participants.h"
 #include "api/api_editing.h"
-#include "api/api_forward_reply.h"
 #include "api/api_sending.h"
 #include "apiwrap.h"
 #include "boxes/premium_preview_box.h"
@@ -82,7 +82,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_session_controller.h"
 #include "window/window_peer_menu.h"
 #include "base/call_delayed.h"
-#include "base/event_filter.h"
 #include "base/qt/qt_key_modifiers.h"
 #include "core/application.h"
 #include "core/shortcuts.h"
@@ -101,6 +100,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_msg_id.h"
 #include "data/data_saved_messages.h"
 #include "data/data_saved_sublist.h"
+#include "data/data_ai_compose_tones.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
 #include "data/data_chat.h"
@@ -110,11 +110,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_replies_list.h"
 #include "data/data_peer_values.h"
 #include "data/data_changes.h"
-#include "data/data_compose_stash.h"
 #include "data/data_drafts.h"
+#include "ayu/features/compose_stash/compose_stash.h"
 #include "data/data_shared_media.h"
 #include "data/data_send_action.h"
 #include "data/data_premium_limits.h"
+#include "main/main_app_config.h"
 #include "data/notify/data_notify_settings.h"
 #include "storage/storage_folder_archive.h"
 #include "storage/storage_media_prepare.h"
@@ -137,6 +138,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <limits>
 #include <QtCore/QMimeData>
+
+#include "ayu/ayu_settings.h"
+#include "ayu/features/message_shot/message_shot.h"
+#include "base/unixtime.h"
+
 
 namespace HistoryView {
 
@@ -166,6 +172,27 @@ constexpr auto kPsaAboutPrefix = "cloud_lng_about_psa_";
 			: Data::CanSendAnyOf(peer, Data::FilesSendRestrictions());
 	}
 	return false;
+}
+
+[[nodiscard]] std::optional<MsgId> ShowAtMsgIdFromPosition(
+		not_null<History*> history,
+		Data::MessagePosition position) {
+	const auto migrated = history->migrateFrom();
+	if (position == Data::UnreadMessagePosition) {
+		return ShowAtUnreadMsgId;
+	} else if (position == Data::MaxMessagePosition) {
+		return ShowAtTheEndMsgId;
+	}
+	const auto fullId = position.fullId;
+	if ((fullId.peer == history->peer->id)
+		&& (IsServerMsgId(fullId.msg) || IsClientMsgId(fullId.msg))) {
+		return fullId.msg;
+	} else if (migrated
+		&& (fullId.peer == migrated->peer->id)
+		&& IsServerMsgId(fullId.msg)) {
+		return -fullId.msg;
+	}
+	return std::nullopt;
 }
 
 [[nodiscard]] bool IsSpecialShowAtMsgId(MsgId id) {
@@ -236,6 +263,7 @@ void ChatMemento::setFromTopic(not_null<Data::ForumTopic*> topic) {
 
 void ChatMemento::setFromHistory(not_null<History*> history) {
 	const auto migrated = history->migrateFrom();
+	const auto showAtMsgId = history->showAtMsgId;
 	const auto scrollTopState = [&]() -> std::optional<ListMemento::ScrollTopState> {
 		if (history->listScrollTopItemId) {
 			return ListMemento::ScrollTopState{
@@ -259,11 +287,26 @@ void ChatMemento::setFromHistory(not_null<History*> history) {
 	if (scrollTopState) {
 		_list.setAroundPosition(scrollTopState->item);
 		_list.setScrollTopState(*scrollTopState);
-	} else if (history->session().supportMode()
-		|| !history->trackUnreadMessages()) {
+	} else if (showAtMsgId == ShowAtUnreadMsgId) {
+		if (history->session().supportMode()) {
+			_list.setAroundPosition(Data::MaxMessagePosition);
+		} else if (!history->trackUnreadMessages()) {
+			_list.setAroundPosition(Data::MaxMessagePosition);
+		} else {
+			_list.setAroundPosition(Data::UnreadMessagePosition);
+		}
+	} else if (showAtMsgId == ShowAtTheEndMsgId) {
 		_list.setAroundPosition(Data::MaxMessagePosition);
-	} else {
-		_list.setAroundPosition(Data::UnreadMessagePosition);
+	} else if (IsServerMsgId(showAtMsgId) || IsClientMsgId(showAtMsgId)) {
+		_list.setAroundPosition({
+			.fullId = FullMsgId(history->peer->id, showAtMsgId),
+			.date = TimeId(0),
+		});
+	} else if (migrated && IsServerMsgId(-showAtMsgId)) {
+		_list.setAroundPosition({
+			.fullId = FullMsgId(migrated->peer->id, -showAtMsgId),
+			.date = TimeId(0),
+		});
 	}
 }
 
@@ -482,12 +525,9 @@ ChatWidget::ChatWidget(
 	}, lifetime());
 
 	setupRoot();
+	setupShortcuts();
 
 	_peer->updateFull();
-	const auto settingsPeer = _peer->migrateToOrMe();
-	if (!settingsPeer->barSettings()) {
-		session().api().requestPeerSettings(settingsPeer);
-	}
 	if (const auto channel = _peer->asMegagroup()) {
 		if (!channel->mgInfo->adminsLoaded) {
 			session().api().chatParticipants().requestAdmins(channel);
@@ -503,6 +543,10 @@ ChatWidget::ChatWidget(
 	_topBar->deleteSelectionRequest(
 	) | rpl::on_next([=] {
 		confirmDeleteSelected();
+	}, _topBar->lifetime());
+	_topBar->messageShotSelectionRequest(
+	) | rpl::on_next([=] {
+		AyuFeatures::MessageShot::Wrapper(_inner, [=] { clearSelected(); });
 	}, _topBar->lifetime());
 	_topBar->forwardSelectionRequest(
 	) | rpl::on_next([=] {
@@ -595,7 +639,6 @@ ChatWidget::ChatWidget(
 	) | rpl::on_next([=] {
 		onScroll();
 	}, lifetime());
-	setupSendingLanding();
 	if (session().supportMode() && mode() == Mode::History && !_topic) {
 		_supportAutocomplete = std::make_unique<Support::Autocomplete>(
 			this,
@@ -697,9 +740,6 @@ ChatWidget::ChatWidget(
 	) | rpl::on_next([=](const Data::MessageUpdate &update) {
 		if (update.item == _repliesRoot) {
 			_repliesRoot = nullptr;
-			if (_topControls) {
-				_topControls->repliesRootDestroyed();
-			}
 			updatePinnedVisibility();
 			if (!_topic) {
 				controller->showBackFromStack();
@@ -729,16 +769,15 @@ ChatWidget::ChatWidget(
 
 	session().api().sendActions(
 	) | rpl::filter([=](const Api::SendAction &action) {
-		const auto creating = _creatingBotTopic.get();
-		if (creating
-			&& action.history == creating->owningHistory()
-			&& action.replyTo.topicRootId == creating->rootId()) {
+		if (_creatingBotTopic
+			&& action.history == _creatingBotTopic->owningHistory()
+			&& action.replyTo.topicRootId == _creatingBotTopic->rootId()) {
 			// Guard 'this' (the call reads _creatingBotTopic) and re-check
 			// the topic: it may be gone or already handled by another call.
-			const auto weak = _creatingBotTopic;
+			const auto weak = base::make_weak(_creatingBotTopic);
 			Ui::PostponeCall(this, [=] {
 				using namespace HistoryView;
-				const auto topic = base::take(_creatingBotTopic).get();
+				const auto topic = base::take(_creatingBotTopic);
 				if (!topic || topic != weak.get()) {
 					return;
 				}
@@ -772,12 +811,14 @@ ChatWidget::ChatWidget(
 				}
 			}
 			if (action.options.scheduled) {
-				if (_topic) {
+				const auto &ghost = AyuSettings::ghost(&session());
+				const auto show = !ghost.isUseScheduledMessages();
+				if (show && _topic) {
 					crl::on_main(this, [=, t = _topic] {
 						controller->showSection(
 							std::make_shared<HistoryView::ScheduledMemento>(t));
 					});
-				} else if (mode() == Mode::History) {
+				} else if (show && mode() == Mode::History) {
 					crl::on_main(this, [=, history = action.history] {
 						controller->showSection(
 							std::make_shared<HistoryView::ScheduledMemento>(
@@ -827,7 +868,6 @@ ChatWidget::ChatWidget(
 	setupTopicViewer();
 	setupComposeControls();
 	setupComposeStash();
-	setupShortcuts();
 	setupSwipeReplyAndBack();
 
 	if (mode() != Mode::Sublist) {
@@ -920,9 +960,7 @@ ChatWidget::ChatWidget(
 			| PeerUpdateFlag::StarsPerMessage)) {
 			refreshSuggestPostToggle();
 		}
-		if ((update.flags & PeerUpdateFlag::IsBlocked)
-			|| ((update.flags & PeerUpdateFlag::StarsPerMessage)
-				&& _peer->isUser())) {
+		if (update.flags & PeerUpdateFlag::IsBlocked) {
 			refreshAboutView(true);
 		} else if (update.flags & (PeerUpdateFlag::FullInfo
 			| PeerUpdateFlag::Rights
@@ -938,16 +976,9 @@ ChatWidget::ChatWidget(
 		updateControlsVisibility();
 	}, lifetime());
 
-	session().changes().peerUpdates(
-		_peer,
-		PeerUpdateFlag::BarSettings
-	) | rpl::on_next([=] {
-		_inner->update();
-	}, lifetime());
-
 	session().data().historyAccessLost(
 	) | rpl::filter([=](not_null<History*> history) {
-		return (history == _history);
+		return (history == _history) && !history->freshKept();
 	}) | rpl::on_next([=] {
 		const auto was = _peer;
 		const auto account = not_null(&was->account());
@@ -1094,7 +1125,7 @@ ChatWidget::~ChatWidget() {
 		_inner->saveState(&state);
 		saveHistoryScrollState(state);
 	}
-	if (const auto reserved = base::take(_creatingBotTopic).get()) {
+	if (const auto reserved = base::take(_creatingBotTopic)) {
 		if (reserved->creating()) {
 			reserved->discard();
 		}
@@ -1281,7 +1312,7 @@ void ChatWidget::subscribeToTopic() {
 
 	_topic->destroyed(
 	) | rpl::on_next([=] {
-		topicDestroyed();
+		closeCurrent();
 	}, _topicLifetime);
 
 	if (!_topic->creating()) {
@@ -1303,61 +1334,6 @@ void ChatWidget::closeCurrent() {
 		controller()->showBackFromStack(Window::SectionShow(
 			anim::type::normal,
 			anim::activation::background));
-	}
-}
-
-void ChatWidget::topicDestroyed() {
-	const auto id = controller()->windowId();
-	if (id.chat() == _topic) {
-		closeCurrent();
-		return;
-	} else if (!id.hasChatsList()) {
-		// Show the owning group here before the topic is freed.
-		showHistoryAfterThreadDestroyed(_history);
-		return;
-	}
-	const auto showing = Core::App().windowForShowingHistory(_peer);
-	if (_history->peer->useSubsectionTabs()
-		&& (!showing || showing == &controller()->window())
-		&& controller()->activeChatCurrent().thread() == _topic) {
-		auto params = Window::SectionShow(
-			Window::SectionShow::Way::ClearStack,
-			anim::type::instant,
-			anim::activation::background);
-		params.preferCurrentWindow = true;
-
-		controller()->showThread(_history, ShowAtUnreadMsgId, params);
-		return;
-	}
-	closeCurrent();
-}
-
-void ChatWidget::sublistDestroyed() {
-	const auto window = &controller()->window();
-	const auto id = controller()->windowId();
-	if (id.chat() == _sublist || id.sublist() == _sublist) {
-		Core::App().closeWindow(window);
-		return;
-	}
-	const auto weak = base::make_weak(this);
-	const auto showing = Core::App().windowForShowingHistory(_peer);
-	if (HistoryView::SubsectionTabs::UsedFor(_history)
-		&& (!showing || showing == window)) {
-		auto params = Window::SectionShow(
-			Window::SectionShow::Way::ClearStack,
-			anim::type::instant,
-			anim::activation::background);
-		params.preferCurrentWindow = true;
-
-		// Switch now: the sublist is freed right after this event.
-		controller()->showThread(_history, ShowAtUnreadMsgId, params);
-		if (!weak) {
-			return;
-		}
-	}
-	closeCurrent();
-	if (weak && !id.hasChatsList()) {
-		Core::App().closeWindow(window);
 	}
 }
 
@@ -1464,7 +1440,6 @@ Data::ForumTopic *ChatWidget::resolvedTopic() {
 void ChatWidget::refreshCanSendMessages() {
 	_canSendMessagesLifetime.destroy();
 	const auto apply = [=](bool can) {
-		can = can && !monoforumReplyRequired();
 		const auto changed = (_canSendMessages != can);
 		_canSendMessages = can;
 		_bottom->setCanSendMessages(can);
@@ -1538,11 +1513,9 @@ void ChatWidget::setupComposeControls() {
 			Data::PeerUpdate::Flag::Rights),
 		Data::CanSendAnythingValue(_peer),
 		std::move(replyThreadChanges),
-		std::move(topicClosedChanges),
-		_composeControls->editMsgIdValue()
+		std::move(topicClosedChanges)
 	) | rpl::map([=](
 			const Main::FreezeInfo &info,
-			auto,
 			auto,
 			auto,
 			auto,
@@ -1555,18 +1528,23 @@ void ChatWidget::setupComposeControls() {
 				.type = Controls::WriteRestrictionType::Frozen,
 			};
 		}
-		if (monoforumReplyRequired()) {
-			return Controls::WriteRestriction{
-				.text = tr::lng_monoforum_choose_to_reply(tr::now),
-				.type = Controls::WriteRestrictionType::Rights,
-			};
-		}
 		const auto allWithoutPolls = Data::AllSendRestrictions()
 			& ~ChatRestriction::SendPolls;
 		const auto topic = resolvedTopic();
 		const auto canSendAnything = topic
 			? Data::CanSendAnyOf(topic, allWithoutPolls)
 			: Data::CanSendAnyOf(_peer, allWithoutPolls);
+		const auto channel = _peer->asChannel();
+		if ((mode() == Mode::History)
+			&& !canSendAnything
+			&& _peer->amMonoforumAdmin()
+			&& channel
+			&& !channel->monoforumDisabled()) {
+			return Controls::WriteRestriction{
+				.text = tr::lng_monoforum_choose_to_reply(tr::now),
+				.type = Controls::WriteRestrictionType::Rights,
+			};
+		}
 		auto topicRestriction = (!resolvedTopicRootId()
 			|| !topic
 			|| topic->canToggleClosed()
@@ -1627,12 +1605,6 @@ void ChatWidget::setupComposeControls() {
 		listCancelRequest();
 	}, lifetime());
 
-	_composeControls->focusedValue(
-	) | rpl::skip(1) | rpl::filter(rpl::mappers::_1) | rpl::on_next([=] {
-		_inner->clearTextSelection();
-		_inner->hideElementOverlay();
-	}, lifetime());
-
 	_composeControls->replyingToMessageValue(
 	) | rpl::skip(1) | rpl::on_next([=](FullReplyTo) {
 		refreshCanSendMessages();
@@ -1641,7 +1613,6 @@ void ChatWidget::setupComposeControls() {
 
 	_composeControls->editMsgIdValue(
 	) | rpl::skip(1) | rpl::on_next([=](FullMsgId) {
-		refreshCanSendMessages();
 		updateBotKeyboard();
 	}, lifetime());
 
@@ -1657,11 +1628,6 @@ void ChatWidget::setupComposeControls() {
 	_composeControls->sendRequests(
 	) | rpl::on_next([=](Api::SendOptions options) {
 		send(options);
-	}, lifetime());
-
-	_composeControls->replyToForwardRequests(
-	) | rpl::on_next([=] {
-		sendReplyToForward({});
 	}, lifetime());
 
 	_composeControls->scrollToMaxRequests(
@@ -1725,9 +1691,6 @@ void ChatWidget::setupComposeControls() {
 
 	_composeControls->fileChosen(
 	) | rpl::on_next([=](ChatHelpers::FileChosen data) {
-		if (monoforumReplyMissing()) {
-			return;
-		}
 		controller()->hideLayer(anim::type::normal);
 		controller()->sendingAnimation().appendSending(
 			data.messageSendingFrom);
@@ -1747,9 +1710,6 @@ void ChatWidget::setupComposeControls() {
 
 	_composeControls->inlineResultChosen(
 	) | rpl::on_next([=](ChatHelpers::InlineChosen chosen) {
-		if (monoforumReplyMissing()) {
-			return;
-		}
 		controller()->sendingAnimation().appendSending(
 			chosen.messageSendingFrom);
 		const auto localId = chosen.messageSendingFrom.localId;
@@ -1778,16 +1738,12 @@ void ChatWidget::setupComposeControls() {
 				return;
 			}
 		}
-		_inner->sendingLandingUserScroll();
-		Tgw::ListScroll::Input(_inner.data());
 		_scroll->keyPressEvent(e);
 	}, lifetime());
 
 	_composeControls->editLastMessageRequests(
 	) | rpl::on_next([=](not_null<QKeyEvent*> e) {
 		if (!_inner->lastMessageEditRequestNotify()) {
-			_inner->sendingLandingUserScroll();
-			Tgw::ListScroll::Input(_inner.data());
 			_scroll->keyPressEvent(e);
 		}
 	}, lifetime());
@@ -1953,8 +1909,7 @@ void ChatWidget::setupSwipeReplyAndBack() {
 				&& (!view->data()->isEphemeral()
 					|| view->data()->out()))
 			|| view->data()->showSimilarChannels()
-			|| (view->data()->isService()
-				&& !ServiceAllowsSwipeReply(view->data()))) {
+			|| view->data()->isService()) {
 			return result;
 		}
 		const auto item = _inner->lookupItemByPoint(
@@ -1974,8 +1929,7 @@ void ChatWidget::setupSwipeReplyAndBack() {
 				? _inner->viewByPosition(still->position())
 				: nullptr;
 			const auto selected = (still && view)
-				? view->selectedReplyQuote(
-					_inner->getSelectedTextSelection(still))
+				? view->selectedQuote(_inner->getSelectedTextSelection(still))
 				: SelectedQuote();
 			const auto exact = selected.item
 				? selected.item
@@ -1990,7 +1944,6 @@ void ChatWidget::setupSwipeReplyAndBack() {
 				.quoteOffset = selected.highlight.quoteOffset,
 				.todoItemId = selected.highlight.todoItemId,
 				.pollOption = selected.highlight.pollOption,
-				.richQuote = selected.highlight.richQuote,
 			});
 		};
 		return result;
@@ -2002,7 +1955,6 @@ void ChatWidget::setupSwipeReplyAndBack() {
 		.update = std::move(update),
 		.init = std::move(init),
 		.dontStart = _inner->touchMaybeSelectingValue(),
-		.handoff = _inner->touchSwipeHandoff(),
 		.skipWheelEvent = [=](not_null<QWheelEvent*> event) {
 			const auto delta = Ui::ScrollDelta(event);
 			if (std::abs(delta.x()) <= std::abs(delta.y())) {
@@ -2018,9 +1970,6 @@ void ChatWidget::setupSwipeReplyAndBack() {
 void ChatWidget::chooseAttach(
 		std::optional<bool> overrideSendImagesAsPhotos) {
 	_choosingAttach = false;
-	if (monoforumReplyRequired()) {
-		return;
-	}
 	if (!session().ephemeralMessages().isEphemeralBotReply(
 			replyTo().messageId)) {
 		if (const auto error = Data::AnyFileRestrictionError(_peer)) {
@@ -2094,6 +2043,14 @@ bool ChatWidget::confirmSendingFiles(
 			}
 			return true;
 		}
+		if (overrideSendImagesAsPhotos == true
+			&& (Storage::ComputeMimeDataState(data)
+				== Storage::MimeDataState::FilesArchive)) {
+			auto list = Ui::PreparedList();
+			list.files.push_back(Storage::PrepareFilesArchive(urls));
+			confirmSendingFiles(std::move(list), QString());
+			return true;
+		}
 		auto list = Storage::PrepareMediaList(
 			urls,
 			st::sendMediaPreviewSize,
@@ -2125,7 +2082,7 @@ bool ChatWidget::confirmSendingFiles(
 		const QString &insertTextOnCancel) {
 	if (_composeControls->confirmMediaEdit(list)) {
 		return true;
-	} else if (monoforumReplyMissing() || showSendingFilesError(list)) {
+	} else if (showSendingFilesError(list)) {
 		return false;
 	}
 
@@ -2135,7 +2092,8 @@ bool ChatWidget::confirmSendingFiles(
 		_composeControls->getTextWithAppliedMarkdown(),
 		_peer,
 		Api::SendType::Normal,
-		sendMenuDetails());
+		sendMenuDetails(),
+		[=](const TextWithTags &text) { _composeControls->setText(text); });
 	box->setReplyTo(_composeControls->replyingToMessage());
 	_sendFilesBox = box.data();
 
@@ -2181,7 +2139,7 @@ bool ChatWidget::checkSendPayment(
 void ChatWidget::sendingFilesConfirmed(
 		std::shared_ptr<Ui::PreparedBundle> bundle,
 		Api::SendOptions options) {
-	if (monoforumReplyMissing() || showSendingFilesError(*bundle)) {
+	if (showSendingFilesError(*bundle)) {
 		return;
 	}
 	const auto ephemeralReply = session().ephemeralMessages()
@@ -2223,7 +2181,7 @@ void ChatWidget::sendingFilesConfirmed(
 		_composeControls->cancelReplyMessage();
 		refreshTopBarActiveChat();
 	}
-	finishSending(options);
+	finishSending();
 }
 
 bool ChatWidget::confirmSendingFiles(
@@ -2315,9 +2273,6 @@ void ChatWidget::checkReplyReturns() {
 void ChatWidget::uploadFile(
 		const QByteArray &fileContent,
 		SendMediaType type) {
-	if (monoforumReplyMissing()) {
-		return;
-	}
 	session().api().sendFile(fileContent, type, prepareSendAction({}));
 }
 
@@ -2357,8 +2312,7 @@ Api::SendAction ChatWidget::prepareSendAction(
 			if (forum->bot()
 				&& Data::IsBotUserCreatesTopics(_history->peer)) {
 				const auto readyRootId = [&]() -> MsgId {
-					const auto id = result.replyTo.messageId;
-					if (id.peer == _history->peer->id) {
+					if (const auto id = result.replyTo.messageId) {
 						if (const auto item = session().data().message(id)) {
 							return item->topicRootId();
 						}
@@ -2368,28 +2322,19 @@ Api::SendAction ChatWidget::prepareSendAction(
 				if (readyRootId) {
 					result.replyTo.topicRootId = readyRootId;
 				} else {
-					const auto existing = _creatingBotTopic.get();
-					const auto topic = existing
-						? existing
-						: forum->reserveNewBotTopic();
-					const auto rootId = topic->rootId();
-					if (!existing) {
-						_creatingBotTopic = topic;
+					if (!_creatingBotTopic) {
+						_creatingBotTopic = forum->reserveNewBotTopic();
 						auto draft = _history->forwardDraft(MsgId(0), PeerId());
 						if (!draft.ids.empty()) {
 							_history->setForwardDraft(MsgId(0), PeerId(), {});
 							_history->setForwardDraft(
-								rootId,
+								_creatingBotTopic->rootId(),
 								PeerId(),
 								std::move(draft));
 						}
 					}
-					if (!result.replyTo.messageId) {
-						result.replyTo.messageId = FullMsgId(
-							_history->peer->id,
-							rootId);
-					}
-					result.replyTo.topicRootId = rootId;
+					result = Api::SendAction(_creatingBotTopic, options);
+					result.replyTo.topicRootId = _creatingBotTopic->rootId();
 				}
 			}
 		}
@@ -2439,13 +2384,32 @@ void ChatWidget::sendVoice(const ComposeControls::VoiceToSend &data) {
 
 	_composeControls->cancelReplyMessage();
 	_composeControls->clearListenState();
-	finishSending(data.options);
+	finishSending();
 }
 
 void ChatWidget::send(Api::SendOptions options) {
-	if (monoforumReplyMissing()) {
-		return;
-	} else if (const auto page = _composeControls->shownRichMessage()) {
+	if (!_composeControls->isEditingMessage()
+		&& !options.scheduled
+		&& !options.silent) {
+		const auto reply = _composeControls->replyingToMessage();
+		const auto replyToId = (reply.messageId.peer == _history->peer->id)
+			? reply.messageId.msg
+			: MsgId();
+		const auto command = FreshPlugins::RunCommand(
+			controller(),
+			_history->peer,
+			_repliesRootId,
+			replyToId,
+			_composeControls->getTextWithAppliedMarkdown().text);
+		if (command == FreshPlugins::CommandResult::Sent) {
+			// The plugin answers to the reply, like a sent message would.
+			_composeControls->clear(!replyToId);
+			return;
+		} else if (command == FreshPlugins::CommandResult::Refused) {
+			return;
+		}
+	}
+	if (const auto page = _composeControls->shownRichMessage()) {
 		sendRichDraft(page, options);
 		return;
 	}
@@ -2607,7 +2571,7 @@ void ChatWidget::sendRichDraft(
 		_repliesRootId,
 		Api::SendProgressType::Typing,
 		-1);
-	finishSending(options);
+	finishSending();
 }
 
 void ChatWidget::sendRichDraftWithoutFormatting(
@@ -2626,38 +2590,6 @@ void ChatWidget::sendRichDraftWithoutFormatting(
 		options,
 		nullptr);
 	_composeControls->applyCloudDraft();
-}
-
-void ChatWidget::sendReplyToForward(Api::SendOptions options) {
-	if (!_canSendMessages || monoforumReplyMissing()) {
-		return;
-	}
-	const auto action = prepareSendAction(options);
-	const auto withPaymentApproved = [=](int approved) {
-		auto copy = options;
-		copy.starsApproved = approved;
-		sendReplyToForward(copy);
-	};
-	const auto sent = Api::SendForwardWithReply({
-		.show = controller()->uiShow(),
-		.action = action,
-		.text = _composeControls->getTextWithAppliedMarkdown(),
-		.webPage = _composeControls->webPageDraft(),
-		.checkPayment = [=](int messagesCount) {
-			return checkSendPayment(
-				messagesCount,
-				action.options,
-				withPaymentApproved);
-		},
-		.forwarded = crl::guard(this, [=](FullMsgId id) {
-			replyToMessage(FullReplyTo{ .messageId = id });
-		}),
-	});
-	if (sent) {
-		_cornerButtons.clearReplyReturns();
-		_composeControls->clear();
-		finishSending(options);
-	}
 }
 
 void ChatWidget::sendTextWithTags(
@@ -2718,23 +2650,16 @@ void ChatWidget::sendTextWithTags(
 	const auto nextLocalMessageId = session().data().nextLocalMessageId();
 	const auto hasText = !message.textWithTags.text.trimmed().isEmpty();
 
-	const auto field = _composeControls->fieldForMention();
-	auto wasScrollBottom = std::optional<int>();
-	if (field && hasText && message.webPage.url.isEmpty()) {
-		auto from = Ui::PrepareTextSending(
-			field,
-			textWithTags,
-			nextLocalMessageId,
-			(options.scheduled != 0));
-		if (from) {
-			if (from->fieldText
-				&& !_scroll->isHidden()
-				&& _inner->loadedAtBottom()
-				&& _scroll->scrollTop() >= _scroll->scrollTopMax()) {
-				wasScrollBottom = _scroll->y() + _scroll->height();
-			}
-			controller()->sendingAnimation().appendSending(std::move(*from));
-		}
+	if (const auto field = _composeControls->fieldForMention(); field
+		&& hasText
+		&& message.webPage.url.isEmpty()
+		&& (field->document()->size().height() <= field->height())) {
+		controller()->sendingAnimation().appendSending({
+			.type = Ui::MessageSendingAnimationFrom::Type::Text,
+			.localId = nextLocalMessageId,
+			.globalStartGeometry = field->mapToGlobal(
+				Rect(field->size())),
+		});
 	}
 
 	const auto justMarkingAsRead = !hasText
@@ -2754,14 +2679,7 @@ void ChatWidget::sendTextWithTags(
 	//_saveDraftStart = crl::now();
 	//onDraftSave();
 
-	finishSending(options);
-	if (wasScrollBottom) {
-		const auto lift = _scroll->y() + _scroll->height() - *wasScrollBottom;
-		const auto item = session().data().message(_peer, nextLocalMessageId);
-		if (item && lift > 0) {
-			_inner->liftItemReveal(item, lift);
-		}
-	}
+	finishSending();
 	if (done) {
 		done();
 	}
@@ -3281,7 +3199,6 @@ bool ChatWidget::sendExistingDocument(
 		}
 	}
 
-	const auto options = messageToSend.action.options;
 	Api::SendExistingDocument(
 		std::move(messageToSend),
 		document,
@@ -3289,7 +3206,7 @@ bool ChatWidget::sendExistingDocument(
 
 	_composeControls->clearFieldAfterStickerSend();
 	_composeControls->cancelReplyMessage();
-	finishSending(options);
+	finishSending();
 	return true;
 }
 
@@ -3300,9 +3217,6 @@ void ChatWidget::sendExistingPhoto(not_null<PhotoData*> photo) {
 bool ChatWidget::sendExistingPhoto(
 		not_null<PhotoData*> photo,
 		Api::SendOptions options) {
-	if (monoforumReplyMissing()) {
-		return false;
-	}
 	const auto ephemeralReply = session().ephemeralMessages()
 		.isEphemeralBotReply(replyTo().messageId);
 	const auto error = !ephemeralReply
@@ -3336,7 +3250,7 @@ bool ChatWidget::sendExistingPhoto(
 		photo);
 
 	_composeControls->cancelReplyMessage();
-	finishSending(options);
+	finishSending();
 	return true;
 }
 
@@ -3365,8 +3279,7 @@ void ChatWidget::sendInlineResult(
 		not_null<UserData*> bot,
 		Api::SendOptions options,
 		std::optional<MsgId> localMessageId) {
-	if (monoforumReplyMissing()
-		|| ShowEphemeralReplyTextOnlyError(
+	if (ShowEphemeralReplyTextOnlyError(
 			controller()->uiShow(),
 			&session(),
 			replyTo().messageId)) {
@@ -3399,14 +3312,14 @@ void ChatWidget::sendInlineResult(
 	//onDraftSave();
 
 	bot->session().recentInlineBots().bump(bot);
-	finishSending(options);
+	finishSending();
 }
 
 SendMenu::Details ChatWidget::sendMenuDetails() const {
 	using Type = SendMenu::Type;
 	const auto ephemeralReply = session().ephemeralMessages()
 		.isEphemeralBotReply(replyTo().messageId);
-	const auto type = (monoforumReplyMissing() || ephemeralReply)
+	const auto type = ephemeralReply
 		? Type::Disabled
 		: (mode() != Mode::History)
 		? ((_topic && !_peer->starsPerMessageChecked())
@@ -3419,6 +3332,9 @@ SendMenu::Details ChatWidget::sendMenuDetails() const {
 		: HistoryView::CanScheduleUntilOnline(_peer)
 		? Type::ScheduledToUser
 		: Type::Scheduled;
+	const auto aiComposeAllowed =
+		!_composeControls->getTextWithAppliedMarkdown().text.isEmpty()
+		&& !session().data().aiComposeTones().list().empty();
 	return SendMenu::Details{
 		.type = type,
 		.barePeerId = (_sublist
@@ -3426,6 +3342,7 @@ SendMenu::Details ChatWidget::sendMenuDetails() const {
 			: _history)->peer->id.value,
 		.bareTopicRootId = _topic ? _topic->rootId().bare : 0,
 		.effectAllowed = _peer->isUser(),
+		.aiComposeAllowed = aiComposeAllowed,
 	};
 }
 
@@ -3890,16 +3807,11 @@ void ChatWidget::showAtEnd() {
 	showAtPosition(Data::MaxMessagePosition);
 }
 
-void ChatWidget::finishSending(const Api::SendOptions &options) {
+void ChatWidget::finishSending() {
 	_composeControls->hidePanelsAnimated();
-	if (_supportAutocomplete) {
-		_supportAutocomplete->hide();
-	}
 	//if (_previewData && _previewData->pendingTill) previewCancel();
 	doSetInnerFocus();
-	if (!options.scheduled && !_inner->sendingLandingAtBottom()) {
-		showAtEnd();
-	}
+	showAtEnd();
 	refreshTopBarActiveChat();
 	if (_keyboard
 			&& !_keyboard->hasMarkup()
@@ -3907,41 +3819,6 @@ void ChatWidget::finishSending(const Api::SendOptions &options) {
 			&& !_kbReplyTo) {
 		toggleBotKeyboard(true);
 	}
-}
-
-void ChatWidget::setupSendingLanding() {
-	for (const auto child : _scroll->children()) {
-		if (const auto bar = dynamic_cast<Ui::ElasticScrollBar*>(child)) {
-			base::install_event_filter(bar, [=](not_null<QEvent*> e) {
-				if (e->type() == QEvent::MouseButtonPress) {
-					_inner->sendingLandingUserScroll();
-				}
-				return base::EventFilterResult::Continue;
-			});
-		}
-	}
-	session().data().newItemAdded(
-	) | rpl::filter([=](not_null<HistoryItem*> item) {
-		return showsSendingItem(item);
-	}) | rpl::on_next([=](not_null<HistoryItem*> item) {
-		_inner->armSendingLanding(item);
-		if (!_inner->sendingLandingAtBottom()) {
-			showAtEnd();
-		}
-	}, lifetime());
-}
-
-bool ChatWidget::showsSendingItem(not_null<HistoryItem*> item) const {
-	if (!item->isSending()
-		|| item->isScheduled()
-		|| item->history() != _history) {
-		return false;
-	} else if (_sublist) {
-		return item->savedSublist() == _sublist;
-	} else if (_repliesRootId) {
-		return item->inThread(_repliesRootId);
-	}
-	return true;
 }
 
 void ChatWidget::showAtPosition(
@@ -3954,9 +3831,6 @@ void ChatWidget::showAtPosition(
 		Data::MessagePosition position,
 		FullMsgId originItemId,
 		const Window::SectionShow &params) {
-	if (mode() == Mode::History) {
-		_inner->overrideInitialScroll(nullptr);
-	}
 	_lastShownAt = position.fullId;
 	controller()->setActiveChatEntry(activeChat());
 	const auto ignore = _repliesRootId
@@ -4028,9 +3902,6 @@ QPixmap ChatWidget::grabForShowAnimation(const Window::SectionSlideParams &param
 	if (params.fromBottom && _subsectionTabs) {
 		_subsectionTabs->hide();
 	}
-	if (_supportAutocomplete) {
-		_supportAutocomplete->hide();
-	}
 	auto result = Ui::GrabWidget(this);
 	if (hideTopBarShadow) {
 		_topBarShadow->show();
@@ -4055,7 +3926,6 @@ void ChatWidget::doSetInnerFocus() {
 		_chooseTheme->setFocus();
 	} else if (!_inner->getSelectedText().rich.text.isEmpty()
 		|| !_inner->getSelectedItems().empty()
-		|| _inner->wasSelectedText()
 		|| !_composeControls->focus()) {
 		_inner->setFocus();
 	}
@@ -4239,12 +4109,6 @@ bool ChatWidget::confirmSendingFiles(not_null<const QMimeData*> data) {
 	return confirmSendingFiles(data, std::nullopt);
 }
 
-void ChatWidget::insertTextAtCursor(const QString &text) {
-	if (const auto field = _composeControls->fieldForMention()) {
-		Menu::InsertTextAtCursor(field, text);
-	}
-}
-
 bool ChatWidget::confirmSendingFiles(
 		const QStringList &files,
 		const QString &insertTextOnCancel) {
@@ -4264,7 +4128,21 @@ void ChatWidget::saveHistoryScrollState(const ListMemento &state) {
 		return;
 	}
 	const auto migrated = _history->migrateFrom();
+	const auto aroundPosition = state.aroundPosition();
 	const auto scrollTopState = state.scrollTopState();
+	const auto useAroundPosition = scrollTopState.item
+		|| (aroundPosition == Data::UnreadMessagePosition)
+		|| (aroundPosition == Data::MaxMessagePosition);
+	_history->showAtMsgId = (useAroundPosition
+		? ShowAtMsgIdFromPosition(_history, aroundPosition)
+		: std::nullopt).value_or((_lastShownAt
+		&& migrated
+		&& (_lastShownAt.peer == migrated->peer->id)
+		&& IsServerMsgId(_lastShownAt.msg))
+		? -_lastShownAt.msg
+		: _lastShownAt
+		? _lastShownAt.msg
+		: ShowAtUnreadMsgId);
 	const auto atBottom = (_scroll->scrollTop() >= _scroll->scrollTopMax())
 		&& _inner->loadedAtBottomKnown()
 		&& _inner->loadedAtBottom();
@@ -4397,7 +4275,7 @@ void ChatWidget::subscribeToSublist() {
 
 	_sublist->destroyed(
 	) | rpl::on_next([=] {
-		sublistDestroyed();
+		closeCurrent();
 	}, lifetime());
 
 	unreadCountUpdated();
@@ -4442,9 +4320,6 @@ void ChatWidget::unreadCountUpdated() {
 }
 
 void ChatWidget::restoreState(not_null<ChatMemento*> memento) {
-	if (mode() == Mode::History) {
-		_inner->overrideInitialScroll(nullptr);
-	}
 	if (auto replies = memento->getReplies()) {
 		setReplies(std::move(replies));
 	} else if (!_replies && _repliesRootId) {
@@ -4468,15 +4343,6 @@ void ChatWidget::restoreState(not_null<ChatMemento*> memento) {
 			}
 			const auto top = std::max(view->y() - st::topBarHeight, 0);
 			listScrollTo(top);
-			return true;
-		});
-	}
-	if (mode() == Mode::History
-		&& !memento->highlightId()
-		&& (memento->list()->aroundPosition() == Data::MaxMessagePosition)
-		&& !memento->list()->scrollTopState().item) {
-		_inner->overrideInitialScroll([=] {
-			listScrollTo(_scroll->scrollTopMax());
 			return true;
 		});
 	}
@@ -4621,15 +4487,7 @@ void ChatWidget::updateControlsGeometry() {
 		if (wasAtBottom) {
 			_scroll->scrollToY(_scroll->scrollTopMax());
 		} else if (newScrollDelta && _scroll->scrollTop()) {
-			const auto requested = _scroll->scrollTop() + *newScrollDelta;
-			const auto target = _scroll->computeScrollToY(requested);
-			const auto now = _scroll->scrollTop();
-			// Past an edge ElasticScroll may not apply the computed target.
-			if (now >= 0 && now <= _scroll->scrollTopMax()) {
-				// Scrolling can re-enter layout and re-pin the collapse.
-				_inner->shiftScrollBaseline(target - now);
-			}
-			_scroll->scrollToY(requested);
+			_scroll->scrollToY(_scroll->scrollTop() + *newScrollDelta);
 		}
 		updateInnerVisibleArea();
 	}
@@ -4815,12 +4673,11 @@ void ChatWidget::showFinishedHook() {
 			_inner->setFocus();
 		}
 		_composeControls->hide();
+		if (_supportAutocomplete) {
+			_supportAutocomplete->hide();
+		}
 	} else {
 		_composeControls->showFinished();
-	}
-	if (_supportAutocomplete) {
-		// showChildren() reveals it, but only the Tab request may open it.
-		_supportAutocomplete->hide();
 	}
 	_inner->showFinished();
 	updateSubsectionTabsGeometry();
@@ -4901,9 +4758,7 @@ void ChatWidget::listCancelRequest() {
 		toggleChooseChatTheme(_peer, false);
 		return;
 	}
-	if (_inner
-		&& (!_inner->getSelectedItems().empty()
-			|| !_inner->getSelectedText().rich.text.isEmpty())) {
+	if (_inner && !_inner->getSelectedItems().empty()) {
 		clearSelected();
 		return;
 	} else if (_composeControls->handleCancelRequest()) {
@@ -5351,14 +5206,6 @@ void ChatWidget::listSelectionChanged(SelectedItems &&items) {
 	}
 }
 
-void ChatWidget::listTextSelectionUpdated() {
-	if (controller()->isLayerShown() || Core::App().passcodeLocked()) {
-		return;
-	} else if (!_inner->hasFocus() || !Ui::ScreenReaderModeActive()) {
-		doSetInnerFocus();
-	}
-}
-
 void ChatWidget::listMarkReadTill(not_null<HistoryItem*> item) {
 	if (_replies) {
 		_replies->readTill(item);
@@ -5431,34 +5278,21 @@ MessagesBarData ChatWidget::listMessagesBar(
 	const auto migrated = (_replies || _sublist)
 		? nullptr
 		: _history->migrateFrom();
-	const auto migratedUnread = migrated
-		&& (migrated->unreadCount() > 0)
-		&& migrated->inboxReadTillKnown();
-	const auto migratedTill = migrated ? migrated->inboxReadTillId() : MsgId();
-	const auto historyUnread = !_replies
-		&& !_sublist
-		&& (_history->unreadCount() > 0)
-		&& !_history->amMonoforumAdmin()
-		&& _history->inboxReadTillKnown();
-	const auto historyTill = _history->inboxReadTillId();
-	if (!_replies && !_sublist && !migratedUnread && !historyUnread) {
+	const auto migratedTill = (migrated && migrated->unreadCount() > 0)
+		? migrated->inboxReadTillId()
+		: 0;
+	const auto historyTill = (_replies
+		|| _sublist
+		|| !_history->unreadCount()
+		|| _history->amMonoforumAdmin())
+		? 0
+		: _history->inboxReadTillId();
+	if (!_replies && !_sublist && !migratedTill && !historyTill) {
 		return {};
 	}
 	const auto hidden = (_replies && (repliesTill < 2))
 		|| (_sublist && (sublistTill < 2));
-	const auto boundaryHistory = migratedUnread
-		? migrated
-		: historyUnread
-		? _history.get()
-		: nullptr;
-	const auto boundaryTill = migratedUnread ? migratedTill : historyTill;
-	const auto boundaryIndex = boundaryHistory
-		? boundaryHistory->maybeMessages()
-		: nullptr;
-	const auto boundaryIds = boundaryIndex
-		? boundaryIndex->snapshot({ boundaryTill + 1, 0, 0 }).messageIds
-		: base::flat_set<MsgId>();
-	auto readBoundaryLoaded = _inner->loadedAtTop();
+	auto skippedReadIncoming = false;
 	for (auto i = 0, count = int(elements.size()); i != count; ++i) {
 		const auto item = elements[i]->data();
 		if (!item->isRegular()
@@ -5469,8 +5303,8 @@ MessagesBarData ChatWidget::listMessagesBar(
 		const auto inHistory = (item->history() == _history);
 		const auto unread = (_replies && item->id > repliesTill)
 			|| (_sublist && item->id > sublistTill)
-			|| (migratedUnread && (inHistory || item->id > migratedTill))
-			|| (historyUnread && inHistory && item->id > historyTill);
+			|| (migratedTill && (inHistory || item->id > migratedTill))
+			|| (historyTill && inHistory && item->id > historyTill);
 		if (unread
 			&& (_replies || _sublist)
 			&& (markLastAsRead
@@ -5489,12 +5323,13 @@ MessagesBarData ChatWidget::listMessagesBar(
 			}
 			continue;
 		}
-		if (!unread
-			|| ((item->history() == boundaryHistory)
-				&& boundaryIds.contains(item->id))) {
-			readBoundaryLoaded = true;
+		if (!item->out() && !unread) {
+			skippedReadIncoming = true;
 		}
-		if (!unread || item->out()) {
+		if (item->out()) {
+			continue;
+		}
+		if (!unread) {
 			continue;
 		}
 		if (markLastAsRead) {
@@ -5504,7 +5339,7 @@ MessagesBarData ChatWidget::listMessagesBar(
 			listMarkReadTill(item);
 			continue;
 		}
-		if (!readBoundaryLoaded && !_replies && !_sublist) {
+		if (!skippedReadIncoming && !_replies && !_sublist) {
 			return {};
 		}
 		return {
@@ -5652,7 +5487,7 @@ void ChatWidget::sendBotCommand(
 			markKeyboardUsed();
 		}
 	}
-	finishSending(options);
+	finishSending();
 }
 
 void ChatWidget::updateBotKeyboard(History *h, bool force) {
@@ -6202,9 +6037,6 @@ void ChatWidget::refreshAboutView(bool force) {
 				|| user->isFullLoaded()) {
 				refresh();
 			} else {
-				if (force) {
-					destroy();
-				}
 				session().api().requestFullPeer(user);
 			}
 		} else {
@@ -6235,9 +6067,7 @@ void ChatWidget::clearSelected() {
 
 void ChatWidget::setupDragArea() {
 	const auto filter = [=](const auto &d) {
-		if (!_history
-			|| _composeControls->isRecording()
-			|| monoforumReplyRequired()) {
+		if (!_history || _composeControls->isRecording()) {
 			return false;
 		}
 		return CanSendResolved(
@@ -6290,6 +6120,12 @@ void ChatWidget::setupShortcuts() {
 			_topBar->showPeerMenu();
 			return true;
 		});
+		_stash->canExchange()
+			&& request->check(Command::StashMessage, 1)
+			&& request->handle([=] {
+				_stash->exchange();
+				return true;
+			});
 		_canSendMessages
 			&& request->check(Command::ShowScheduled, 1)
 			&& request->handle([=] {
@@ -6309,13 +6145,6 @@ void ChatWidget::setupShortcuts() {
 				return true;
 			});
 		}
-		_stash
-			&& _stash->canExchange()
-			&& request->check(Command::StashMessage, 1)
-			&& request->handle([=] {
-				_stash->exchange();
-				return true;
-			});
 		if ((mode() == Mode::History) && session().supportMode()) {
 			request->check(Command::SupportToggleMuted)
 				&& request->handle([=] {
@@ -6356,10 +6185,7 @@ void ChatWidget::setupComposeStash() {
 			cancelSuggestPost();
 			_composeControls->updateForwarding();
 		},
-		.openFiles = [=](Ui::PreparedList &list) -> SendFilesBox* {
-			if (showSendingFilesError(list)) {
-				return nullptr;
-			}
+		.openFiles = [=](Ui::PreparedList &list) {
 			return confirmSendingFiles(std::move(list), QString())
 				? _sendFilesBox.data()
 				: nullptr;

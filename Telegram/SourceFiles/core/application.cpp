@@ -107,12 +107,29 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/cached_webview_availability.h"
 #include "test/test_agent.h"
 
+#include <QtCore/QFile>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QMimeDatabase>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QScreen>
 
 #include <ksandbox.h>
+
+#include "ayu/features/passcode_guard/lock_background.h"
+#include "ayu/features/passcode_guard/lock_triggers.h"
+#include "ayu/features/plugins/plugins_service.h"
+#include "ayu/features/passcode_guard/passcode_guard.h"
+#include "ayu/ayu_infra.h"
+#include "ayu/ayu_settings.h"
+#include "ayu/ayu_ui_settings.h"
+#include "ayu/data/ayu_database.h"
+#include "ayu/data/messages_storage.h"
+#include "ayu/features/fake_passcode/fake_passcode.h"
+#include "ayu/secret/secret_policy.h"
+#include "ayu/utils/crash_trace.h"
+#include "ayu/utils/debug_logging.h"
+#include "ayu/features/streamer_mode/streamer_mode.h"
+
 
 namespace Core {
 namespace {
@@ -287,7 +304,11 @@ Application::~Application() {
 	closeAdditionalWindows();
 
 	_private->proxyRotation = nullptr;
+	FreshPlugins::Stop();
+	AyuMessages::flushPending();
 	_domain->finish();
+	AyuDatabase::finish();
+	AyuMessages::clearOpenedMedia();
 	MTP::WebProxy::Transport::Shutdown();
 
 	Local::finish();
@@ -317,6 +338,16 @@ void Application::run() {
 
 	startLocalStorage();
 
+	const auto traceDirectory = cWorkingDir() + u"tdata"_q;
+	if (FreshDebugLogging::Enabled()) {
+		FreshCrashTrace::Install(traceDirectory);
+	} else {
+		Logs::removeFiles();
+		FreshCrashTrace::Remove(traceDirectory);
+	}
+
+	// WHY: the design style picks the base font, so it is needed before the fonts start.
+	AyuUiSettings::setDesignStyle(AyuSettings::getInstance().designStyle());
 	style::SetCustomFont(settings().customFontFamily());
 	style::internal::StartFonts();
 
@@ -344,6 +375,7 @@ void Application::run() {
 	_translator = std::make_unique<Lang::Translator>();
 	QCoreApplication::instance()->installTranslator(_translator.get());
 
+	AyuInfra::init();
 	style::StartManager(cScale());
 	Ui::Accessible::Init();
 	Ui::InitTextOptions();
@@ -356,7 +388,6 @@ void Application::run() {
 	Media::Player::start(_audio.get());
 	Media::Encode::ClearStaleTempFiles();
 	Storage::ClearStaleArchiveFiles();
-	Webview::ClearStaleTemporaryStorage();
 
 	if (MediaControlsManager::Supported()) {
 		_mediaControlsManager = std::make_unique<MediaControlsManager>();
@@ -397,6 +428,16 @@ void Application::run() {
 	_windows.emplace(nullptr, std::make_unique<Window::Controller>());
 	setLastActiveWindow(_windows.front().second.get());
 	_windowInSettings = _lastActivePrimaryWindow = _lastActiveWindow;
+
+	{
+		const auto widget = _lastActiveWindow->widget();
+		widget->screenValue(
+		) | rpl::on_next([=](not_null<QScreen*> screen) {
+			Sandbox::Instance().screenChangedFor(
+				screen,
+				widget->devicePixelRatioF());
+		}, _lifetime);
+	}
 
 	_domain->activeChanges(
 	) | rpl::on_next([=](not_null<Main::Account*> account) {
@@ -443,6 +484,8 @@ void Application::run() {
 
 	startDomain();
 	startTray();
+	FreshLockTriggers::Init();
+	FreshPlugins::Start();
 
 	_lastActivePrimaryWindow->firstShow();
 
@@ -548,6 +591,8 @@ void Application::showOpenGLCrashNotification() {
 }
 
 void Application::startDomain() {
+	// WHY: the decrypted copies left by a crash go before anything else.
+	AyuMessages::releaseOpenedMedia();
 	const auto state = _domain->start(QByteArray());
 	if (state != Storage::StartResult::IncorrectPasscodeLegacy) {
 		// In case of non-legacy passcoded app all global settings are ready.
@@ -605,6 +650,10 @@ void Application::processCreatedWindow(
 	}
 	window->openInMediaViewRequests(
 	) | rpl::start_to_stream(_openInMediaViewRequests, window->lifetime());
+
+	if (AyuSettings::getInstance().streamerMode()) {
+		AyuFeatures::StreamerMode::hideWidgetWindow(window->widget());
+	}
 }
 
 void Application::startMediaView() {
@@ -1010,6 +1059,9 @@ void Application::startEmojiImageLoader() {
 
 void Application::setScreenIsLocked(bool locked) {
 	_screenIsLocked = locked;
+	if (locked) {
+		FreshLockTriggers::SystemLocked();
+	}
 }
 
 bool Application::screenIsLocked() const {
@@ -1347,7 +1399,7 @@ bool Application::openInternalUrl(const QString &url, QVariant context) {
 }
 
 QString Application::changelogLink() const {
-	return u"https://telegramdesktop.github.io/tdesktop/changelog/"_q;
+	return u"https://github.com/Snowy-Fluffy/freshGram/releases"_q;
 }
 
 bool Application::openCustomUrl(
@@ -1404,6 +1456,8 @@ void Application::updateWindowTitles() {
 }
 
 void Application::lockByPasscode() {
+	FreshFakePasscode::OnLock();
+	AyuMessages::releaseOpenedMedia();
 	_passcodeLock = true;
 	enumerateWindows([&](not_null<Window::Controller*> w) {
 		w->setupPasscodeLock();
@@ -1425,10 +1479,12 @@ void Application::unlockPasscode() {
 	enumerateWindows([&](not_null<Window::Controller*> w) {
 		w->clearPasscodeLock();
 	});
+	FreshFakePasscode::RunPending();
+	FreshLockBackground::Clear();
 }
 
 void Application::clearPasscodeLock() {
-	cSetPasscodeBadTries(0);
+	FreshPasscodeGuard::RegisterSuccess();
 	_passcodeLock = false;
 }
 
@@ -1523,6 +1579,7 @@ void Application::checkAutoLockIn(crl::time time) {
 }
 
 void Application::localPasscodeChanged() {
+	FreshSecret::HandlePasscodeChange();
 	_shouldLockAt = 0;
 	_autoLockTimer.cancel();
 	checkAutoLock(crl::now());
@@ -1541,6 +1598,8 @@ void Application::reseedWindowInSettings() {
 
 bool Application::hasActiveWindow(not_null<Main::Session*> session) const {
 	if (Quitting() || !_lastActiveWindow) {
+		return false;
+	} else if (Main::Session::debugFocus) {
 		return false;
 	} else if (_calls->hasActivePanel(session)) {
 		return true;
@@ -2190,7 +2249,7 @@ void Application::RegisterUrlScheme() {
 		.arguments = arguments,
 		.protocol = u"tg"_q,
 		.protocolName = u"Telegram Link"_q,
-		.shortAppName = u"tdesktop"_q,
+		.shortAppName = u"freshGram"_q,
 		.longAppName = QCoreApplication::applicationName(),
 		.displayAppName = AppName.utf16(),
 		.displayAppDescription = AppName.utf16(),

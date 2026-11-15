@@ -32,6 +32,8 @@ public:
 	[[nodiscard]] bool toggled() const;
 	[[nodiscard]] rpl::producer<bool> toggledChanges() const;
 	void setToggleLocked(bool locked);
+	void setToggleHidden(bool hidden);
+	void setIconColor(const style::color *color);
 	void finishAnimating();
 
 protected:
@@ -59,12 +61,14 @@ private:
 	std::unique_ptr<Ui::ToggleView> _toggle;
 	const style::icon *_iconForeground = nullptr;
 	const style::color *_iconBackground = nullptr;
+	const style::color *_iconColor = nullptr;
 	const std::optional<QBrush> _iconBackgroundBrush;
 	int _titleWidth = 0;
 	int _descriptionWidth = 0;
 	int _descriptionTop = 0;
 	int _descriptionHeight = 0;
 	bool _toggleLocked = false;
+	bool _toggleHidden = false;
 
 };
 

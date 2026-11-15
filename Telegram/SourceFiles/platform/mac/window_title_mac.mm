@@ -79,15 +79,7 @@ void PreviewWindowTitle(Painter &p, const style::palette &palette, QRect body, i
 	p.setPen(st::titleFgActive[palette]);
 	p.setFont(font);
 
-	if (WindowTitleAlignsLeft()) {
-		constexpr auto kTrafficLightsWidth = 8 + 3 * (12 + 8);
-		p.drawText(
-			titleRect.adjusted(kTrafficLightsWidth, 0, 0, 0),
-			u"Telegram"_q,
-			style::al_left);
-	} else {
-		p.drawText(titleRect, u"Telegram"_q, style::al_center);
-	}
+	p.drawText(titleRect, u"freshGram"_q, style::al_center);
 
 	auto isGraphite = ([NSColor currentControlTint] == NSGraphiteControlTint);
 	auto buttonSkip = 8;
@@ -125,7 +117,7 @@ void PreviewWindowTitle(Painter &p, const style::palette &palette, QRect body, i
 		maximize);
 }
 
-void PreviewWindowFramePaint(QImage &preview, const style::palette &palette, QColor bg, QRect body, int outerWidth) {
+void PreviewWindowFramePaint(QImage &preview, const style::palette &palette, QRect body, int outerWidth) {
 	auto retina = style::DevicePixelRatio();
 	auto titleHeight = PreviewTitleHeight();
 	{
@@ -159,7 +151,7 @@ void PreviewWindowFramePaint(QImage &preview, const style::palette &palette, QCo
 			inner.height() * retina),
 			corners);
 	rounded.setDevicePixelRatio(style::DevicePixelRatio());
-	preview.fill(bg);
+	preview.fill(st::themePreviewBg->c);
 
 	auto topLeft = st::macWindowShadowTopLeft.instance(QColor(0, 0, 0), 100);
 	auto topRight = topLeft.mirrored(true, false);

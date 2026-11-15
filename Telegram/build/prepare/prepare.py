@@ -110,9 +110,12 @@ elif (win64):
         'X8664': 'x64',
     })
 elif (winarm):
+    newVisualStudio = os.environ.get('VisualStudioVersion', '').startswith('18.')
     environment.update({
         'SPECIAL_TARGET': 'winarm',
         'X8664': 'ARM64',
+        'ARM_TOOLSET': 'v145' if newVisualStudio else 'v143',
+        'ARM_VPX_TOOLCHAIN': 'arm64-win64-vs17-v145' if newVisualStudio else 'arm64-win64-vs17',
     })
 elif (mac):
     macToolchain = pathlib.Path(rootDir) / 'Toolchains/CommandLineTools-26.6'
@@ -622,7 +625,7 @@ win:
     cd lzma\\C\\Util\\LzmaLib
     SET "ToolsetProp="
 winarm:
-    SET "ToolsetProp=/property:PlatformToolset=v145"
+    SET "ToolsetProp=/property:PlatformToolset=%ARM_TOOLSET%"
 win:
     msbuild -m LzmaLib.sln /property:Configuration=Debug /property:Platform="$X8664" %ToolsetProp%
 release:
@@ -814,7 +817,7 @@ stage('libiconv', """
 mac:
     VERSION=1.18
     rm -f libiconv.tar.gz
-    wget --timeout=30 --tries=2 -O libiconv.tar.gz ftp://ftp.gnu.org/gnu/libiconv/libiconv-$VERSION.tar.gz || wget -O libiconv.tar.gz https://ftp.gnu.org/pub/gnu/libiconv/libiconv-$VERSION.tar.gz
+    wget --timeout=30 --tries=2 -O libiconv.tar.gz https://ftpmirror.gnu.org/libiconv/libiconv-$VERSION.tar.gz || wget --timeout=30 --tries=2 -O libiconv.tar.gz https://mirrors.kernel.org/gnu/libiconv/libiconv-$VERSION.tar.gz || wget --timeout=30 --tries=2 -O libiconv.tar.gz ftp://ftp.gnu.org/gnu/libiconv/libiconv-$VERSION.tar.gz || wget --timeout=30 --tries=3 -O libiconv.tar.gz https://ftp.gnu.org/pub/gnu/libiconv/libiconv-$VERSION.tar.gz
     rm -rf libiconv-$VERSION
     tar -xvzf libiconv.tar.gz
     rm libiconv.tar.gz
@@ -1098,7 +1101,7 @@ win32:
 win64:
     SET "TOOLCHAIN=x86_64-win64-vs17"
 winarm:
-    SET "TOOLCHAIN=arm64-win64-vs17-v145"
+    SET "TOOLCHAIN=%ARM_VPX_TOOLCHAIN%"
 win:
 depends:patches/build_libvpx_win.sh
     bash --login ../patches/build_libvpx_win.sh
@@ -1523,7 +1526,7 @@ win64:
     SET "FolderPostfix=_x64"
 winarm:
     SET "FolderPostfix=_ARM64"
-    SET "ToolsetProp=/property:PlatformToolset=v145"
+    SET "ToolsetProp=/property:PlatformToolset=%ARM_TOOLSET%"
 win:
 depends:python/Scripts/activate.bat
     %THIRDPARTY_DIR%\\python\\Scripts\\activate.bat

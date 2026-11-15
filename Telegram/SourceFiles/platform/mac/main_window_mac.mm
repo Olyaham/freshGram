@@ -44,6 +44,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <IOKit/IOKitLib.h>
 #include <IOKit/hidsystem/ev_keymap.h>
 
+#include "ayu/ayu_settings.h"
+#include "ayu/features/passcode_guard/lock_triggers.h"
+
+
 @interface MainWindowObserver : NSObject {
 }
 
@@ -54,6 +58,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #endif // Qt < 6.5.0
 - (void) screenIsLocked:(NSNotification *)aNotification;
 - (void) screenIsUnlocked:(NSNotification *)aNotification;
+- (void) systemWillSleep:(NSNotification *)aNotification;
 
 @end // @interface MainWindowObserver
 
@@ -124,11 +129,21 @@ private:
 #endif // Qt < 6.5.0
 
 - (void) screenIsLocked:(NSNotification *)aNotification {
-	Core::App().setScreenIsLocked(true);
+	Core::Sandbox::Instance().customEnterFromEventLoop([&] {
+		Core::App().setScreenIsLocked(true);
+	});
 }
 
 - (void) screenIsUnlocked:(NSNotification *)aNotification {
-	Core::App().setScreenIsLocked(false);
+	Core::Sandbox::Instance().customEnterFromEventLoop([&] {
+		Core::App().setScreenIsLocked(false);
+	});
+}
+
+- (void) systemWillSleep:(NSNotification *)aNotification {
+	Core::Sandbox::Instance().customEnterFromEventLoop([&] {
+		FreshLockTriggers::SystemLocked();
+	});
 }
 
 @end // @implementation MainWindowObserver
@@ -161,6 +176,7 @@ MainWindow::Private::Private(not_null<MainWindow*> window)
 	@autoreleasepool {
 
 	[[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:_observer selector:@selector(activeSpaceDidChange:) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
+	[[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:_observer selector:@selector(systemWillSleep:) name:NSWorkspaceWillSleepNotification object:nil];
 #if QT_VERSION < QT_VERSION_CHECK(6, 5, 0)
 	[[NSDistributedNotificationCenter defaultCenter] addObserver:_observer selector:@selector(darkModeChanged:) name:Q2NSString(strNotificationAboutThemeChange()) object:nil];
 #endif // Qt < 6.5.0
@@ -304,7 +320,9 @@ void MainWindow::unreadCounterChangedHook() {
 }
 
 void MainWindow::updateDockCounter() {
-	const auto counter = Core::App().unreadBadge();
+	const auto counter = AyuSettings::getInstance().hideNotificationBadge()
+		? 0
+		: Core::App().unreadBadge();
 
 	const auto string = !counter
 		? QString()

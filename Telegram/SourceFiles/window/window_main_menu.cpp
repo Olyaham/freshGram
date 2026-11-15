@@ -11,8 +11,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/event_filter.h"
 #include "base/qt_signal_producer.h"
 #include "boxes/about_box.h"
-#include "core/update_channel.h"
 #include "boxes/contacts_box.h"
+#include "core/update_channel.h"
+#include "boxes/peer_list_controllers.h"
 #include "boxes/premium_preview_box.h"
 #include "calls/group/calls_group_common.h"
 #include "calls/calls_box_controller.h"
@@ -34,7 +35,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/stories/info_stories_widget.h"
 #include "lang/lang_keys.h"
 #include "main/main_account.h"
-#include "main/main_app_config.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
 #include "main/main_session_settings.h"
@@ -53,7 +53,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/userpic_button.h"
 #include "ui/effects/snowflakes.h"
 #include "ui/effects/toggle_arrow.h"
-#include "ui/new_badges.h"
 #include "ui/painter.h"
 #include "ui/text/text_options.h"
 #include "ui/text/text_utilities.h"
@@ -65,7 +64,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/scroll_area.h"
 #include "ui/widgets/shadow.h"
 #include "ui/wrap/slide_wrap.h"
-#include "wallet/wallet_panel.h"
 #include "window/themes/window_theme.h"
 #include "window/window_controller.h"
 #include "window/window_main_menu_helpers.h"
@@ -74,7 +72,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_chat.h" // popupMenuExpandedSeparator
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
-#include "styles/style_wallet.h"
 #include "styles/style_window.h"
 #include "styles/style_window_main_menu.h"
 
@@ -84,10 +81,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QGuiApplication>
 #include <QtGui/QClipboard>
 
+#include "ayu/ayu_settings.h"
+#include "ayu/features/plugins/plugins_ui.h"
+#include "ayu/features/stories/story_entry.h"
+#include "ayu/ui/fagram/fagram_design.h"
+#include "ayu/ui/fagram/fagram_nav_drawer.h"
+#include "ayu/utils/telegram_helpers.h"
+#include "boxes/abstract_box.h"
+#include "styles/style_ayu_icons.h"
+#include "lang_auto.h"
+#include "ayu/ui/settings/settings_main.h"
+#include "ayu/ui/settings/settings_plugins.h"
+#include "styles/style_info.h"
+
+
 namespace Window {
 namespace {
 
-constexpr auto kPlayStatusLimit = 2;
+constexpr auto kPlayStatusLimit = 12;
 
 [[nodiscard]] bool CanCheckSpecialEvent() {
 	static const auto result = [] {
@@ -105,20 +116,9 @@ constexpr auto kPlayStatusLimit = 2;
 
 [[nodiscard]] rpl::producer<TextWithEntities> SetStatusLabel(
 		not_null<Main::Session*> session) {
-	const auto self = session->user();
-	return session->changes().peerFlagsValue(
-		self,
-		Data::PeerUpdate::Flag::EmojiStatus
-	) | rpl::map([=] {
-		return !!self->emojiStatusId();
-	}) | rpl::distinct_until_changed() | rpl::map([](bool has) {
-		const auto makeLink = [](const QString &text) {
-			return tr::link(text);
-		};
-		return (has
-			? tr::lng_menu_change_status
-			: tr::lng_menu_set_status)(makeLink);
-	}) | rpl::flatten_latest();
+	return tr::ayu_AyuPreferences() | rpl::map([](const QString& text) {
+		return tr::link(text);
+	});
 }
 
 } // namespace
@@ -158,7 +158,9 @@ public:
 protected:
 	void paintEvent(QPaintEvent *e) override;
 
-	static constexpr auto kText = "100%";
+	[[nodiscard]] static QString Text() {
+		return QString::number(style::DefaultScale()) + '%';
+	}
 
 };
 
@@ -267,7 +269,7 @@ MainMenu::ResetScaleButton::ResetScaleButton(QWidget *parent)
 : AbstractButton(parent) {
 	const auto margin = st::mainMenuCloudButton.height
 		- st::mainMenuCloudSize;
-	const auto textWidth = st::mainMenuResetScaleFont->width(kText);
+	const auto textWidth = st::mainMenuResetScaleFont->width(Text());
 	const auto innerWidth = st::mainMenuResetScaleLeft
 		+ textWidth
 		+ st::mainMenuResetScaleRight;
@@ -282,7 +284,7 @@ void MainMenu::ResetScaleButton::paintEvent(QPaintEvent *e) {
 	const auto radius = innerHeight / 2;
 	const auto margin = st::mainMenuCloudButton.height
 		- st::mainMenuCloudSize;
-	const auto textWidth = st::mainMenuResetScaleFont->width(kText);
+	const auto textWidth = st::mainMenuResetScaleFont->width(Text());
 	const auto innerWidth = st::mainMenuResetScaleLeft
 		+ textWidth
 		+ st::mainMenuResetScaleRight;
@@ -304,7 +306,7 @@ void MainMenu::ResetScaleButton::paintEvent(QPaintEvent *e) {
 	p.drawText(
 		left + st::mainMenuResetScaleLeft,
 		top + st::mainMenuResetScaleTop + st::mainMenuResetScaleFont->ascent,
-		kText);
+		Text());
 }
 
 MainMenu::MainMenu(
@@ -372,11 +374,57 @@ MainMenu::MainMenu(
 		}
 	});
 
-	_footer->heightValue(
-	) | rpl::on_next([=] {
-		_telegram->moveToLeft(st::mainMenuFooterLeft, _footer->height() - st::mainMenuTelegramBottom - _telegram->height());
-		_version->moveToLeft(st::mainMenuFooterLeft, _footer->height() - st::mainMenuVersionBottom - _version->height());
-	}, _footer->lifetime());
+	if (FA::Ui::Enabled()) {
+		const auto marginX = style::ConvertScale(12);
+		const auto marginBottom = style::ConvertScale(12);
+		const auto paddingX = style::ConvertScale(16);
+		const auto paddingY = style::ConvertScale(10);
+		const auto lineSkip = style::ConvertScale(3);
+		const auto cardRect = [=](QSize size) {
+			const auto height = _telegram->height()
+				+ lineSkip
+				+ _version->height()
+				+ 2 * paddingY;
+			return QRect(
+				marginX,
+				size.height() - marginBottom - height,
+				size.width() - 2 * marginX,
+				height);
+		};
+		_footer->paintRequest(
+		) | rpl::on_next([=] {
+			auto p = QPainter(_footer.get());
+			auto hq = PainterHighQualityEnabler(p);
+			const auto radius = style::ConvertScale(16);
+			p.setPen(Qt::NoPen);
+			p.setBrush(st::windowBgOver);
+			p.drawRoundedRect(cardRect(_footer->size()), radius, radius);
+		}, _footer->lifetime());
+		_footer->sizeValue(
+		) | rpl::on_next([=](QSize size) {
+			const auto available = std::max(
+				size.width() - 2 * marginX - 2 * paddingX,
+				0);
+			_telegram->resizeToWidth(available);
+			_version->resizeToWidth(available);
+			const auto card = cardRect(size);
+			_telegram->moveToLeft(
+				card.x() + paddingX,
+				card.y() + paddingY,
+				size.width());
+			_version->moveToLeft(
+				card.x() + paddingX,
+				card.y() + paddingY + _telegram->height() + lineSkip,
+				size.width());
+			_footer->update();
+		}, _footer->lifetime());
+	} else {
+		_footer->heightValue(
+		) | rpl::on_next([=] {
+			_telegram->moveToLeft(st::mainMenuFooterLeft, _footer->height() - st::mainMenuTelegramBottom - _telegram->height());
+			_version->moveToLeft(st::mainMenuFooterLeft, _footer->height() - st::mainMenuVersionBottom - _version->height());
+		}, _footer->lifetime());
+	}
 
 	rpl::combine(
 		heightValue(),
@@ -388,8 +436,8 @@ MainMenu::MainMenu(
 	parentResized();
 
 	_telegram->setMarkedText(tr::link(
-		u"Telegram Desktop"_q,
-		u"https://desktop.telegram.org"_q));
+		u"freshGram"_q,
+		u"https://github.com/Snowy-Fluffy/freshGram"_q));
 	_telegram->setLinksTrusted();
 	// The canary version is too long for the "Version {version}" form.
 	_version->setMarkedText(
@@ -411,7 +459,7 @@ MainMenu::MainMenu(
 	_version->setLink(
 		2,
 		std::make_shared<LambdaClickHandler>([=] {
-			controller->show(Box(AboutBox));
+			controller->show(Box(AboutBox, controller));
 		}));
 
 	rpl::combine(
@@ -505,7 +553,6 @@ void MainMenu::setupArchive() {
 				controller->openFolder(f);
 			}
 			controller->window().hideSettingsAndLayer();
-			controller->removeLayerBlackout();
 		}
 	};
 	const auto checkArchive = [=] {
@@ -522,14 +569,12 @@ void MainMenu::setupArchive() {
 	const auto inner = wrap->entity();
 	wrap->toggle(checkArchive(), anim::type::instant);
 
-	const auto button = AddButtonWithIcon(
+	const auto button = FA::Ui::AddMainMenuButton(
 		inner,
 		tr::lng_archived_name(),
 		st::mainMenuButton,
 		{ &st::menuIconArchiveOpen });
-	inner->add(
-		object_ptr<Ui::PlainShadow>(inner),
-		{ 0, st::mainMenuSkip, 0, st::mainMenuSkip });
+	FA::Ui::AddMainMenuDivider(inner);
 	button->setAcceptBoth(true);
 	button->clicks(
 	) | rpl::on_next([=](Qt::MouseButton which) {
@@ -634,7 +679,7 @@ void MainMenu::setupAccountsToggle() {
 
 void MainMenu::setupSetEmojiStatus() {
 	_setEmojiStatus->overrideLinkClickHandler([=] {
-		chooseEmojiStatus();
+		_controller->showSettings(Settings::AyuMain::Id());
 	});
 }
 
@@ -657,19 +702,22 @@ void MainMenu::showFinished() {
 void MainMenu::setupMenu() {
 	using namespace Settings;
 
+	const auto &settings = AyuSettings::getInstance();
+
 	const auto controller = _controller;
 	const auto addAction = [&](
 			rpl::producer<QString> text,
 			IconDescriptor &&descriptor) {
-		return AddButtonWithIcon(
+		return FA::Ui::AddMainMenuButton(
 			_menu,
 			std::move(text),
 			st::mainMenuButton,
 			std::move(descriptor));
 	};
 	if (!_controller->session().supportMode()) {
+		if (settings.showMyProfileInDrawer())
 		_menu->add(
-			CreateButtonWithIcon(
+			FA::Ui::CreateMainMenuButton(
 				_menu,
 				tr::lng_menu_my_profile(),
 				st::mainMenuButton,
@@ -679,12 +727,13 @@ void MainMenu::setupMenu() {
 				Info::Stories::MakeMyProfile(controller->session().user()));
 		});
 
+		if (settings.showBotsInDrawer())
 		SetupMenuBots(_menu, controller);
 
-		_menu->add(
-			object_ptr<Ui::PlainShadow>(_menu),
-			{ 0, st::mainMenuSkip, 0, st::mainMenuSkip });
+		if (settings.showMyProfileInDrawer() || settings.showBotsInDrawer())
+		FA::Ui::AddMainMenuDivider(_menu);
 
+		if (settings.showNewGroupInDrawer())
 		AddMyChannelsBox(addAction(
 			tr::lng_create_group_title(),
 			{ &st::menuIconGroups }
@@ -694,6 +743,7 @@ void MainMenu::setupMenu() {
 			}
 		});
 
+		if (settings.showNewChannelInDrawer())
 		AddMyChannelsBox(addAction(
 			tr::lng_create_channel_title(),
 			{ &st::menuIconChannel }
@@ -703,46 +753,99 @@ void MainMenu::setupMenu() {
 			}
 		});
 
+		if (settings.showNewStoryInDrawer())
+		addAction(
+			tr::fresh_StoryNew(),
+			{ &st::freshNewStoryMenuIcon }
+		)->setClickedCallback([=] {
+			FreshStories::StartPosting(controller, controller->session().user());
+		});
+
+		if (settings.showContactsInDrawer())
 		addAction(
 			tr::lng_menu_contacts(),
 			{ &st::menuIconUserShow }
 		)->setClickedCallback([=] {
 			controller->show(PrepareContactsBox(controller));
 		});
+		if (settings.showCallsInDrawer())
 		addAction(
 			tr::lng_menu_calls(),
 			{ &st::menuIconPhone }
 		)->setClickedCallback([=] {
 			::Calls::ShowCallsBox(controller);
 		});
+		if (settings.showSavedMessagesInDrawer())
 		addAction(
 			tr::lng_saved_messages(),
 			{ &st::menuIconSavedMessages }
 		)->setClickedCallback([=] {
 			controller->showPeerHistory(controller->session().user());
 		});
-		const auto session = &controller->session();
-		const auto wallet = _menu->add(
-			object_ptr<Ui::SlideWrap<Ui::SettingsButton>>(
-				_menu,
-				CreateButtonWithIcon(
-					_menu,
-					tr::lng_wallet_menu(),
-					st::mainMenuButton,
-					{ &st::walletMenuIcon })));
-		Ui::NewBadge::AddAfterButtonText(
-			wallet->entity(),
-			tr::lng_wallet_menu(),
-			st::mainMenuButton);
-		wallet->toggleOn(session->appConfig().value(
-		) | rpl::map([=] {
-			return session->appConfig().walletAvailable();
-		}) | rpl::distinct_until_changed());
-		wallet->finishAnimating();
-		wallet->entity()->setClickedCallback([=] {
-			controller->window().hideSettingsAndLayer();
-			Wallet::ShowWallet(session);
+
+		if (settings.showPluginsInDrawer())
+		addAction(
+			tr::fresh_Plugins(),
+			{ &st::menuIconCustomize }
+		)->setClickedCallback([=] {
+			controller->showSettings(Settings::FreshPluginsSection::Id());
 		});
+
+		FreshPlugins::AddMainMenuItems(_menu, controller);
+
+		if (settings.showLReadToggleInDrawer()) {
+			addAction(
+				tr::ayu_LReadMessages(),
+				{&st::ayuLReadMenuIcon}
+			)->setClickedCallback([=]() mutable
+			{
+				auto &ghost = AyuSettings::ghost(&controller->session());
+				const auto prev = ghost.sendReadMessages();
+				ghost.setSendReadMessages(false);
+
+				auto &owner = controller->session().data();
+				MarkAsReadChatList(owner.chatsList());
+				if (const auto folder = owner.folderLoaded(Data::Folder::kId)) {
+					MarkAsReadChatList(folder->chatsList());
+				}
+
+				ghost.setSendReadMessages(prev);
+			});
+		}
+
+		if (settings.showSReadToggleInDrawer()) {
+			auto callback = [=](Fn<void()> &&close) mutable {
+				auto &ghost = AyuSettings::ghost(&controller->session());
+				const auto prev = ghost.sendReadMessages();
+				ghost.setSendReadMessages(true);
+
+				auto &owner = controller->session().data();
+				MarkAsReadChatList(owner.chatsList());
+				if (const auto folder = owner.folderLoaded(Data::Folder::kId)) {
+					MarkAsReadChatList(folder->chatsList());
+				}
+
+				// slight delay for forums to send packets
+				dispatchToMainThread(crl::guard(controller, [=] {
+					auto &ghost = AyuSettings::ghost(&controller->session());
+					ghost.setSendReadMessages(prev);
+				}), 200);
+				close();
+			};
+
+			addAction(
+				tr::ayu_SReadMessages(),
+				{&st::ayuSReadMenuIcon}
+			)->setClickedCallback([=]
+			{
+				auto box = Ui::MakeConfirmBox({
+					.text = tr::ayu_ReadConfirmationBoxQuestion(),
+					.confirmed = callback,
+					.confirmText = tr::ayu_ReadConfirmationBoxActionText()
+				});
+				Ui::show(std::move(box));
+			});
+		}
 	} else {
 		addAction(
 			tr::lng_profile_add_contact(),
@@ -774,6 +877,8 @@ void MainMenu::setupMenu() {
 		controller->showSettings();
 	});
 
+	if (settings.showNightModeToggleInDrawer()) {
+
 	_nightThemeToggle = addAction(
 		tr::lng_menu_night_mode(),
 		{ &st::menuIconNightMode }
@@ -803,7 +908,6 @@ void MainMenu::setupMenu() {
 			&_controller->window(),
 			toggle);
 	}, _nightThemeToggle->lifetime());
-
 	Core::App().settings().systemDarkModeValue(
 	) | rpl::on_next([=](std::optional<bool> darkMode) {
 		const auto darkModeEnabled
@@ -812,6 +916,45 @@ void MainMenu::setupMenu() {
 			_nightThemeSwitches.fire_copy(*darkMode);
 		}
 	}, _nightThemeToggle->lifetime());
+
+	}
+
+	if (settings.showGhostToggleInDrawer()) {
+		auto ghostActiveChanges = AyuSettings::getInstance().useGlobalGhostModeValue()
+			| rpl::map([controller = _controller](bool) {
+				return AyuSettings::ghost(&controller->session()).ghostModeActiveValue();
+			})
+			| rpl::flatten_latest();
+
+		const auto ghostModeToggle = addAction(
+			tr::ayu_GhostModeToggle(),
+			{&st::ayuGhostIcon}
+		)->toggleOn(std::move(ghostActiveChanges));
+
+		ghostModeToggle->toggledChanges(
+		) | rpl::on_next(
+			[controller = _controller](bool ghostMode)
+			{
+				auto &ghost = AyuSettings::ghost(&controller->session());
+				ghost.setGhostModeEnabled(ghostMode);
+			},
+			ghostModeToggle->lifetime());
+	}
+
+	if (settings.showStreamerToggleInDrawer()) {
+		const auto streamerModeToggle = addAction(
+			tr::ayu_StreamerModeToggle(),
+			{&st::ayuStreamerModeMenuIcon}
+		)->toggleOn(AyuSettings::getInstance().streamerModeValue());
+
+		streamerModeToggle->toggledChanges(
+		) | rpl::on_next(
+			[=](bool enabled)
+			{
+				AyuSettings::getInstance().setStreamerMode(enabled);
+			},
+			streamerModeToggle->lifetime());
+	}
 }
 
 void MainMenu::resizeEvent(QResizeEvent *e) {
@@ -958,7 +1101,7 @@ void MainMenu::initResetScaleButton() {
 		} else {
 			_resetScaleButton.create(this);
 			_resetScaleButton->addClickHandler([] {
-				cSetConfigScale(style::kScaleDefault);
+				cSetConfigScale(style::DefaultScale());
 				Local::writeSettings();
 				Core::Restart();
 			});

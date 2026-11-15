@@ -32,6 +32,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 
+#include "ayu/ayu_settings.h"
+#include "ayu/features/message_shot/message_shot.h"
+#include "ayu/features/streamer_mode/streamer_mode.h"
+#include "ayu/ui/ayu_userpic.h"
+#include "ayu/features/filters/filters_controller.h"
+
+
 namespace HistoryView::Reactions {
 namespace {
 
@@ -148,9 +155,12 @@ std::vector<ReactionId> InlineList::computeTagsList() const {
 	if (!areTags()) {
 		return {};
 	}
-	return _buttons | ranges::views::transform(
-		&Button::id
-	) | ranges::to_vector;
+	auto result = std::vector<ReactionId>();
+	result.reserve(_buttons.size());
+	for (const auto &button : _buttons) {
+		result.push_back(button.id);
+	}
+	return result;
 }
 
 bool InlineList::hasCustomEmoji() const {
@@ -179,11 +189,11 @@ void InlineList::layoutButtons() {
 		_buttons.clear();
 		return;
 	}
-	auto sorted = ranges::views::all(
-		_data.reactions
-	) | ranges::views::transform([](const MessageReaction &reaction) {
-		return not_null{ &reaction };
-	}) | ranges::to_vector;
+	auto sorted = std::vector<not_null<const MessageReaction*>>();
+	sorted.reserve(_data.reactions.size());
+	for (const auto &reaction : _data.reactions) {
+		sorted.push_back(&reaction);
+	}
 	const auto tags = areTags();
 	if (!tags) {
 		const auto &list = _owner->list(::Data::Reactions::Type::All);
@@ -355,7 +365,13 @@ QSize InlineList::countOptimalSize() {
 	};
 	const auto height = padding.top() + size + padding.bottom();
 	for (auto &button : _buttons) {
-		const auto width = button.tag
+		const auto markWidth = (AyuSettings::getInstance().showChosenReactionMark()
+			&& button.chosen
+			&& !button.tag
+			&& !button.paid)
+			? st::reactionInlineChosenMarkSize + st::reactionInlineSkip
+			: 0;
+		const auto width = markWidth + (button.tag
 			? (widthBaseTag
 				+ button.textWidth
 				+ (button.textWidth ? st::reactionInlineSkip : 0))
@@ -363,7 +379,7 @@ QSize InlineList::countOptimalSize() {
 			? (widthBaseUserpics + userpicsWidth(button))
 			: button.count == 0
 			? (rect::m::sum::h(padding) + size - st::reactionInlineEmptySkip)
-			: (widthBaseCount + button.textWidth);
+			: (widthBaseCount + button.textWidth));
 		button.geometry.setSize({ width, height });
 		x += width + between;
 	}
@@ -498,15 +514,24 @@ void InlineList::paint(
 			auto color = QColor();
 			if (inbubble) {
 				if (!chosen) {
-					opacity = bubbleProgress * (context.outbg
-						? kOutNonChosenOpacity
-						: kInNonChosenOpacity);
+					opacity = bubbleProgress * (button.paid
+						? (context.outbg
+							? kOutNonChosenOpacity
+							: kInNonChosenOpacity)
+						: (AyuSettings::getInstance()
+							.reactionBackgroundOpacity() / 100.));
 				} else if (!bubbleReady) {
 					opacity = bubbleProgress;
 				}
 				color = button.paid
 					? st->creditsBg3()->c
-					: stm->msgFileBg->c;
+					: chosen
+					? stm->msgFileBg->c
+					: (!context.outbg && _data.colorIndexPlusOne)
+					? st->coloredValues(
+						context.selected(),
+						_data.colorIndexPlusOne - 1).name
+					: stm->msgServiceFg->c;
 			} else {
 				if (!bubbleReady) {
 					opacity = bubbleProgress;
@@ -525,6 +550,24 @@ void InlineList::paint(
 				0,
 			});
 			paintSingleBg(p, fill, color, opacity);
+			if (AyuSettings::getInstance().showChosenReactionMark()
+				&& mine
+				&& !tags
+				&& !button.paid) {
+				p.setOpacity(bubbleProgress);
+				auto pen = QPen(inbubble
+					? stm->msgServiceFg->c
+					: st->msgServiceFg()->c);
+				pen.setWidthF(st::reactionInlineChosenStroke);
+				p.setPen(pen);
+				p.setBrush(Qt::NoBrush);
+				const auto inset = st::reactionInlineChosenStroke / 2.;
+				const auto outline = QRectF(fill).adjusted(
+					inset, inset, -inset, -inset);
+				const auto radius = std::max(
+					0., AyuUserpic::ComputeRadiusF(fill.height()) - inset);
+				p.drawRoundedRect(outline, radius, radius);
+			}
 			if (inbubble && !chosen) {
 				p.setOpacity(bubbleProgress);
 			}
@@ -594,18 +637,47 @@ void InlineList::paint(
 		}
 		resolveUserpicsImage(button);
 		const auto left = inner.x() + (flipped ? 0 : bubbleSkip);
+		const auto markWidth = (AyuSettings::getInstance().showChosenReactionMark()
+			&& mine
+			&& !tags
+			&& !button.paid)
+			? st::reactionInlineChosenMarkSize + st::reactionInlineSkip
+			: 0;
+		if (markWidth && bubbleProgress > 0.) {
+			auto hq = PainterHighQualityEnabler(p);
+			const auto markSize = st::reactionInlineChosenMarkSize;
+			const auto x = left + size + st::reactionInlineSkip;
+			const auto y = geometry.y() + (geometry.height() - markSize) / 2.;
+			auto pen = QPen(textFg.color());
+			pen.setWidthF(st::reactionInlineChosenStroke);
+			pen.setCapStyle(Qt::RoundCap);
+			pen.setJoinStyle(Qt::RoundJoin);
+			p.setPen(pen);
+			p.setBrush(Qt::NoBrush);
+			auto path = QPainterPath();
+			path.moveTo(x, y + markSize * 0.5);
+			path.lineTo(x + markSize * 0.35, y + markSize * 0.85);
+			path.lineTo(x + markSize, y + markSize * 0.15);
+			p.drawPath(path);
+		}
 		if (button.userpics) {
+			auto userpicsImage = button.userpics->image;
+			if (AyuFeatures::MessageShot::isTakingShot()
+				&& AyuSettings::getInstance().messageShotSettings().privacyMode()
+				&& !AyuFeatures::StreamerMode::spoilersActive()) {
+				AyuFeatures::StreamerMode::spoilerImage(userpicsImage);
+			}
 			p.drawImage(
-				left + size + st::reactionInlineUserpicsPadding.left(),
+				left + size + markWidth + st::reactionInlineUserpicsPadding.left(),
 				geometry.y() + st::reactionInlineUserpicsPadding.top(),
-				button.userpics->image);
+				userpicsImage);
 		} else {
 			p.setPen(textFg);
 			const auto textLeft = tags
 				? (left
 					- padding.left()
 					+ st::reactionInlineTagNamePosition.x())
-				: (left + size + st::reactionInlineSkip);
+				: (left + size + markWidth + st::reactionInlineSkip);
 			const auto textTop = geometry.y()
 				+ (tags
 					? st::reactionInlineTagNamePosition.y()
@@ -619,7 +691,9 @@ void InlineList::paint(
 			p.setOpacity(1.);
 		}
 	}
-	if (!animations.empty() && context.reactionInfo) {
+	if (!animations.empty()
+		&& context.reactionInfo
+		&& !AyuFeatures::MessageShot::isTakingShot()) {
 		const auto now = context.now;
 		context.reactionInfo->effectPaint = [
 			now,
@@ -705,7 +779,7 @@ void InlineList::paintSingleBg(
 		float64 opacity) const {
 	p.setOpacity(opacity);
 	if (!areTags()) {
-		const auto radius = fill.height() / 2.;
+		const auto radius = AyuUserpic::ComputeRadiusF(fill.height());
 		p.setBrush(color);
 		p.drawRoundedRect(fill, radius, radius);
 		return;
@@ -905,10 +979,24 @@ void InlineList::continueAnimations(base::flat_map<
 InlineListData InlineListDataFromMessage(not_null<Element*> view) {
 	using Flag = InlineListData::Flag;
 	const auto item = view->data();
+	const auto &settings = AyuSettings::getInstance();
+	if (!settings.showChannelReactions()
+		&& item->history()->peer->isChannel()
+		&& !item->history()->peer->isMegagroup()) {
+		return InlineListData();
+	}
+	if (!settings.showGroupReactions()
+		&& item->history()->peer->isMegagroup()) {
+		return InlineListData();
+	}
+	if (!settings.showPrivateChatReactions()
+		&& item->history()->peer->isUser()) {
+		return InlineListData();
+	}
 	auto result = InlineListData();
 	result.reactions = item->reactionsWithLocal();
 
-	const auto shouldAddEmptyPaidButton = [&] {
+	/*const auto shouldAddEmptyPaidButton = [&] {
 		if (view->context() == Context::ChatPreview) {
 			return false;
 		}
@@ -933,7 +1021,7 @@ InlineListData InlineListDataFromMessage(not_null<Element*> view) {
 		result.reactions.insert(
 			result.reactions.begin(),
 			MessageReaction{ .id = ReactionId::Paid(), .count = 0 });
-	}
+	}*/
 	if (const auto user = item->history()->peer->asUser()) {
 		// Always show userpics, we have all information.
 		result.recent.reserve(result.reactions.size());
@@ -969,9 +1057,34 @@ InlineListData InlineListDataFromMessage(not_null<Element*> view) {
 		if (showUserpics) {
 			result.recent.reserve(recent.size());
 			for (const auto &[id, list] : recent) {
-				result.recent.emplace(id).first->second = list
-					| ranges::views::transform(&Data::RecentReaction::peer)
-					| ranges::to_vector;
+				auto &out = result.recent.emplace(id).first->second;
+				out.reserve(list.size());
+				for (const auto &r : list) {
+					out.push_back(r.peer);
+				}
+			}
+		}
+	}
+	if (AyuSettings::getInstance().filtersEnabled()) {
+		for (auto &[id, peers] : result.recent) {
+			peers.erase(ranges::remove_if(peers, [](not_null<PeerData*> peer) {
+				return FiltersController::isBlocked(peer);
+			}), end(peers));
+		}
+		for (auto i = result.reactions.begin(); i != result.reactions.end();) {
+			const auto j = result.recent.find(i->id);
+			if (j == end(result.recent)) {
+				++i;
+				continue;
+			}
+			if (const auto hidden = i->count - int(j->second.size()); hidden > 0) {
+				i->count -= hidden;
+			}
+			if (i->count > 0) {
+				++i;
+			} else {
+				result.recent.erase(j);
+				i = result.reactions.erase(i);
 			}
 		}
 	}
@@ -979,6 +1092,9 @@ InlineListData InlineListDataFromMessage(not_null<Element*> view) {
 		| (view->embedReactionsInBubble() ? Flag::InBubble : Flag())
 		| (item->reactionsAreTags() ? Flag::Tags : Flag())
 		| (item->isService() ? Flag::Centered : Flag());
+	if (!view->hasOutLayout() && !item->isService()) {
+		result.colorIndexPlusOne = item->from()->colorIndex() + 1;
+	}
 	return result;
 }
 

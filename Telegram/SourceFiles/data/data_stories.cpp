@@ -27,6 +27,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/layers/show.h"
 #include "ui/text/text_utilities.h"
 
+#include "ayu/ayu_settings.h"
+
+
 namespace Data {
 namespace {
 
@@ -260,6 +263,7 @@ void Stories::apply(const MTPDupdateStory &data) {
 	const auto wasInfo = i->second.info();
 	i->second.ids.emplace(idDates);
 	const auto nowInfo = i->second.info();
+	_newStories.fire({ peerId, idDates.id });
 	if (peer->isSelf() && i->second.readTill < idDates.id) {
 		_readTill[peerId] = i->second.readTill = idDates.id;
 	}
@@ -1143,6 +1147,10 @@ rpl::producer<PeerId> Stories::sourceChanged() const {
 	return _sourceChanged.events();
 }
 
+rpl::producer<FullStoryId> Stories::newStories() const {
+	return _newStories.events();
+}
+
 rpl::producer<PeerId> Stories::itemsChanged() const {
 	return _itemsChanged.events();
 }
@@ -1236,6 +1244,12 @@ void Stories::markAsRead(FullStoryId id, bool viewed) {
 	if (!maybeStory) {
 		return;
 	}
+
+	const auto &ghost = AyuSettings::ghost(&_owner->session());
+	if (!ghost.sendReadStories()) {
+		return;
+	}
+
 	const auto story = *maybeStory;
 	if (story->expired() && story->inProfile()) {
 		_incrementViewsPending[id.peer].emplace(id.story);
@@ -1390,6 +1404,11 @@ void Stories::toggleHidden(
 void Stories::sendMarkAsReadRequest(
 		not_null<PeerData*> peer,
 		StoryId tillId) {
+	const auto &ghost = AyuSettings::ghost(&_owner->session());
+	if (!ghost.sendReadStories()) {
+		return;
+	}
+
 	const auto peerId = peer->id;
 	_markReadRequests.emplace(peerId);
 	const auto finish = [=] {
@@ -1419,6 +1438,12 @@ void Stories::checkQuitPreventFinished() {
 
 void Stories::sendMarkAsReadRequests() {
 	_markReadTimer.cancel();
+
+	const auto &ghost = AyuSettings::ghost(&_owner->session());
+	if (!ghost.sendReadStories()) {
+		return;
+	}
+
 	for (auto i = begin(_markReadPending); i != end(_markReadPending);) {
 		const auto peerId = *i;
 		if (_markReadRequests.contains(peerId)) {
@@ -1437,6 +1462,12 @@ void Stories::sendIncrementViewsRequests() {
 	if (_incrementViewsPending.empty()) {
 		return;
 	}
+
+	const auto &ghost = AyuSettings::ghost(&_owner->session());
+	if (!ghost.sendReadStories()) {
+		return;
+	}
+
 	struct Prepared {
 		PeerId peer = 0;
 		QVector<MTPint> ids;
@@ -2276,7 +2307,9 @@ bool Stories::isQuitPrevent() {
 	if (!_incrementViewsPending.empty()) {
 		sendIncrementViewsRequests();
 	}
-	if (_markReadRequests.empty() && _incrementViewsRequests.empty()) {
+
+	const auto &ghost = AyuSettings::ghost(&_owner->session());
+	if (!ghost.sendReadStories() || (_markReadRequests.empty() && _incrementViewsRequests.empty())) {
 		return false;
 	}
 	LOG(("Stories prevents quit, marking as read..."));

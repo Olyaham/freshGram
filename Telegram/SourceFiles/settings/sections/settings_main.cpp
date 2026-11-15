@@ -8,6 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "settings/sections/settings_main.h"
 
 #include "settings/settings_common_session.h"
+#include "ayu/features/streamer_mode/streamer_mode.h"
+#include "ui/text/text_utilities.h"
 
 #include "api/api_cloud_password.h"
 #include "api/api_credits.h"
@@ -19,7 +21,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/call_delayed.h"
 #include "base/platform/base_platform_info.h"
 #include "boxes/language_box.h"
-#include "boxes/keys_legend.h"
 #include "boxes/star_gift_box.h"
 #include "boxes/username_box.h"
 #include "core/application.h"
@@ -76,7 +77,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/toast/toast.h"
 #include "ui/vertical_list.h"
 #include "ui/widgets/buttons.h"
-#include "ui/effects/ripple_animation.h"
 #include "ui/widgets/continuous_sliders.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
 #include "ui/widgets/menu/menu_item_base.h"
@@ -84,16 +84,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/slide_wrap.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
-
-#include <QtGui/QClipboard>
-#include <QtGui/QGuiApplication>
-#include <QtGui/QWindow>
-
 #include "styles/style_chat_helpers.h"
 #include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
+
+#include <QtGui/QClipboard>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QWindow>
+
+#include "ayu/ui/settings/settings_main.h"
+#include "ayu/ui/fagram/fagram_design.h"
+#include "ui/painter.h"
+#include "ayu/ui/utils/ayu_profile_values.h"
+#include "ayu/utils/telegram_helpers.h"
+
 
 namespace Settings {
 namespace {
@@ -114,12 +120,25 @@ public:
 		return _userpic.data();
 	}
 
+protected:
+	void paintEvent(QPaintEvent *e) override;
+
 private:
+	struct FagramCard {
+		int left = 0;
+		int top = 0;
+		int width = 0;
+		int height = 0;
+		int textLeft = 0;
+		int textWidth = 0;
+	};
+	[[nodiscard]] FagramCard fagramCard(int newWidth) const;
+
 	void setupChildGeometry();
 	void initViewers();
-	void updatePhoneText();
+	void updateIdText();
 	void refreshNameGeometry(int newWidth);
-	void refreshPhoneGeometry(int newWidth);
+	void refreshIdGeometry(int newWidth);
 	void refreshUsernameGeometry(int newWidth);
 	void refreshQrButtonGeometry(int newWidth);
 
@@ -130,12 +149,24 @@ private:
 
 	object_ptr<Ui::UserpicButton> _userpic;
 	object_ptr<Ui::FlatLabel> _name = { nullptr };
-	object_ptr<Ui::FlatLabel> _phone = { nullptr };
-	QString _phoneText;
+	object_ptr<Ui::FlatLabel> _id = { nullptr };
+	QString _idText;
 	object_ptr<Ui::FlatLabel> _username = { nullptr };
 	object_ptr<Ui::IconButton> _qrButton = { nullptr };
 
 };
+
+[[nodiscard]] const style::UserpicButton &FagramCoverUserpicStyle() {
+	static const auto result = [] {
+		const auto size = style::ConvertScale(96);
+		auto st = st::infoProfileCover.photo;
+		st.size = QSize(size, size);
+		st.photoSize = size;
+		st.photoPosition = QPoint(-1, -1);
+		return st;
+	}();
+	return result;
+}
 
 Cover::Cover(
 	QWidget *parent,
@@ -143,9 +174,11 @@ Cover::Cover(
 	not_null<UserData*> user)
 : FixedHeightWidget(
 	parent,
-	st::settingsPhotoTop
-		+ st::infoProfileCover.photo.size.height()
-		+ st::settingsPhotoBottom)
+	FA::Ui::Enabled()
+		? style::ConvertScale(112)
+		: (st::settingsPhotoTop
+			+ st::infoProfileCover.photo.size.height()
+			+ st::settingsPhotoBottom))
 , _controller(controller)
 , _user(user)
 , _badge(
@@ -166,33 +199,34 @@ Cover::Cover(
 	_user,
 	Ui::UserpicButton::Role::OpenPhoto,
 	Ui::UserpicButton::Source::PeerPhoto,
-	st::infoProfileCover.photo)
+	FA::Ui::Enabled()
+		? FagramCoverUserpicStyle()
+		: st::infoProfileCover.photo)
 , _name(this, st::infoProfileCover.name)
-, _phone(this, st::defaultFlatLabel, st::popupMenuWithIcons)
+, _id(this, st::defaultFlatLabel, st::popupMenuWithIcons)
 , _username(this, st::infoProfileMegagroupCover.status) {
 	_user->updateFull();
 
 	_name->setSelectable(true);
 	_name->setContextCopyText(tr::lng_profile_copy_fullname(tr::now));
 
-	_phone->setSelectable(true);
-	_phone->setContextCopyText(tr::lng_profile_copy_phone(tr::now));
+	_id->setSelectable(true);
+	_id->setContextCopyText(tr::ayu_ContextCopyID(tr::now));
 	const auto hook = [=](Ui::FlatLabel::ContextMenuRequest request) {
 		if (request.selection.empty()) {
 			const auto callback = [=] {
-				Info::Profile::CopyPhoneToClipboard(
-					Info::Profile::PhoneValue(_user));
+				auto id = IDString(_user);
+				TextUtilities::SetClipboardText({ id });
 			};
 			request.menu->addAction(
-				tr::lng_profile_copy_phone(tr::now),
+				tr::ayu_ContextCopyID(tr::now),
 				callback,
 				&st::menuIconCopy);
 		} else {
-			_phone->fillContextMenu(request);
+			_id->fillContextMenu(request);
 		}
-		Info::Profile::AddPhoneSpoilerMenu(request.menu, _user);
 	};
-	_phone->setContextMenuHook(hook);
+	_id->setContextMenuHook(hook);
 
 	initViewers();
 	setupChildGeometry();
@@ -222,7 +256,8 @@ Cover::Cover(
 			_badge.widget(),
 			_badge.sizeTag());
 	});
-	_badge.updated() | rpl::on_next([=] {
+	_badge.updated(
+	) | rpl::on_next([=] {
 		refreshNameGeometry(width());
 	}, _name->lifetime());
 
@@ -231,23 +266,93 @@ Cover::Cover(
 	_qrButton->setClickedCallback([=, show = controller->uiShow()] {
 		Ui::DefaultShowFillPeerQrBoxCallback(show, _user);
 	});
-	_qrButton->show();
-	refreshNameGeometry(width());
-	refreshQrButtonGeometry(width());
+	Info::Profile::UsernamesValue(
+		_user
+	) | rpl::on_next([=](const auto &usernames) {
+		_qrButton->setVisible(!usernames.empty());
+		refreshNameGeometry(width());
+		refreshIdGeometry(width());
+		refreshUsernameGeometry(width());
+		refreshQrButtonGeometry(width());
+	}, _qrButton->lifetime());
 }
 
 Cover::~Cover() = default;
+
+auto Cover::fagramCard(int newWidth) const -> FagramCard {
+	const auto margin = style::ConvertScale(16);
+	const auto skip = style::ConvertScale(12);
+	const auto padding = style::ConvertScale(18);
+	const auto height = style::ConvertScale(96);
+	const auto left = margin + _userpic->width() + skip;
+	const auto width = newWidth - margin - left;
+	const auto qrSpace = (_qrButton && !_qrButton->isHidden())
+		? (_qrButton->width() + style::ConvertScale(28))
+		: style::ConvertScale(20);
+	return {
+		.left = left,
+		.top = (this->height() - height) / 2,
+		.width = width,
+		.height = height,
+		.textLeft = left + padding,
+		.textWidth = std::max(width - padding - qrSpace, 0),
+	};
+}
+
+void Cover::paintEvent(QPaintEvent *e) {
+	if (!FA::Ui::Enabled()) {
+		return;
+	}
+	const auto card = fagramCard(width());
+	if (card.width <= 0) {
+		return;
+	}
+	auto p = QPainter(this);
+	auto hq = PainterHighQualityEnabler(p);
+	if (style::RightToLeft()) {
+		p.translate(width(), 0);
+		p.scale(-1., 1.);
+	}
+	const auto rect = QRectF(card.left, card.top, card.width, card.height);
+	const auto left = float64(style::ConvertScale(24));
+	const auto right = rect.height() / 2.;
+	auto path = QPainterPath();
+	path.moveTo(rect.left() + left, rect.top());
+	path.lineTo(rect.right() - right, rect.top());
+	path.arcTo(
+		QRectF(rect.right() - 2 * right, rect.top(), 2 * right, rect.height()),
+		90,
+		-180);
+	path.lineTo(rect.left() + left, rect.bottom());
+	path.arcTo(
+		QRectF(rect.left(), rect.bottom() - 2 * left, 2 * left, 2 * left),
+		270,
+		-90);
+	path.lineTo(rect.left(), rect.top() + left);
+	path.arcTo(QRectF(rect.left(), rect.top(), 2 * left, 2 * left), 180, -90);
+	path.closeSubpath();
+	p.setPen(Qt::NoPen);
+	p.setBrush(st::windowBgOver);
+	p.drawPath(path);
+}
 
 void Cover::setupChildGeometry() {
 	using namespace rpl::mappers;
 	widthValue(
 	) | rpl::on_next([=](int newWidth) {
-		_userpic->moveToLeft(
-			st::settingsPhotoLeft,
-			st::settingsPhotoTop,
-			newWidth);
+		if (FA::Ui::Enabled()) {
+			_userpic->moveToLeft(
+				style::ConvertScale(16),
+				(height() - _userpic->height()) / 2,
+				newWidth);
+		} else {
+			_userpic->moveToLeft(
+				st::settingsPhotoLeft,
+				st::settingsPhotoTop,
+				newWidth);
+		}
 		refreshNameGeometry(newWidth);
-		refreshPhoneGeometry(newWidth);
+		refreshIdGeometry(newWidth);
 		refreshUsernameGeometry(newWidth);
 		refreshQrButtonGeometry(newWidth);
 	}, lifetime());
@@ -261,24 +366,24 @@ void Cover::initViewers() {
 		refreshNameGeometry(width());
 	}, lifetime());
 
-	Info::Profile::PhoneValue(
-		_user
+	rpl::single(
+		tr::marked(IDString(_user))
 	) | rpl::on_next([=](const TextWithEntities &value) {
-		_phoneText = value.text;
-		updatePhoneText();
-	}, lifetime());
-
-	_user->session().settings().phoneNumberHiddenValue(
-	) | rpl::on_next([=] {
-		updatePhoneText();
+		_idText = value.text;
+		updateIdText();
 	}, lifetime());
 
 	Info::Profile::UsernameValue(
 		_user
 	) | rpl::on_next([=](const TextWithEntities &value) {
-		_username->setMarkedText(tr::link(value.text.isEmpty()
+		auto text = tr::link(value.text.isEmpty()
 			? tr::lng_settings_username_add(tr::now)
-			: value.text));
+			: value.text);
+		_username->setMarkedText(
+			(AyuFeatures::StreamerMode::spoilersActive()
+				&& !value.text.isEmpty())
+			? Ui::Text::Wrapped(std::move(text), EntityType::Spoiler)
+			: std::move(text));
 		refreshUsernameGeometry(width());
 	}, lifetime());
 
@@ -302,19 +407,25 @@ void Cover::initViewers() {
 }
 
 void Cover::refreshNameGeometry(int newWidth) {
-	const auto nameLeft = st::settingsNameLeft;
-	const auto nameTop = st::settingsNameTop;
+	const auto fagram = FA::Ui::Enabled();
+	const auto card = fagram ? fagramCard(newWidth) : FagramCard();
+	const auto nameLeft = fagram ? card.textLeft : st::settingsNameLeft;
+	const auto nameTop = fagram
+		? (card.top + style::ConvertScale(16))
+		: st::settingsNameTop;
 	const auto qrButtonWidth = (_qrButton && !_qrButton->isHidden())
 		? (_qrButton->width() + st::infoProfileCover.rightSkip)
 		: 0;
-	auto nameWidth = newWidth
-		- nameLeft
-		- st::infoProfileCover.rightSkip
-		- qrButtonWidth;
+	auto nameWidth = fagram
+		? card.textWidth
+		: (newWidth
+			- nameLeft
+			- st::infoProfileCover.rightSkip
+			- qrButtonWidth);
 	if (const auto width = _badge.widget() ? _badge.widget()->width() : 0) {
 		nameWidth -= st::infoVerifiedCheckPosition.x() + width;
 	}
-	_name->resizeToNaturalWidth(nameWidth);
+	_name->resizeToNaturalWidth(std::max(nameWidth, 0));
 	_name->moveToLeft(nameLeft, nameTop, newWidth);
 	const auto badgeLeft = nameLeft + _name->width();
 	const auto badgeTop = nameTop;
@@ -322,31 +433,44 @@ void Cover::refreshNameGeometry(int newWidth) {
 	_badge.move(badgeLeft, badgeTop, badgeBottom);
 }
 
-void Cover::updatePhoneText() {
-	if (_user->session().settings().phoneNumberHidden()) {
-		_phone->setMarkedText(
-			Ui::Text::Wrapped({ _phoneText }, EntityType::Spoiler));
+void Cover::updateIdText() {
+	if (AyuFeatures::StreamerMode::spoilersActive() && !_idText.isEmpty()) {
+		_id->setMarkedText(Ui::Text::Wrapped(
+			TextWithEntities{ _idText },
+			EntityType::Spoiler));
 	} else {
-		_phone->setText(_phoneText);
+		_id->setText(_idText);
 	}
-	refreshPhoneGeometry(width());
+	refreshIdGeometry(width());
 }
 
-void Cover::refreshPhoneGeometry(int newWidth) {
-	const auto phoneLeft = st::settingsPhoneLeft;
-	const auto phoneTop = st::settingsPhoneTop;
-	const auto phoneWidth = newWidth
-		- phoneLeft
-		- st::infoProfileCover.rightSkip;
-	_phone->resizeToWidth(phoneWidth);
-	_phone->moveToLeft(phoneLeft, phoneTop, newWidth);
+void Cover::refreshIdGeometry(int newWidth) {
+	const auto fagram = FA::Ui::Enabled();
+	const auto card = fagram ? fagramCard(newWidth) : FagramCard();
+	const auto idLeft = fagram ? card.textLeft : st::settingsPhoneLeft;
+	const auto idTop = fagram
+		? (card.top + style::ConvertScale(40))
+		: st::settingsPhoneTop;
+	const auto idWidth = fagram
+		? card.textWidth
+		: (newWidth - idLeft - st::infoProfileCover.rightSkip);
+	_id->resizeToWidth(idWidth);
+	_id->moveToLeft(idLeft, idTop, newWidth);
 }
 
 void Cover::refreshUsernameGeometry(int newWidth) {
-	const auto usernameLeft = st::settingsUsernameLeft;
-	const auto usernameTop = st::settingsUsernameTop;
+	const auto fagram = FA::Ui::Enabled();
+	const auto card = fagram ? fagramCard(newWidth) : FagramCard();
+	const auto usernameLeft = fagram
+		? card.textLeft
+		: st::settingsUsernameLeft;
+	const auto usernameTop = fagram
+		? (card.top + style::ConvertScale(62))
+		: st::settingsUsernameTop;
 	const auto usernameRight = st::infoProfileCover.rightSkip;
-	const auto usernameWidth = newWidth - usernameLeft - usernameRight;
+	const auto usernameWidth = fagram
+		? card.textWidth
+		: (newWidth - usernameLeft - usernameRight);
 	_username->resizeToWidth(usernameWidth);
 	_username->moveToLeft(usernameLeft, usernameTop, newWidth);
 }
@@ -356,6 +480,10 @@ void Cover::refreshQrButtonGeometry(int newWidth) {
 		return;
 	}
 	const auto buttonTop = (height() - _qrButton->height()) / 2;
+	if (FA::Ui::Enabled()) {
+		_qrButton->moveToRight(style::ConvertScale(36), buttonTop, newWidth);
+		return;
+	}
 	const auto buttonRight = st::infoProfileCover.rightSkip;
 	const auto inset = st::infoProfileLabeledButtonQrInset;
 	_qrButton->moveToRight(buttonRight - inset, buttonTop, newWidth);
@@ -365,6 +493,16 @@ void BuildSectionButtons(SectionBuilder &builder) {
 	const auto session = builder.session();
 	const auto controller = builder.controller();
 	const auto showOther = builder.showOther();
+
+	builder.addSectionButton({
+		.title = tr::ayu_AyuPreferences(),
+		.targetSection = AyuMain::Id(),
+		.icon = { &st::menuIconPremium },
+		.keywords = { u"ayu"_q },
+	});
+	builder.addSkip();
+	builder.addDivider();
+	builder.addSkip();
 
 	if (!session->supportMode()) {
 		builder.addButton({
@@ -577,60 +715,46 @@ void BuildPremiumSection(SectionBuilder &builder) {
 	builder.addSkip();
 }
 
-class CircleRippleIconButton final : public Ui::IconButton {
-public:
-	using Ui::IconButton::IconButton;
-
-protected:
-	QImage prepareRippleMask() const override {
-		return Ui::RippleAnimation::EllipseMask(size());
-	}
-};
-
 void BuildHelpSection(SectionBuilder &builder) {
 	builder.addDivider();
 	builder.addSkip();
 
 	const auto controller = builder.controller();
-	const auto faq = builder.addButton({
+	builder.addButton({
 		.id = u"main/faq"_q,
 		.title = tr::lng_settings_faq(),
 		.icon = { &st::menuIconFaq },
 		.onClick = [=] { OpenFaq(controller); },
-		.keywords = {
-			u"help"_q,
-			u"support"_q,
-			u"questions"_q,
-			u"shortcuts"_q,
-			u"keyboard"_q,
-			u"hotkeys"_q,
-			u"legend"_q,
-			u"gestures"_q,
-		},
+		.keywords = { u"help"_q, u"support"_q, u"questions"_q },
 	});
-	if (faq) {
-		const auto legend = Ui::CreateChild<CircleRippleIconButton>(
-			faq,
-			st::settingsFaqKeysLegend);
-		legend->setAccessibleName(tr::lng_keys_legend_title(tr::now));
-		faq->sizeValue(
-		) | rpl::on_next([=](const QSize &size) {
-			const auto right = st::settingsButtonRightSkip
-				- st::settingsFaqKeysLegend.iconPosition.x();
-			legend->moveToRight(
-				right,
-				(size.height() - legend->height()) / 2);
-		}, legend->lifetime());
-		legend->setClickedCallback([=] {
-			ShowKeysLegend(&controller->window());
-		});
-	}
+
+	builder.addButton({
+		.id = u"freshgram-github"_q,
+		.title = tr::lng_freshgram_settings_github(),
+		.icon = { &st::menuIconGitHub },
+		.onClick = [=] {
+			UrlClickHandler::Open("https://github.com/Snowy-Fluffy/freshGram");
+		},
+		.keywords = { u"freshgram"_q, u"github"_q, u"source"_q },
+	});
+
+	builder.addButton({
+		.id = u"freshgram-channel"_q,
+		.title = tr::lng_freshgram_settings_channel(),
+		.icon = { &st::menuIconChannel },
+		.onClick = [=] {
+			UrlClickHandler::Open("https://t.me/freshGramDesktop");
+		},
+		.keywords = { u"freshgram"_q, u"channel"_q, u"news"_q },
+	});
 
 	builder.addButton({
 		.id = u"main/features"_q,
 		.title = tr::lng_settings_features(),
 		.icon = { &st::menuIconEmojiObjects },
-		.onClick = [=] { OpenFeatures(controller); },
+		.onClick = [] {
+			UrlClickHandler::Open(tr::lng_telegram_features_url(tr::now));
+		},
 		.keywords = { u"tips"_q, u"tutorial"_q },
 	});
 
@@ -901,8 +1025,8 @@ void SetupValidatePhoneNumberSuggestion(
 		st::boxRowPadding);
 	label->setClickHandlerFilter([=, weak = base::make_weak(controller)](
 			const auto &...) {
-		HiddenUrlClickHandler::OpenTranslated(
-			tr::lng_settings_suggestion_phone_number_about_link,
+		UrlClickHandler::Open(
+			tr::lng_settings_suggestion_phone_number_about_link(tr::now),
 			QVariant::fromValue(ClickHandlerContext{
 				.sessionWindow = weak,
 			}));
@@ -1213,16 +1337,8 @@ Type MainId() {
 }
 
 void OpenFaq(base::weak_ptr<Window::SessionController> weak) {
-	HiddenUrlClickHandler::OpenTranslated(
-		tr::lng_settings_faq_link,
-		QVariant::fromValue(ClickHandlerContext{
-			.sessionWindow = weak,
-		}));
-}
-
-void OpenFeatures(base::weak_ptr<Window::SessionController> weak) {
-	HiddenUrlClickHandler::OpenTranslated(
-		tr::lng_telegram_features_url,
+	UrlClickHandler::Open(
+		tr::lng_settings_faq_link(tr::now),
 		QVariant::fromValue(ClickHandlerContext{
 			.sessionWindow = weak,
 		}));

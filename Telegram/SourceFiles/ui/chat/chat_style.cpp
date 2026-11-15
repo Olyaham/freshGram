@@ -10,18 +10,28 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/chat/chat_theme.h"
 #include "ui/chat/chat_theme_readability.h"
 #include "ui/image/image_prepare.h" // ImageRoundRadius
+#include "ui/text/text.h"
 #include "ui/text/text_custom_emoji.h"
 #include "ui/color_contrast.h"
 #include "ui/painter.h"
 #include "ui/ui_utility.h"
-#include "wallet/wallet_card_angle.h"
 #include "styles/style_chat.h"
 #include "styles/style_chat_style.h"
 #include "styles/style_dialogs.h"
 #include "styles/style_polls.h"
 #include "styles/style_widgets.h"
+#include "wallet/wallet_card_angle.h"
+
+#include "ayu/ayu_settings.h"
+#include "styles/style_ayu_icons.h"
+
 
 namespace Ui {
+
+double DefaultBgOpacity() {
+	return AyuSettings::getInstance().replyBackgroundOpacity() / 100.;
+}
+
 namespace {
 
 void EnsureCorners(
@@ -43,8 +53,14 @@ void EnsureBlockquoteCache(
 	cache = std::make_unique<Text::QuotePaintCache>();
 	const auto &colors = values();
 	cache->bg = colors.bg;
+	cache->bg2 = colors.bg;
 	cache->outlines = colors.outlines;
 	cache->icon = colors.name;
+
+	const auto &settings = AyuSettings::getInstance();
+	if (settings.simpleQuotesAndReplies()) {
+		cache->bg = QColor(0, 0, 0, 0);
+	}
 }
 
 void EnsurePreCache(
@@ -58,7 +74,7 @@ void EnsurePreCache(
 	const auto bg = bgOverride();
 	cache->bg = bg.value_or(color->c);
 	if (!bg) {
-		cache->bg.setAlpha(kDefaultBgOpacity * 255);
+		cache->bg.setAlpha(DefaultBgOpacity() * 255);
 	}
 	cache->outlines[0] = color->c;
 	cache->outlines[0].setAlpha(kDefaultOutline1Opacity * 255);
@@ -118,7 +134,7 @@ int HistoryServiceMsgInvertedShrink() {
 
 ColorIndexValues SimpleColorIndexValues(QColor color, int patternIndex) {
 	auto bg = color;
-	bg.setAlpha(kDefaultBgOpacity * 255);
+	bg.setAlpha(DefaultBgOpacity() * 255);
 	auto result = ColorIndexValues{
 		.name = color,
 		.bg = bg,
@@ -370,6 +386,14 @@ ChatStyle::ChatStyle(rpl::producer<ColorIndicesCompressed> colorIndices) {
 		st::historyBubbleTailInRightSelected,
 		st::historyBubbleTailOutRight,
 		st::historyBubbleTailOutRightSelected);
+
+	make(
+		&MessageStyle::channelBadgeIcon,
+		st::inChannelBadgeIcon,
+		st::inChannelBadgeSelectedIcon,
+		st::outChannelBadgeIcon,
+		st::outChannelBadgeSelectedIcon);
+
 	make(
 		&MessageStyle::historyRepliesIcon,
 		st::historyRepliesInIcon,
@@ -696,7 +720,6 @@ void ChatStyle::clearColorIndexCaches() {
 	for (auto &cache : _coloredQuoteCaches) {
 		cache = nullptr;
 	}
-	_collectibleCaches.clear();
 }
 
 void ChatStyle::assignPalette(not_null<const style::palette*> palette) {
@@ -872,7 +895,7 @@ ColorIndexValues ChatStyle::computeColorIndexValues(
 			.name = (*(selected ? listSelected : list)[paletteIndex])->c,
 		};
 		result.bg = result.name;
-		result.bg.setAlpha(kDefaultBgOpacity * 255);
+		result.bg.setAlpha(DefaultBgOpacity() * 255);
 		result.outlines[0] = result.name;
 		result.outlines[0].setAlpha(kDefaultOutline1Opacity * 255);
 		result.outlines[1] = result.outlines[2] = QColor(0, 0, 0, 0);
@@ -893,13 +916,8 @@ ColorIndexValues ChatStyle::computeColorIndexValues(
 		.outlines = { color(0), color(1), color(2) }
 	};
 	result.bg = result.outlines[0];
-	result.bg.setAlpha(kDefaultBgOpacity * 255);
-	result.name = selected
-		? EnsurePeerNameReadable(
-			result.outlines[0],
-			msgInBgSelected()->c,
-			_dark)
-		: result.outlines[0];
+	result.bg.setAlpha(DefaultBgOpacity() * 255);
+	result.name = result.outlines[0];
 	return result;
 }
 
@@ -1000,13 +1018,6 @@ not_null<BackgroundEmojiData*> ChatStyle::backgroundEmojiData(
 	return &_backgroundEmojis[id];
 }
 
-not_null<Wallet::CardAngle*> ChatStyle::gramCardAngle() const {
-	if (!_gramCardAngle) {
-		_gramCardAngle = std::make_unique<Wallet::CardAngle>();
-	}
-	return _gramCardAngle.get();
-}
-
 not_null<Text::QuotePaintCache*> ChatStyle::coloredQuoteCache(
 		bool selected,
 		uint8 colorIndex) const {
@@ -1060,7 +1071,7 @@ not_null<Text::QuotePaintCache*> ChatStyle::collectibleCache(
 	EnsureBlockquoteCache(cache, [&] {
 		const auto name = collectibleNameColor(collectible, selected);
 		auto bg = name;
-		bg.setAlpha(kDefaultBgOpacity * 255);
+		bg.setAlpha(DefaultBgOpacity() * 255);
 
 		const auto &strip = (_dark && !collectible->darkStrip.empty())
 			? collectible->darkStrip
@@ -1509,9 +1520,14 @@ QColor FromNameFg(
 		bool selected,
 		uint8 colorIndex,
 		const std::shared_ptr<Ui::ColorCollectible> &colorCollectible) {
+	if (Ui::Text::NamesSpoilered()) {
+		return st->coloredValues(selected, 0).name;
+	}
 	return !colorCollectible
 		? st->coloredValues(selected, colorIndex).name
-		: st->collectibleNameColor(colorCollectible, selected);
+		: (st->dark() && (colorCollectible->darkAccentColor.alpha() > 0))
+		? colorCollectible->darkAccentColor
+		: colorCollectible->accentColor;
 }
 
 void FillComplexOverlayRect(

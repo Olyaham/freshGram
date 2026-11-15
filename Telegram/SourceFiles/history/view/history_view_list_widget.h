@@ -577,6 +577,9 @@ public:
 	void collapseGapsUpdated();
 	[[nodiscard]] auto collapseGaps() const
 		-> const std::vector<Ui::CollapseGap> &;
+	[[nodiscard]] rpl::producer<> itemsRevealHeightChanges() const {
+		return _itemsRevealHeightChanges.events();
+	}
 
 	void setEmptyInfoWidget(base::unique_qptr<Ui::RpWidget> &&w);
 	void setAboutView(AboutView *view);

@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/themes/window_theme_preview.h"
 
+#include "chat_helpers/message_field.h"
 #include "dialogs/dialogs_three_state_icon.h"
 #include "lang/lang_keys.h"
 #include "lottie/lottie_icon.h"
@@ -644,12 +645,11 @@ void Generator::paintComposeArea() {
 	_p->setFont(st::historyComposeField.style.font);
 	_p->setPen(st::historyComposeField.placeholderFg[_palette]);
 
-	auto placeholderRect = QRect(
-		field.x() + st::historyComposeField.textMargins.left() + st::historyComposeField.placeholderMargins.left(),
-		field.y() + st::historyComposeField.textMargins.top() + st::historyComposeField.placeholderMargins.top(),
-		field.width() - st::historyComposeField.textMargins.left() - st::historyComposeField.textMargins.right(),
-		field.height() - st::historyComposeField.textMargins.top() - st::historyComposeField.textMargins.bottom());
-	_p->drawText(placeholderRect, tr::lng_message_ph(tr::now), QTextOption(st::historyComposeField.placeholderAlign));
+	_p->drawText(
+		QPoint(
+			field.x() + st::historyComposeField.textMargins.left() + st::historyComposeField.placeholderMargins.left(),
+			field.y() + MessageFieldPlaceholderBaseline()),
+		tr::lng_message_ph(tr::now));
 
 	_p->restore();
 	_p->setClipping(false);
@@ -879,7 +879,9 @@ void Generator::paintBubble(const Bubble &bubble) {
 		if (bubble.attachToBottom) {
 			rounding.bottomRight = Corner::Small;
 		} else if (bubble.tail) {
-			rounding.bottomRight = Corner::Tail;
+			rounding.bottomRight = Ui::MaterialBubbles()
+				? Corner::Large
+				: Corner::Tail;
 		}
 	} else {
 		if (bubble.attachToTop) {
@@ -888,7 +890,9 @@ void Generator::paintBubble(const Bubble &bubble) {
 		if (bubble.attachToBottom) {
 			rounding.bottomLeft = Corner::Small;
 		} else if (bubble.tail) {
-			rounding.bottomLeft = Corner::Tail;
+			rounding.bottomLeft = Ui::MaterialBubbles()
+				? Corner::Large
+				: Corner::Tail;
 		}
 	}
 	Ui::PaintBubble(*_p, Ui::SimpleBubble{
@@ -927,7 +931,7 @@ void Generator::paintBubble(const Bubble &bubble) {
 			_p->setOpacity(Ui::kDefaultOutline1Opacity);
 			_p->setClipRect(rbar.x(), rbar.y(), outline, rbar.height());
 			_p->drawRoundedRect(rbar, radius, radius);
-			_p->setOpacity(Ui::kDefaultBgOpacity);
+			_p->setOpacity(Ui::DefaultBgOpacity());
 			_p->setClipRect(
 				rbar.x() + outline,
 				rbar.y(),

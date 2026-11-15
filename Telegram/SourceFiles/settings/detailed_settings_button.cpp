@@ -43,7 +43,7 @@ DetailedSettingsButton::DetailedSettingsButton(
 		refreshLayout();
 	}, lifetime());
 	addClickHandler([=] {
-		if (!_toggleLocked) {
+		if (!_toggleLocked && !_toggleHidden) {
 			_toggle->setChecked(!_toggle->checked(), anim::type::normal);
 		}
 	});
@@ -67,12 +67,14 @@ QString DetailedSettingsButton::accessibilityName() {
 }
 
 Ui::AccessibilityState DetailedSettingsButton::accessibilityState() const {
-	return { .checkable = true, .checked = _toggle->checked() };
+	return { .checkable = !_toggleHidden, .checked = _toggle->checked() };
 }
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 11, 0)
 QAccessible::Role DetailedSettingsButton::accessibilityRole() {
-	return QAccessible::Role::Switch;
+	return _toggleHidden
+		? QAccessible::Role::StaticText
+		: QAccessible::Role::Switch;
 }
 #endif
 
@@ -87,6 +89,20 @@ rpl::producer<bool> DetailedSettingsButton::toggledChanges() const {
 void DetailedSettingsButton::setToggleLocked(bool locked) {
 	_toggleLocked = locked;
 	_toggle->setLocked(locked);
+}
+
+void DetailedSettingsButton::setToggleHidden(bool hidden) {
+	if (_toggleHidden == hidden) {
+		return;
+	}
+	_toggleHidden = hidden;
+	setPointerCursor(!hidden);
+	refreshLayout();
+}
+
+void DetailedSettingsButton::setIconColor(const style::color *color) {
+	_iconColor = color;
+	update();
 }
 
 void DetailedSettingsButton::finishAnimating() {
@@ -114,9 +130,21 @@ void DetailedSettingsButton::onStateChanged(
 void DetailedSettingsButton::paintEvent(QPaintEvent *e) {
 	auto p = Painter(this);
 	const auto over = isOver() || isDown();
-	p.fillRect(
-		e->rect(),
-		over ? _style.button.textBgOver : _style.button.textBg);
+	if (const auto segment = cardSegment()
+			; segment == AyuUiSettings::CardSegment::None) {
+		p.fillRect(
+			e->rect(),
+			over ? _style.button.textBgOver : _style.button.textBg);
+	} else if (over && !isDisabled()) {
+		PainterHighQualityEnabler hq(p);
+		p.setPen(Qt::NoPen);
+		p.setBrush(_style.button.ripple.color);
+		p.setOpacity(0.5);
+		p.drawPath(AyuUiSettings::CardSegmentPath(
+			AyuUiSettings::CardSegmentRect(size(), segment),
+			segment));
+		p.setOpacity(1.);
+	}
 	paintRipple(p, 0, 0);
 
 	paintIcon(p);
@@ -140,8 +168,10 @@ void DetailedSettingsButton::paintEvent(QPaintEvent *e) {
 			width());
 	}
 
-	const auto toggle = toggleRect();
-	_toggle->paint(p, toggle.left(), toggle.top(), width());
+	if (!_toggleHidden) {
+		const auto toggle = toggleRect();
+		_toggle->paint(p, toggle.left(), toggle.top(), width());
+	}
 }
 
 int DetailedSettingsButton::resizeGetHeight(int newWidth) {
@@ -188,13 +218,15 @@ int DetailedSettingsButton::firstDescriptionLineBottom() const {
 
 int DetailedSettingsButton::textAvailableWidth(int outerw) const {
 	const auto toggle = _toggle->getSize();
+	const auto toggleWidth = _toggleHidden
+		? 0
+		: (_style.button.toggleSkip + toggle.width());
 	return std::max(
 		1,
 		outerw
 			- _style.button.padding.left()
 			- _style.button.padding.right()
-			- _style.button.toggleSkip
-			- toggle.width());
+			- toggleWidth);
 }
 
 QRect DetailedSettingsButton::toggleRect() const {
@@ -278,7 +310,11 @@ void DetailedSettingsButton::paintIcon(QPainter &p) const {
 			p.save();
 			p.translate(foreground.x() + shiftX, foreground.y() + shiftY);
 			p.scale(scale, scale);
-			_iconForeground->paint(p, 0, 0, source.width());
+			if (_iconColor) {
+				_iconForeground->paint(p, 0, 0, source.width(), (*_iconColor)->c);
+			} else {
+				_iconForeground->paint(p, 0, 0, source.width());
+			}
 			p.restore();
 		}
 	}

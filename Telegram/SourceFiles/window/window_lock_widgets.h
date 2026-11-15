@@ -20,7 +20,9 @@ enum class SystemUnlockResult;
 namespace Ui {
 class PasswordInput;
 class LinkButton;
+class FlatLabel;
 class RoundButton;
+class IconButton;
 class CheckView;
 } // namespace Ui
 
@@ -36,19 +38,21 @@ class SlideAnimation;
 enum class PasscodeAttempt : uchar {
 	Empty,
 	Flood,
-	Busy,
-	Started,
+	Wrong,
+	Wiped,
+	Unavailable,
+	Correct,
 };
 
-// Empty and Flood are answered at once, before any derivation. Otherwise the
-// derivation runs on a worker and done runs on the main thread with the
-// verdict, after the bad tries counters were bumped for a wrong one. Busy
-// while any lock screen's attempt is in flight: nothing starts and done is
-// never invoked. Does not unlock: Core::App().unlockPasscode() destroys the
-// main lock screen widget, so the caller runs it as its own last statement.
-[[nodiscard]] PasscodeAttempt TryPasscode(
+// Bumps the bad tries counters on a wrong passcode. Does not unlock:
+// Core::App().unlockPasscode() destroys the main lock screen widget, so
+// the caller runs it as its own last statement.
+[[nodiscard]] PasscodeAttempt TryPasscode(const QString &passcode);
+
+// Derives the keys on a thread, then checks them on the main thread.
+void TryPasscodeAsync(
 	const QString &passcode,
-	Fn<void(bool correct)> done);
+	Fn<void(PasscodeAttempt)> done);
 
 class LockWidget : public Ui::RpWidget {
 public:
@@ -65,6 +69,8 @@ public:
 protected:
 	void paintEvent(QPaintEvent *e) override;
 	virtual void paintContent(QPainter &p);
+	virtual void restoreChildrenVisibility() {
+	}
 
 private:
 	const not_null<Controller*> _window;
@@ -74,12 +80,16 @@ private:
 
 class PasscodeLockWidget : public LockWidget {
 public:
-	PasscodeLockWidget(QWidget *parent, not_null<Controller*> window);
+	PasscodeLockWidget(
+		QWidget *parent,
+		not_null<Controller*> window,
+		bool preview = false);
 
 	void setInnerFocus() override;
 
 protected:
 	void resizeEvent(QResizeEvent *e) override;
+	bool eventFilter(QObject *o, QEvent *e) override;
 
 private:
 	enum class SystemUnlockType : uchar {
@@ -90,7 +100,18 @@ private:
 	};
 
 	void paintContent(QPainter &p) override;
+	void restoreChildrenVisibility() override;
+	void paintBackground(QPainter &p);
+	void paintCardContent(QPainter &p);
+	void paintTelegramContent(QPainter &p);
+	void paintCentered(
+		QPainter &p,
+		const style::font &font,
+		QRect area,
+		const QString &text);
 
+	void setupSettings();
+	void applySettings();
 	void setupSystemUnlockInfo();
 	void setupSystemUnlock();
 	void suggestSystemUnlock();
@@ -98,17 +119,60 @@ private:
 	void changed();
 	void submit();
 	void error();
-	void setDeriving(bool deriving);
+	void setupEye();
+	void updateLayout();
+	void updateCardLayout();
+	void updateTelegramLayout();
+	void updateClock();
+	void updateStatus();
+	void updateCapsLock();
+	void setCapsLock(bool on);
+	void setBusy(bool busy);
+	void shake();
+	void paintStatus(QPainter &p, const style::font &font, int top, int height);
+	void updateStatusScroll();
 
 	rpl::variable<SystemUnlockType> _systemUnlockAvailable;
 	rpl::variable<SystemUnlockType> _systemUnlockAllowed;
 	object_ptr<Ui::PasswordInput> _passcode;
 	object_ptr<Ui::RoundButton> _submit;
 	object_ptr<Ui::LinkButton> _logout;
+	object_ptr<Ui::FlatLabel> _text;
+	Ui::IconButton *_eye = nullptr;
 	QString _error;
+	QString _status;
+	Ui::Animations::Basic _statusScroll;
+	int _statusTextWidth = 0;
+	QString _clock;
+	QString _title;
+	style::font _clockFont;
+	QString _date;
+	QRect _card;
+	rpl::variable<int> _contentBottom = 0;
+	int _clockTop = 0;
+	int _dateTop = 0;
+	int _lockTop = 0;
+	int _titleTop = 0;
+	int _statusTop = 0;
+	int _shift = 0;
+	bool _statusError = false;
+	bool _capsLock = false;
+	bool _busy = false;
+	bool _clockShown = false;
+	bool _dateShown = false;
+	bool _imageShown = false;
+	bool _eyeShown = true;
+	std::optional<QColor> _backdropText;
+	bool _telegramStyle = false;
+	bool _logoutShown = true;
+	bool _textShown = false;
+	Ui::Animations::Simple _shakeAnimation;
+	base::Timer _clockTimer;
+	base::Timer _statusTimer;
 
 	rpl::lifetime _systemUnlockSuggested;
 	base::Timer _systemUnlockCooldown;
+	const bool _preview = false;
 
 };
 

@@ -42,11 +42,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/random.h"
 
+#include "ayu/ayu_settings.h"
+#include "ayu/utils/telegram_helpers.h"
+
+
 namespace Data {
 namespace {
 
 constexpr auto kRefreshFullListEach = 60 * 60 * crl::time(1000);
-constexpr auto kPollEach = 20 * crl::time(1000);
+constexpr auto kPollEach = 7.5 * crl::time(1000);
 constexpr auto kSizeForDownscale = 64;
 constexpr auto kRecentRequestTimeout = 10 * crl::time(1000);
 constexpr auto kRecentReactionsLimit = 40;
@@ -1504,6 +1508,11 @@ void Reactions::send(not_null<HistoryItem*> item, bool addToRecent) {
 	)).done([=](const MTPUpdates &result) {
 		_sentRequests.remove(id);
 		_owner->session().api().applyUpdates(result);
+
+		const auto &ghost = AyuSettings::ghost(&_owner->session());
+		if (!ghost.sendReadMessages() && ghost.markReadAfterAction() && item) {
+			readHistory(item);
+		}
 	}).fail([=](const MTP::Error &error) {
 		_sentRequests.remove(id);
 	}).send();
@@ -1513,7 +1522,9 @@ void Reactions::poll(not_null<HistoryItem*> item, crl::time now) {
 	// Group them by one second.
 	const auto last = item->lastReactionsRefreshTime();
 	const auto grouped = ((last + 999) / 1000) * 1000;
-	if (!grouped || item->history()->peer->isUser()) {
+	if (!grouped
+		|| item->isDeleted()
+		|| item->history()->peer->isUser()) {
 		// First reaction always edits message.
 		return;
 	} else if (const auto left = grouped + kPollEach - now; left > 0) {
@@ -1696,8 +1707,13 @@ void Reactions::repaintCollected() {
 void Reactions::pollCollected() {
 	auto toRequest = base::flat_map<not_null<PeerData*>, QVector<MTPint>>();
 	_pollingItems = std::move(_pollItems);
-	for (const auto &item : _pollingItems) {
-		toRequest[item->history()->peer].push_back(MTP_int(item->id));
+	for (auto i = _pollingItems.begin(); i != _pollingItems.end();) {
+		if ((*i)->isDeleted()) {
+			i = _pollingItems.erase(i);
+			continue;
+		}
+		toRequest[(*i)->history()->peer].push_back(MTP_int((*i)->id));
+		++i;
 	}
 	auto &api = _owner->session().api();
 	for (const auto &[peer, ids] : toRequest) {
@@ -1852,6 +1868,7 @@ void Reactions::sendPaidRequest(
 		return;
 	}
 
+	markReadAfterAction(item->history(), item->topicRootId());
 	const auto id = item->fullId();
 	const auto randomId = base::unixtime::mtproto_msg_id();
 	auto &api = _owner->session().api();

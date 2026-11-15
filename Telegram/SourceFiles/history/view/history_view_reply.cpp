@@ -20,6 +20,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_todo_list.h"
 #include "data/data_user.h"
 #include "history/view/history_view_item_preview.h"
+#include "history/view/history_view_rich_quote.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
@@ -39,6 +40,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_chat.h"
 #include "styles/style_dialogs.h"
 #include "styles/style_polls.h"
+
+#include "ayu/ayu_settings.h"
+
 
 namespace HistoryView {
 namespace {
@@ -293,6 +297,7 @@ void FillBackgroundEmoji(
 		bool quote,
 		const Ui::BackgroundEmojiCache &cache,
 		const QImage &firstGiftFrame) {
+	const auto was = p.opacity(); // for semi-transparent deleted messages
 	p.setClipRect(rect);
 
 	const auto &frames = cache.frames;
@@ -306,7 +311,7 @@ void FillBackgroundEmoji(
 		if (y >= rect.height()) {
 			return;
 		}
-		p.setOpacity(opacity);
+		p.setOpacity(was * opacity);
 		p.drawImage(
 			right - style::ConvertScale(x + (quote ? 12 : 0)),
 			rect.y() + y,
@@ -338,7 +343,7 @@ void FillBackgroundEmoji(
 	}
 
 	p.setClipping(false);
-	p.setOpacity(1.);
+	p.setOpacity(was);
 }
 
 Reply::Reply()
@@ -355,7 +360,6 @@ void Reply::update(
 		not_null<HistoryMessageReply*> data) {
 	const auto item = view->data();
 	const auto &fields = data->fields();
-	const auto &quote = fields.displayQuote();
 	const auto message = data->resolvedMessage.get();
 	const auto messageMedia = (message
 			&& (fields.todoItemId || !fields.pollOption.isEmpty()))
@@ -417,7 +421,7 @@ void Reply::update(
 	_multiline = data->multiline() ? 1 : 0;
 	const auto hasQuoteIcon = _displaying
 		&& fields.manualQuote
-		&& !quote.empty();
+		&& !fields.quote.empty();
 	_hasQuoteIcon = hasQuoteIcon ? 1 : 0;
 
 	const auto repaint = [=] { item->customEmojiRepaint(); };
@@ -446,10 +450,10 @@ void Reply::update(
 		? Ui::Text::Colorized(
 			Ui::Text::IconEmoji(&st::historyPollReplyIcon)
 		).append(messagePoll->question)
-		: (message && (quote.empty() || !fields.manualQuote))
+		: (message && (fields.quote.empty() || !fields.manualQuote))
 		? message->inReplyText()
-		: !quote.empty()
-		? quote
+		: !fields.quote.empty()
+		? fields.quote
 		: story
 		? Ui::Text::Colorized(
 			Ui::Text::IconEmoji(&st::historyReplyStoryIcon)
@@ -469,9 +473,6 @@ void Reply::update(
 		text,
 		_multiline ? Ui::ItemTextDefaultOptions() : Ui::DialogTextOptions(),
 		helper.context());
-	if (view->context() == Context::MediaEditor) {
-		_text.setSpoilerRevealed(true, anim::type::instant);
-	}
 
 	updateName(view, data);
 
@@ -506,7 +507,12 @@ void Reply::setLinkFrom(
 	const auto isAdminLogEntry = view->data()->isAdminLogEntry();
 	const auto externalChannelId = peerToChannel(fields.externalPeerId);
 	const auto messageId = fields.messageId;
-	const auto highlight = fields.highlight();
+	const auto highlight = MessageHighlightId{
+		.quote = fields.manualQuote ? fields.quote : TextWithEntities(),
+		.quoteOffset = int(fields.quoteOffset),
+		.todoItemId = fields.todoItemId,
+		.pollOption = fields.pollOption,
+	};
 	const auto returnToId = view->data()->fullId();
 	const auto externalLink = [=](ClickContext context) {
 		const auto my = context.other.value<ClickHandlerContext>();
@@ -743,32 +749,25 @@ int Reply::nameIconsSkip() const {
 		+ (_hasBackgroundEmoji ? st::messageGiftIconSkip : 0);
 }
 
-int Reply::previewSkip() const {
-	return (_hasPreview && !_previewHidden)
+int Reply::resizeToWidth(int width) const {
+	_ripple.animation = nullptr;
+
+	const auto previewSkip = _hasPreview
 		? (st::messageQuoteStyle.outline
 			+ st::historyReplyPreviewMargin.left()
 			+ st::historyReplyPreview
 			+ st::historyReplyPreviewMargin.right()
 			- st::historyReplyPadding.left())
 		: 0;
-}
-
-int Reply::resizeToWidth(int width) const {
-	_ripple.animation = nullptr;
-
-	const auto innerw = width
-		- st::historyReplyPadding.left()
-		- st::historyReplyPadding.right();
-	_previewHidden = 0;
-	_previewHidden = (width < _maxWidth
-		&& (innerw - previewSkip() < _text.minResizeWidth())) ? 1 : 0;
 	if (width >= _maxWidth || !_multiline) {
 		_nameTwoLines = 0;
 		_expandable = _minHeightExpandable;
 		_height = _minHeight;
 		return height();
 	}
-	const auto previewSkip = Reply::previewSkip();
+	const auto innerw = width
+		- st::historyReplyPadding.left()
+		- st::historyReplyPadding.right();
 	const auto namew = innerw - previewSkip - nameIconsSkip();
 	const auto desiredNameHeight = _name.countHeight(namew);
 	_nameTwoLines = (desiredNameHeight > st::semiboldFont->height) ? 1 : 0;
@@ -888,7 +887,8 @@ void Reply::paint(
 	}
 	Ui::Text::ValidateQuotePaintCache(*cache, quoteSt);
 	Ui::Text::FillQuotePaint(p, rect, *cache, quoteSt);
-	if (backgroundEmojiData) {
+	const auto &settings = AyuSettings::getInstance();
+	if (!settings.simpleQuotesAndReplies() && backgroundEmojiData) {
 		ValidateBackgroundEmoji(
 			backgroundEmojiId,
 			colorCollectible,
@@ -911,18 +911,25 @@ void Reply::paint(
 
 	if (_ripple.animation) {
 		_ripple.lastPaintedPoint = inBubble ? QPoint(x, y) : QPoint();
-		_ripple.animation->paint(p, x, y, w, &rippleColor);
+		_ripple.animation->paint(p, x, y, w, &cache->bg2);
 		if (_ripple.animation->empty()) {
 			_ripple.animation.reset();
 			_ripple.lastPaintedPoint = {};
 		}
 	}
 
-	auto previewSkip = Reply::previewSkip();
-	if (w <= st::historyReplyPadding.left() + previewSkip) {
+	auto hasPreview = (_hasPreview != 0);
+	auto previewSkip = hasPreview
+		? (st::messageQuoteStyle.outline
+			+ st::historyReplyPreviewMargin.left()
+			+ st::historyReplyPreview
+			+ st::historyReplyPreviewMargin.right()
+			- st::historyReplyPadding.left())
+		: 0;
+	if (hasPreview && w <= st::historyReplyPadding.left() + previewSkip) {
+		hasPreview = false;
 		previewSkip = 0;
 	}
-	const auto hasPreview = (previewSkip > 0);
 
 	const auto pausedSpoiler = context.paused
 		|| On(PowerSaving::kChatSpoiler);
@@ -991,9 +998,7 @@ void Reply::paint(
 							.outer = to.size(),
 						});
 					p.drawPixmap(to.x(), to.y(), preview);
-					const auto mediaEditor = (view->context()
-						== Context::MediaEditor);
-					if (_spoiler && !mediaEditor) {
+					if (_spoiler) {
 						view->clearCustomEmojiRepaint();
 						FillPreviewSpoiler(
 							p,

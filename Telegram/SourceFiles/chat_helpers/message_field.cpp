@@ -66,6 +66,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QClipboard>
 #include <QtWidgets/QApplication>
 
+#include "ayu/features/forward/ayu_forward.h"
+
+
 namespace {
 
 using namespace Ui::Text;
@@ -73,7 +76,7 @@ using namespace Ui::Text;
 using EditLinkAction = Ui::InputField::EditLinkAction;
 using EditLinkSelection = Ui::InputField::EditLinkSelection;
 
-constexpr auto kParseLinksTimeout = crl::time(1000);
+constexpr auto kParseLinksTimeout = crl::time(500);
 constexpr auto kTypesDuration = 4 * crl::time(1000);
 constexpr auto kCodeLanguageLimit = 32;
 
@@ -375,6 +378,29 @@ TextWithEntities StripSupportHashtag(TextWithEntities text) {
 		++i;
 	}
 	return text;
+}
+
+// st::messageSendingAnimationTextFromOffset.
+constexpr auto kMessageFieldDocumentMargin = 4;
+
+[[nodiscard]] int MessageFieldMinHeight() {
+	return st::historySendSize.height() - 2 * st::historySendPadding;
+}
+
+[[nodiscard]] int MessageFieldLineHeight(const style::InputField &st) {
+	return std::max(st.style.lineHeight, st.style.font->height);
+}
+
+[[nodiscard]] QMargins MessageFieldMargins(
+		const style::InputField &st,
+		int minHeight) {
+	const auto side = style::ConvertScale(4) - kMessageFieldDocumentMargin;
+	// A fixed margin leaves the line higher the larger the scale and font.
+	const auto vertical = std::max(
+		(minHeight - MessageFieldLineHeight(st)) / 2
+			- kMessageFieldDocumentMargin,
+		side);
+	return { side, vertical, side, vertical };
 }
 
 } // namespace
@@ -701,14 +727,29 @@ void InitMessageFieldHandlers(
 	});
 }
 
-void InitMessageFieldGeometry(not_null<Ui::InputField*> field) {
-	field->setMinHeight(
-		st::historySendSize.height() - 2 * st::historySendPadding);
+void InitMessageFieldGeometry(
+		not_null<Ui::InputField*> field,
+		int minHeight) {
+	field->setMinHeight(minHeight);
 	field->setMaxHeight(st::historyComposeFieldMaxHeight);
+	field->setDocumentMargin(kMessageFieldDocumentMargin);
+	field->setAdditionalMargins(MessageFieldMargins(field->st(), minHeight));
+}
 
-	// st::messageSendingAnimationTextFromOffset.
-	field->setDocumentMargin(4.);
-	field->setAdditionalMargin(style::ConvertScale(4) - 4);
+int MessageFieldPlaceholderBaseline() {
+	const auto &st = st::historyComposeField;
+	const auto realAscent = int(base::SafeRound(
+		QFontMetricsF(st.style.font->f).ascent()));
+	const auto customFontMarginTop = st.style.font->ascent - realAscent;
+	const auto leading = std::max(st.placeholderFont->fleading.toReal(), 0.);
+	// Qt puts a fixed height line baseline at 4/5, whatever the ascent.
+	const auto lineAscent = MessageFieldLineHeight(st) * 4 / 5. - leading;
+	return st.textMargins.top()
+		+ kMessageFieldDocumentMargin
+		+ MessageFieldMargins(st, MessageFieldMinHeight()).top()
+		+ customFontMarginTop
+		+ st.placeholderMargins.top()
+		+ int(base::SafeRound(lineAscent));
 }
 
 std::shared_ptr<Ui::ChatStyle> InitMessageField(
@@ -724,7 +765,7 @@ std::shared_ptr<Ui::ChatStyle> InitMessageField(
 		},
 		.allowPremiumEmoji = std::move(allowPremiumEmoji),
 	});
-	InitMessageFieldGeometry(field);
+	InitMessageFieldGeometry(field, MessageFieldMinHeight());
 	return style;
 }
 
@@ -1253,21 +1294,12 @@ base::unique_qptr<Ui::RpWidget> CreateDisabledFieldView(
 	raw->setPointerCursor(false);
 
 	const auto &st = st::historyComposeField;
-
-	const auto metrics = QFontMetricsF(st.style.font->f);
-	const auto realAscent = int(base::SafeRound(metrics.ascent()));
-	const auto ascentAdd = st.style.font->ascent - realAscent;
-	const auto customFontMarginTop = ascentAdd;
-	const auto leading = std::max(metrics.leading(), qreal(0.0));
-	const auto adjustment = (metrics.ascent() + leading)
-		- ((st.style.font->height * 4) / 5);
-	const auto placeholderCustomFontSkip = int(base::SafeRound(-adjustment));
-
-	const auto margins = st.textMargins
-		+ st.placeholderMargins
-		+ QMargins(0, style::ConvertScale(4)
-			+ placeholderCustomFontSkip
-			+ customFontMarginTop, 0, 0);
+	const auto margins = QMargins(
+		st.textMargins.left() + st.placeholderMargins.left(),
+		(MessageFieldPlaceholderBaseline()
+			- st::historySendDisabled.style.font->ascent),
+		st.textMargins.right() + st.placeholderMargins.right(),
+		0);
 
 	raw->widthValue(
 	) | rpl::on_next([=](int width) {
@@ -1416,6 +1448,69 @@ std::unique_ptr<Ui::AbstractButton> BoostsToLiftWriteRestriction(
 		const auto window = show->resolveWindow();
 		window->resolveBoostState(peer->asChannel(), boosts);
 	});
+	return result;
+}
+
+std::unique_ptr<Ui::AbstractButton> AyuForwardWriteRestriction(
+	not_null<QWidget *> parent,
+	const PeerId &peer,
+	const Main::Session &session) {
+	using namespace Ui;
+
+	// status and part
+	const auto pair = AyuForward::stateName(peer);
+
+	auto result = std::make_unique<FlatButton>(
+		parent,
+		QString(),
+		st::historyComposeButton);
+	const auto raw = result.get();
+
+	const auto title = CreateChild<FlatLabel>(
+		raw,
+		pair.first,
+		st::frozenRestrictionTitle);
+	title->setTextColorOverride(st::historyComposeButton.color->c);
+
+
+	title->setAttribute(Qt::WA_TransparentForMouseEvents);
+	title->show();
+	const auto subtitle = CreateChild<FlatLabel>(
+		raw,
+		pair.second,
+		st::frozenRestrictionSubtitle);
+	subtitle->setAttribute(Qt::WA_TransparentForMouseEvents);
+	subtitle->show();
+
+
+	raw->sizeValue() | rpl::on_next([=](QSize size) {
+
+		const auto toggle = [&](auto &&widget, bool shown) {
+			if (widget->isHidden() == shown) {
+				widget->setVisible(shown);
+			}
+		};
+		const auto small = 2 * st::defaultDialogRow.photoSize;
+		const auto shown = (size.width() > small);
+
+		toggle(title, shown);
+		toggle(subtitle, shown);
+
+		const auto skip = st::defaultDialogRow.padding.left();
+		const auto available = size.width() - skip * 2;
+		title->resizeToWidth(available);
+		subtitle->resizeToWidth(available);
+		const auto height = title->height() + subtitle->height();
+		const auto top = (size.height() - height) / 2;
+		title->moveToLeft(skip, top, size.width());
+		subtitle->moveToLeft(skip, top + title->height(), size.width());
+
+	}, title->lifetime());
+
+	raw->setClickedCallback([&] {
+		AyuForward::cancelForward(peer, session);
+	});
+
 	return result;
 }
 

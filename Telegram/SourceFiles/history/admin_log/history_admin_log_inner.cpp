@@ -37,6 +37,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mainwidget.h"
 #include "core/application.h"
 #include "apiwrap.h"
+#include "ayu/utils/telegram_helpers.h"
 #include "api/api_chat_participants.h"
 #include "api/api_attached_stickers.h"
 #include "api/api_report.h"
@@ -837,9 +838,9 @@ QString InnerWidget::tooltipText() const {
 				dateText += '\n' + tr::lng_sent_date(
 					tr::now,
 					lt_date,
-					QLocale().toString(
-						base::unixtime::parse(sentIt->second),
-						QLocale::LongFormat));
+					formatLongDateTime(
+						QLocale(),
+						base::unixtime::parse(sentIt->second)));
 			}
 			return dateText;
 		}
@@ -2388,12 +2389,12 @@ void InnerWidget::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
 			if (item && !Ui::SkipTranslate(getSelectedText().rich)) {
 				const auto peer = item->history()->peer;
 				_menu->addAction(tr::lng_context_translate_selected({}), [=] {
-					_controller->show(Box(
-						Ui::TranslateBox,
+					Ui::ShowTranslateBox(
+						_controller,
 						peer,
 						MsgId(),
 						getSelectedText().rich,
-						false));
+						false);
 				}, &st::menuIconTranslate);
 			}
 		} else {
@@ -2421,12 +2422,12 @@ void InnerWidget::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
 				if (!item->isService() && !Ui::SkipTranslate(item->originalText())) {
 					const auto peer = item->history()->peer;
 					_menu->addAction(tr::lng_context_translate({}), [=] {
-						_controller->show(Box(
-							Ui::TranslateBox,
+						Ui::ShowTranslateBox(
+							_controller,
 							peer,
 							MsgId(),
 							item->originalText(),
-							false));
+							false);
 					}, &st::menuIconTranslate);
 				}
 			}
@@ -3243,7 +3244,7 @@ void InnerWidget::updateSelected() {
 		|| dragState.cursor == CursorState::Date
 		|| dragState.cursor == CursorState::Forwarded
 		|| dragState.cursor == CursorState::LogAdminService) {
-		Ui::Tooltip::Show(1000, this);
+		Ui::Tooltip::Show(350, this);
 	}
 
 	auto cursor = style::cur_default;

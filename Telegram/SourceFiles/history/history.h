@@ -18,6 +18,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 class History;
 class HistoryBlock;
+class AyuMessageBase;
 class HistoryTranslation;
 class HistoryItem;
 struct HistoryItemCommonFields;
@@ -25,6 +26,10 @@ struct HistoryMessageMarkupData;
 class HistoryMainElementDelegateMixin;
 class HistoryStreamedDrafts;
 struct LanguageId;
+
+namespace FreshRestore {
+class State;
+} // namespace FreshRestore
 
 namespace Data {
 struct Draft;
@@ -105,7 +110,22 @@ public:
 
 	[[nodiscard]] HistoryItem *joinedMessageInstance() const;
 	void checkLocalMessages();
+	[[nodiscard]] bool freshKept() const;
+	void setFreshKept(bool kept);
+	// The place in the chats list of a kept chat, zero follows the last message.
+	[[nodiscard]] TimeId freshKeptTime() const;
+	void setFreshKeptTime(TimeId time);
+	void restoreFreshKept();
+	void freshRestoreMarkStale();
+	void freshRestoreThread(MsgId rootId);
+	[[nodiscard]] HistoryItem *freshDeletedItem(const AyuMessageBase &message);
+	[[nodiscard]] HistoryItem *freshRestoredByOriginalId(MsgId id);
+	[[nodiscard]] MsgId freshOriginalId(not_null<const HistoryItem*> item) const;
+	[[nodiscard]] HistoryItem *freshRestored(
+		MsgId id,
+		not_null<HistoryItem*> holder);
 	void removeJoinedMessage();
+	void removeNewPeerMessages();
 
 	void reactionsEnabledChanged(bool enabled);
 
@@ -123,6 +143,7 @@ public:
 		Unload,
 		DeleteChat,
 		ClearHistory,
+		UnloadForSession,
 	};
 	void clear(ClearType type, bool markEmpty = false);
 	void clearUpTill(MsgId availableMinId);
@@ -243,6 +264,7 @@ public:
 	void destroyUnreadBar();
 	[[nodiscard]] Element *unreadBar() const;
 	void calculateFirstUnreadMessage();
+	void unsetFirstUnreadMessage();
 	[[nodiscard]] Element *firstUnreadMessage() const;
 
 	[[nodiscard]] bool loadedAtBottom() const; // last message is in the list
@@ -258,6 +280,7 @@ public:
 	[[nodiscard]] HistoryItem *lastServerMessage() const;
 	[[nodiscard]] bool lastMessageKnown() const;
 	[[nodiscard]] bool lastServerMessageKnown() const;
+	void applyNoServerEntry();
 	void unknownMessageDeleted(MsgId messageId);
 	[[nodiscard]] bool isUnknownMessageDeleted(MsgId messageId) const;
 	void applyDialogTopMessage(MsgId topMessageId);
@@ -307,7 +330,9 @@ public:
 		Data::SavedSublist *sublist);
 	void clearUnreadPollVotesFor(MsgId topicRootId);
 
+	[[nodiscard]] int unreadPollVotesCount() const;
 	void setUnreadPollVotesCount(int count);
+	[[nodiscard]] rpl::producer<int> unreadPollVotesCountChanges() const;
 
 	Data::Draft *draft(Data::DraftKey key) const;
 	void setDraft(Data::DraftKey key, std::unique_ptr<Data::Draft> &&draft);
@@ -406,6 +431,7 @@ public:
 		std::unique_ptr<Data::ComposeStash> stash);
 	[[nodiscard]] std::unique_ptr<Data::ComposeStash> takeComposeStash(
 		Data::DraftKey key);
+	void restoreComposeStash(Data::DraftKey key);
 
 	History *migrateSibling() const;
 	[[nodiscard]] bool useTopPromotion() const;
@@ -565,8 +591,6 @@ private:
 	not_null<HistoryItem*> addNewToBack(
 		not_null<HistoryItem*> item,
 		bool unread);
-	void applyReplyKeyboard(not_null<HistoryItem*> item);
-	void applyStreamedDraftFinish(not_null<HistoryItem*> item);
 
 	friend class Data::SponsoredMessages;
 	not_null<HistoryItem*> addNewInTheMiddle(
@@ -654,7 +678,6 @@ private:
 	HistoryItem *insertJoinedMessage();
 	void insertMessageToBlocks(not_null<HistoryItem*> item);
 	void checkNewPeerMessages();
-	[[nodiscard]] bool isNewPeerMessage(not_null<HistoryItem*> item) const;
 
 	[[nodiscard]] Dialogs::BadgesState computeBadgesState() const;
 	[[nodiscard]] Dialogs::BadgesState adjustBadgesStateByFolder(
@@ -681,6 +704,8 @@ private:
 	HistoryItem *_newPeerPhotoChange = nullptr;
 	bool _loadedAtTop = false;
 	bool _loadedAtBottom = true;
+	bool _freshKept = false;
+	TimeId _freshKeptTime = 0;
 
 	std::optional<Data::Folder*> _folder;
 	Data::CommunityInfo *_communityInfo = nullptr;
@@ -689,9 +714,11 @@ private:
 	std::optional<MsgId> _outboxReadBefore;
 	std::optional<int> _unreadCount;
 	int _unreadPollVotesCount = 0;
+	rpl::event_stream<int> _unreadPollVotesCountChanges;
 	std::optional<HistoryItem*> _lastMessage;
 	std::optional<HistoryItem*> _lastServerMessage;
 	base::flat_set<not_null<HistoryItem*>> _clientSideMessages;
+	std::unique_ptr<FreshRestore::State> _freshRestore;
 	std::unordered_set<std::unique_ptr<HistoryItem>> _items;
 
 	std::unique_ptr<Data::HistoryMessages> _messages;
@@ -721,6 +748,7 @@ private:
 	base::flat_map<
 		Data::DraftKey,
 		std::unique_ptr<Data::ComposeStash>> _composeStashes;
+	base::flat_set<Data::DraftKey> _composeStashesChecked;
 
 	base::flat_map<MsgId, TimeId> _unknownDeletedMessages;
 

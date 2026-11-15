@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/emoji_picker_overlay.h"
+#include "ayu/ayu_ui_settings.h"
 
 #include "chat_helpers/emoji_keywords.h"
 #include "chat_helpers/stickers_list_footer.h"
@@ -368,7 +369,9 @@ void EmojiPickerOverlay::Grid::leaveEventHook(QEvent *e) {
 
 EmojiPickerOverlay::Metrics EmojiPickerOverlay::EstimateMetrics(
 		const QString &aboutText) {
-	const auto tailHeight = st::stickersEmojiPickerStripBubble.height();
+	const auto tailHeight = AyuUiSettings::isTelegramDesign()
+		? st::stickersEmojiPickerStripBubble.height()
+		: 0;
 	const auto shadowExtent = Ui::BoxShadow::ExtendFor(
 		st::stickersEmojiPickerBoxShadow);
 	const auto &pad = st::stickersEmojiPickerPadding;
@@ -628,7 +631,7 @@ void EmojiPickerOverlay::paintEvent(QPaintEvent *e) {
 	p.setBrush(st::stickersEmojiPickerBg);
 	p.drawRoundedRect(shown, radius, radius);
 
-	if (progress < 1.) {
+	if (progress < 1. && AyuUiSettings::isTelegramDesign()) {
 		paintTailBubble(p, shown, 1. - progress);
 	}
 }
@@ -675,7 +678,9 @@ void EmojiPickerOverlay::keyPressEvent(QKeyEvent *e) {
 }
 
 int EmojiPickerOverlay::tailHeight() const {
-	return st::stickersEmojiPickerStripBubble.height();
+	return AyuUiSettings::isTelegramDesign()
+		? st::stickersEmojiPickerStripBubble.height()
+		: 0;
 }
 
 void EmojiPickerOverlay::relayout() {

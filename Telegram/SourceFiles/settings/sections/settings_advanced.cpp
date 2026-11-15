@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_global_privacy.h"
 #include "apiwrap.h"
+#include "ayu/ayu_settings.h"
 #include "base/call_delayed.h"
 #include "base/platform/base_platform_custom_app_icon.h"
 #include "base/platform/base_platform_info.h"
@@ -376,6 +377,9 @@ void BuildWindowTitleSection(SectionBuilder &builder) {
 		}, showTotalUnread->lifetime());
 	}
 
+	// Native and frameless tiling frames cannot be active together.
+	const auto framelessWidget = std::make_shared<Ui::Checkbox*>(nullptr);
+	const auto nativeWidget = std::make_shared<Ui::Checkbox*>(nullptr);
 	if (Ui::Platform::NativeWindowFrameSupported()) {
 		const auto nativeFrame = builder.addCheckbox({
 			.id = u"advanced/native_frame"_q,
@@ -386,15 +390,65 @@ void BuildWindowTitleSection(SectionBuilder &builder) {
 			.keywords = { u"frame"_q, u"native"_q, u"window"_q, u"border"_q },
 		});
 		if (nativeFrame) {
+			*nativeWidget = nativeFrame;
 			nativeFrame->checkedChanges(
 			) | rpl::filter([](bool checked) {
 				return (checked != Core::App().settings().nativeWindowFrame());
 			}) | rpl::on_next([=](bool checked) {
 				Core::App().settings().setNativeWindowFrame(checked);
 				Core::App().saveSettingsDelayed();
+				if (checked) {
+					AyuSettings::getInstance().setFramelessWindow(false);
+					if (*framelessWidget) {
+						(*framelessWidget)->setChecked(
+							false,
+						Ui::Checkbox::NotifyAboutChange::DontNotify);
+					}
+				}
+			}, nativeFrame->lifetime());
+			AyuSettings::getInstance().framelessWindowChanges(
+			) | rpl::on_next([=](bool) {
+				nativeFrame->setChecked(
+					Core::App().settings().nativeWindowFrame(),
+					Ui::Checkbox::NotifyAboutChange::DontNotify);
 			}, nativeFrame->lifetime());
 		}
 	}
+
+	// This flag is intended for Linux tiling compositors; it has a
+	// different meaning on Windows and macOS.
+#if !defined Q_OS_WIN && !defined Q_OS_MAC
+	const auto frameless = builder.addCheckbox({
+		.id = u"advanced/frameless_window"_q,
+		.title = tr::ayu_FramelessWindow(),
+		.checked = AyuSettings::getInstance().framelessWindow(),
+		.keywords = { u"frameless"_q, u"tiling"_q, u"window"_q, u"border"_q },
+	});
+	if (frameless) {
+		*framelessWidget = frameless;
+		frameless->checkedChanges(
+		) | rpl::filter([](bool checked) {
+			return checked != AyuSettings::getInstance().framelessWindow();
+		}) | rpl::on_next([=](bool checked) {
+			AyuSettings::getInstance().setFramelessWindow(checked);
+			if (checked) {
+				Core::App().settings().setNativeWindowFrame(false);
+				Core::App().saveSettingsDelayed();
+				if (*nativeWidget) {
+					(*nativeWidget)->setChecked(
+						false,
+						Ui::Checkbox::NotifyAboutChange::DontNotify);
+				}
+			}
+		}, frameless->lifetime());
+		Core::App().settings().nativeWindowFrameChanges(
+		) | rpl::on_next([=](bool) {
+			frameless->setChecked(
+				AyuSettings::getInstance().framelessWindow(),
+				Ui::Checkbox::NotifyAboutChange::DontNotify);
+		}, frameless->lifetime());
+	}
+#endif
 
 	builder.addSkip();
 }
@@ -1341,6 +1395,71 @@ void BuildScreenReaderSection(SectionBuilder &builder) {
 	builder.addSkip();
 }
 
+void BuildFreshgramSection(SectionBuilder &builder) {
+	const auto settings = &Core::App().settings();
+
+	builder.addDivider();
+	builder.addSkip();
+	builder.addSubsectionTitle({
+		.id = u"advanced/freshgram"_q,
+		.title = rpl::single(u"freshGram"_q),
+		.keywords = { u"freshgram"_q },
+	});
+
+	const auto registration = builder.addButton({
+		.id = u"advanced/freshgram_registration"_q,
+		.title = tr::lng_freshgram_info_registration(),
+		.st = &st::settingsButtonNoIcon,
+		.toggled = rpl::single(settings->birthDateEnabled()),
+		.keywords = { u"freshgram"_q, u"registration"_q, u"date"_q },
+	});
+	if (registration) {
+		registration->toggledValue(
+		) | rpl::filter([=](bool enabled) {
+			return (enabled != settings->birthDateEnabled());
+		}) | rpl::on_next([=](bool enabled) {
+			settings->setBirthDateEnabled(enabled);
+			Core::App().saveSettingsDelayed();
+		}, registration->lifetime());
+	}
+
+	const auto datacenter = builder.addButton({
+		.id = u"advanced/freshgram_datacenter"_q,
+		.title = tr::lng_freshgram_info_dc(),
+		.st = &st::settingsButtonNoIcon,
+		.toggled = rpl::single(settings->datacenterEnabled()),
+		.keywords = { u"freshgram"_q, u"datacenter"_q, u"dc"_q },
+	});
+	if (datacenter) {
+		datacenter->toggledValue(
+		) | rpl::filter([=](bool enabled) {
+			return (enabled != settings->datacenterEnabled());
+		}) | rpl::on_next([=](bool enabled) {
+			settings->setDatacenterEnabled(enabled);
+			Core::App().saveSettingsDelayed();
+		}, datacenter->lifetime());
+	}
+
+	const auto gamee = builder.addButton({
+		.id = u"advanced/freshgram_gamee"_q,
+		.title = tr::lng_settings_profile_photo_privacy(),
+		.st = &st::settingsButtonNoIcon,
+		.toggled = rpl::single(settings->gameeEnabled()),
+		.keywords = { u"freshgram"_q, u"gamee"_q, u"profile"_q, u"photo"_q },
+	});
+	if (gamee) {
+		gamee->toggledValue(
+		) | rpl::filter([=](bool enabled) {
+			return (enabled != settings->gameeEnabled());
+		}) | rpl::on_next([=](bool enabled) {
+			settings->setGameeEnabled(enabled);
+			Core::App().saveSettingsDelayed();
+		}, gamee->lifetime());
+	}
+
+	builder.addSkip();
+}
+
 class Advanced : public Section<Advanced> {
 public:
 	Advanced(
@@ -1374,6 +1493,7 @@ const auto kMeta = BuildHelper({
 	BuildSystemIntegrationSection(builder);
 	BuildPerformanceSection(builder);
 	BuildSpellcheckerSection(builder);
+	BuildFreshgramSection(builder);
 	BuildScreenReaderSection(builder);
 	if (autoUpdate) {
 		BuildUpdateSection(builder, false);

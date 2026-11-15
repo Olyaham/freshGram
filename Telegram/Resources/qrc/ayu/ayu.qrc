@@ -1,0 +1,41 @@
+<RCC>
+    <qresource prefix="/gui">
+        <file alias="fresh/lid.176.ftz">../../fresh/lid.176.ftz</file>
+        <file alias="art/ayu/alt/app.svg">../../art/ayu/alt/app.svg</file>
+        <file alias="art/ayu/alt/app_icon.ico">../../art/ayu/alt/app_icon.ico</file>
+        <file alias="art/ayu/bard/app.svg">../../art/ayu/bard/app.svg</file>
+        <file alias="art/ayu/bard/app_icon.ico">../../art/ayu/bard/app_icon.ico</file>
+        <file alias="art/ayu/chibi/app.png">../../art/ayu/chibi/app.png</file>
+        <file alias="art/ayu/chibi/app_icon.ico">../../art/ayu/chibi/app_icon.ico</file>
+        <file alias="art/ayu/chibi2/app.png">../../art/ayu/chibi2/app.png</file>
+        <file alias="art/ayu/chibi2/app_icon.ico">../../art/ayu/chibi2/app_icon.ico</file>
+        <file alias="art/ayu/default/app.png">../../art/ayu/default/app.png</file>
+        <file alias="art/ayu/default/app_icon.ico">../../art/ayu/default/app_icon.ico</file>
+        <file alias="art/ayu/discord/app.svg">../../art/ayu/discord/app.svg</file>
+        <file alias="art/ayu/discord/app_icon.ico">../../art/ayu/discord/app_icon.ico</file>
+        <file alias="art/ayu/extera/app.svg">../../art/ayu/extera/app.svg</file>
+        <file alias="art/ayu/extera/app_icon.ico">../../art/ayu/extera/app_icon.ico</file>
+        <file alias="art/ayu/extera2/app.svg">../../art/ayu/extera2/app.svg</file>
+        <file alias="art/ayu/extera2/app_icon.ico">../../art/ayu/extera2/app_icon.ico</file>
+        <file alias="art/ayu/nothing/app.svg">../../art/ayu/nothing/app.svg</file>
+        <file alias="art/ayu/nothing/app_icon.ico">../../art/ayu/nothing/app_icon.ico</file>
+        <file alias="art/ayu/plane/app.svg">../../art/ayu/plane/app.svg</file>
+        <file alias="art/ayu/plane/app_icon.ico">../../art/ayu/plane/app_icon.ico</file>
+        <file alias="art/ayu/segment/app.png">../../art/ayu/segment/app.png</file>
+        <file alias="art/ayu/segment/app_icon.ico">../../art/ayu/segment/app_icon.ico</file>
+        <file alias="art/ayu/spotify/app.svg">../../art/ayu/spotify/app.svg</file>
+        <file alias="art/ayu/spotify/app_icon.ico">../../art/ayu/spotify/app_icon.ico</file>
+        <file alias="art/ayu/wheelold/app.png">../../art/ayu/wheelold/app.png</file>
+        <file alias="art/ayu/wheelold/app_icon.ico">../../art/ayu/wheelold/app_icon.ico</file>
+        <file alias="art/ayu/win95/app.png">../../art/ayu/win95/app.png</file>
+        <file alias="art/ayu/win95/app_icon.ico">../../art/ayu/win95/app_icon.ico</file>
+        <file alias="art/ayu/yaplus/app.svg">../../art/ayu/yaplus/app.svg</file>
+        <file alias="art/ayu/yaplus/app_icon.ico">../../art/ayu/yaplus/app_icon.ico</file>
+        <file alias="icons/ayu/nocover.svg">../../icons/ayu/nocover.svg</file>
+        <file alias="fresh_lang/de.strings">../../langs/fresh/de.strings</file>
+        <file alias="fresh_lang/fr.strings">../../langs/fresh/fr.strings</file>
+        <file alias="fresh_lang/it.strings">../../langs/fresh/it.strings</file>
+        <file alias="fresh_lang/ru.strings">../../langs/fresh/ru.strings</file>
+        <file alias="fresh_lang/zh.strings">../../langs/fresh/zh.strings</file>
+    </qresource>
+</RCC>

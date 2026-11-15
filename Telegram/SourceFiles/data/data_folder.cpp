@@ -29,6 +29,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mainwidget.h"
 #include "styles/style_dialogs.h"
 
+#include "ayu/ayu_ui_settings.h"
+#include "ayu/ui/ayu_userpic.h"
+
+
 namespace Data {
 namespace {
 
@@ -273,10 +277,14 @@ void Folder::paintUserpic(
 		const style::color *overrideBg,
 		const style::color *overrideFg) const {
 	p.setPen(Qt::NoPen);
-	p.setBrush(overrideBg ? *overrideBg : st::historyPeerArchiveUserpicBg);
+	p.setBrush(overrideBg
+		? *overrideBg
+		: AyuUiSettings::isTelegramDesign()
+		? st::historyPeerArchiveUserpicBg
+		: st::sideBarBg);
 	{
 		PainterHighQualityEnabler hq(p);
-		p.drawEllipse(x, y, size, size);
+		AyuUserpic::PaintShape(p, x, y, size);
 	}
 	if (size == st::defaultDialogRow.photoSize) {
 		const auto rect = QRect{ x, y, size, size };

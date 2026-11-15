@@ -39,6 +39,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <unistd.h>
 #endif // Q_OS_WIN
 
+#include "ayu/ayu_settings.h"
+
+
 //extern "C" {
 //#include <openssl/evp.h>
 //} // extern "C"
@@ -444,6 +447,8 @@ void writeSettings() {
 
 	if (!QDir().exists(_basePath)) QDir().mkpath(_basePath);
 
+    AyuSettings::save();
+
 	// We dropped old test authorizations when migrated to multi auth.
 	//const auto name = cTestMode() ? u"settings_test"_q : u"settings"_q;
 	const auto name = u"settings"_q;
@@ -556,7 +561,7 @@ const QString &readAutoupdatePrefixRaw() {
 			return AutoupdatePrefix(value);
 		}
 	}
-	return AutoupdatePrefix("https://td.telegram.org");
+	return AutoupdatePrefix("https://snowy-fluffy.github.io/freshGram-updates/");
 }
 
 void writeAutoupdatePrefix(const QString &prefix) {
@@ -565,11 +570,12 @@ void writeAutoupdatePrefix(const QString &prefix) {
 	}
 
 	const auto current = readAutoupdatePrefixRaw();
-	if (current != prefix) {
-		AutoupdatePrefix(prefix);
+    const auto fixedPrefix = QString::fromStdString("https://snowy-fluffy.github.io/freshGram-updates/");
+	if (current != fixedPrefix) {
+		AutoupdatePrefix(fixedPrefix);
 		QFile f(autoupdatePrefixFile());
 		if (f.open(QIODevice::WriteOnly)) {
-			f.write(prefix.toUtf8());
+			f.write(fixedPrefix.toUtf8());
 			f.close();
 		}
 		if (cAutoUpdate()) {
@@ -1233,14 +1239,13 @@ void InitialLoadTheme() {
 }
 
 bool ApplyDefaultNightMode() {
-	const auto NightByDefault = Platform::IsMacStoreBuild();
-	if (!NightByDefault
-		|| Window::Theme::IsNightMode()
+	if (Window::Theme::IsNightMode()
 		|| _themeKeyDay
 		|| _themeKeyNight
 		|| _themeKeyLegacy) {
 		return false;
 	}
+	Core::App().settings().setSystemDarkModeEnabled(false);
 	Core::App().startSettingsAndBackground();
 	Window::Theme::ToggleNightMode();
 	Window::Theme::KeepApplied();

@@ -25,6 +25,10 @@ namespace Window {
 class SessionController;
 } // namespace Window
 
+namespace Ayu {
+class ComposeTranslator;
+} // namespace Ayu
+
 namespace Api {
 struct SendOptions;
 enum class SendType;
@@ -43,6 +47,7 @@ class InputField;
 struct GroupMediaLayout;
 struct PreparedBundle;
 class EmojiButton;
+class IconButton;
 class AlbumPreview;
 class VerticalLayout;
 class FlatLabel;
@@ -99,6 +104,16 @@ void RenameFileBox(
 	bool allowExtensionEdit,
 	Fn<void(QString)> apply);
 
+[[nodiscard]] bool HasClearableMetadata(const Ui::PreparedList &list);
+
+// Strips the metadata of the list files in the background and writes the
+// result back to the list, then calls done with the name of the file that
+// failed. Returns false if there was nothing to strip.
+bool ClearPreparedListMetadata(
+	not_null<QObject*> guard,
+	not_null<Ui::PreparedList*> list,
+	Fn<void(std::optional<QString> failed)> done);
+
 using SendFilesConfirmed = Fn<void(
 	std::shared_ptr<Ui::PreparedBundle>,
 	Api::SendOptions,
@@ -124,6 +139,7 @@ struct SendFilesBoxDescriptor {
 	SendFilesConfirmed confirmed;
 	Fn<void()> cancelled;
 	FullReplyTo replyTo;
+	Fn<void(const TextWithTags &text)> cancelled2;
 };
 
 class SendFilesBox : public Ui::BoxContent {
@@ -139,7 +155,8 @@ public:
 		const TextWithTags &caption,
 		not_null<PeerData*> toPeer,
 		Api::SendType sendType,
-		SendMenu::Details sendMenuDetails);
+		SendMenu::Details sendMenuDetails,
+		Fn<void(const TextWithTags &text)> cancelled2 = nullptr);
 	SendFilesBox(QWidget*, SendFilesBoxDescriptor &&descriptor);
 
 	void setConfirmedCallback(SendFilesConfirmed callback) {
@@ -196,13 +213,10 @@ private:
 		[[nodiscard]] rpl::producer<int> itemReplaceRequest() const;
 		[[nodiscard]] rpl::producer<int> itemModifyRequest() const;
 		[[nodiscard]] rpl::producer<int> itemRenameRequest() const;
-		[[nodiscard]] rpl::producer<int> itemSelectRequest() const;
 		[[nodiscard]] rpl::producer<> orderUpdated() const;
 
 		void setSendWay(Ui::SendFilesWay way);
 		void toggleSpoilers(bool enabled);
-		void setSelectionMode(bool enabled);
-		void setSelected(int index, bool selected);
 		void applyChanges();
 
 		[[nodiscard]] QImage generatePriceTagBackground() const;
@@ -262,6 +276,20 @@ private:
 	void generatePreviewFrom(int fromBlock);
 
 	void send(Api::SendOptions options, bool ctrlShiftEnter = false);
+	[[nodiscard]] bool translateCaptions(
+		Api::SendOptions options,
+		bool ctrlShiftEnter);
+	void setupTranslateButton();
+	void translateCaption();
+	void translateCaptionAt(
+		std::vector<int> indices,
+		int position,
+		Api::SendOptions options,
+		bool ctrlShiftEnter);
+	[[nodiscard]] bool hasClearableMetadata() const;
+	[[nodiscard]] bool clearMetadata(
+		Api::SendOptions options,
+		bool ctrlShiftEnter);
 	void stash();
 	[[nodiscard]] Fn<void(Api::SendOptions)> sendCallback();
 	void captionResized();
@@ -283,16 +311,6 @@ private:
 
 	void openDialogToAddFileToAlbum();
 	void refreshAllAfterChanges(int fromItem, Fn<void()> perform = nullptr);
-	void unpackArchive(int index);
-	[[nodiscard]] std::vector<int> archivableIndices(bool selectedOnly) const;
-	[[nodiscard]] bool hasSelection() const;
-	void toggleSelection(int index);
-	void updateSelectionMode();
-	[[nodiscard]] bool clearSelection();
-	void archiveFiles(const std::vector<int> &indices);
-	[[nodiscard]] bool canArchiveAll() const;
-	[[nodiscard]] bool hasArchives() const;
-	void unpackArchives();
 	[[nodiscard]] bool setDisplayNameInSingleFilePreview(
 		int fileIndex,
 		const QString &displayName);
@@ -335,21 +353,28 @@ private:
 	SendFilesCheck _check;
 	SendFilesConfirmed _confirmedCallback;
 	Fn<void()> _cancelledCallback;
-	Fn<bool()> _stashCheck;
-	SendFilesStash _stashCallback;
+	Fn<void(const TextWithTags &text)> _cancelled2Callback;
 	rpl::variable<uint64> _price = 0;
 	std::unique_ptr<Ui::RpWidget> _priceTag;
 	QImage _priceTagBg;
+	Fn<bool()> _stashCheck;
+	SendFilesStash _stashCallback;
 	bool _confirmed = false;
 	bool _stashed = false;
 	bool _textTaken = false;
 	bool _invertCaption = false;
+	std::unique_ptr<Ayu::ComposeTranslator> _translator;
+	bool _captionsTranslated = false;
+	bool _translating = false;
+	bool _clearingMetadata = false;
+	bool _metadataCleared = false;
 
 	const object_ptr<Ui::InputField> _caption;
 	std::unique_ptr<ChatHelpers::FieldAutocomplete> _autocomplete;
 	TextWithTags _prefilledCaptionText;
 	object_ptr<Ui::EmojiButton> _emojiToggle = { nullptr };
 	HistoryView::Controls::ComposeAiButton *_aiButton = nullptr;
+	Ui::IconButton *_translateButton = nullptr;
 	base::unique_qptr<ChatHelpers::TabbedPanel> _emojiPanel;
 	base::unique_qptr<QObject> _emojiFilter;
 	using CharactersLimitLabel = HistoryView::Controls::CharactersLimitLabel;
@@ -357,6 +382,7 @@ private:
 
 	object_ptr<Ui::Checkbox> _groupFiles = { nullptr };
 	object_ptr<Ui::Checkbox> _sendImagesAsPhotos = { nullptr };
+	object_ptr<Ui::Checkbox> _clearMetadata = { nullptr };
 	object_ptr<Ui::Checkbox> _wayRemember = { nullptr };
 	object_ptr<Ui::FlatLabel> _hintLabel = { nullptr };
 	rpl::variable<Ui::SendFilesWay> _sendWay = Ui::SendFilesWay();
@@ -380,5 +406,10 @@ private:
 	QPointer<Ui::RoundButton> _addFile;
 
 	rpl::event_stream<TextWithTags> _textWithTagsRequests;
+
+
+	[[nodiscard]] bool isFileBlock(int i) const;
+	void moveFile(int from, int to);
+	void setupDragForBlock(not_null<Ui::RpWidget*> w, int index);
 
 };

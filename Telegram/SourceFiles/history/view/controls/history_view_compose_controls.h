@@ -45,6 +45,10 @@ enum class PauseReason;
 class FieldAutocomplete;
 } // namespace ChatHelpers
 
+namespace Ayu {
+class ComposeTranslator;
+} // namespace Ayu
+
 namespace Data {
 struct MessagePosition;
 struct Draft;
@@ -64,6 +68,10 @@ class Widget;
 class Result;
 struct ResultSelected;
 } // namespace InlineBots
+
+namespace FreshPlugins {
+class ComposerButtons;
+} // namespace FreshPlugins
 
 namespace Ui {
 class AbstractButton;
@@ -114,9 +122,9 @@ class TTLButton;
 class WebpageProcessor;
 class CharactersLimitLabel;
 class ComposeAiButton;
+class StashHintManager;
 class ComposeTooltipManager;
 using AiTooltipManager = ComposeTooltipManager;
-class StashHintManager;
 } // namespace HistoryView::Controls
 
 namespace HistoryView {
@@ -391,6 +399,7 @@ private:
 	void refreshSendGiftToggle();
 	void updateControlsVisibility();
 	void updateControlsGeometry(QSize size);
+	void refreshPluginsToggle();
 	void updateAiButtonVisibility();
 	void updateAiButtonGeometry();
 	void initSendAsFileButton();
@@ -409,6 +418,10 @@ private:
 	void showRichEditor();
 	void showRichEditorWithPaste(std::shared_ptr<QMimeData> data);
 	void offerRichPaste(not_null<const QMimeData*> data);
+	void initTranslateButton();
+	void translateField(bool silent = false, Fn<void()> done = nullptr);
+	[[nodiscard]] bool autoTranslateBeforeSend(Api::SendOptions options);
+	void updateTranslateActive();
 	void initDiscardRichDraftButton();
 	void updateDiscardRichDraftVisibility();
 	void updateDiscardRichDraftGeometry();
@@ -569,6 +582,8 @@ private:
 	Ui::IconButton * const _sendAsFile = nullptr;
 	Ui::IconButton * const _expand = nullptr;
 	Ui::IconButton * const _discardRichDraft = nullptr;
+	Ui::IconButton * const _translate = nullptr;
+	const std::unique_ptr<Ayu::ComposeTranslator> _translator;
 	Ui::IconButton *_editStars = nullptr;
 	Ui::IconButton *_like = nullptr;
 	rpl::variable<int> _minStarsCount;
@@ -601,6 +616,7 @@ private:
 	base::unique_qptr<Controls::CharactersLimitLabel> _charsLimitation;
 	FieldCharsCountManager _fieldCharsCountManager;
 	base::unique_qptr<Ui::IconButton> _scheduled;
+	base::unique_qptr<FreshPlugins::ComposerButtons> _pluginsToggle;
 	base::unique_qptr<Ui::IconButton> _giftToUser;
 	base::unique_qptr<Ui::IconButton> _toggleSuggestPost;
 	bool _suggestPostActive = false;
@@ -618,8 +634,8 @@ private:
 	const std::unique_ptr<FieldHeader> _header;
 	const std::unique_ptr<Controls::VoiceRecordBar> _voiceRecordBar;
 	std::unique_ptr<Controls::AiTooltipManager> _aiTooltipManager;
-	std::unique_ptr<Controls::AiTooltipManager> _sendAsFileTooltipManager;
 	std::unique_ptr<Controls::StashHintManager> _stashHintManager;
+	std::unique_ptr<Controls::AiTooltipManager> _sendAsFileTooltipManager;
 	std::shared_ptr<Ui::ChatStyle> _chatStyle;
 
 	const Fn<SendMenu::Details()> _sendMenuDetails;

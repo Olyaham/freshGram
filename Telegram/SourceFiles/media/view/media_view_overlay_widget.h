@@ -42,6 +42,10 @@ class DocumentMedia;
 struct StoriesContext;
 } // namespace Data
 
+namespace AyuUi {
+class RecognitionPicker;
+} // namespace AyuUi
+
 namespace Ui {
 class DropdownMenu;
 class PopupMenu;
@@ -585,7 +589,8 @@ private:
 	void validatePhotoImage(Image *image, bool blurred);
 	void validatePhotoCurrentImage();
 	void tryStartTextRecognition();
-	void refreshRecognitionResult();
+	void startTextRecognition();
+	void closeRecognitionPicker();
 
 	[[nodiscard]] bool hasCopyMediaRestriction(
 		bool skipPremiumCheck = false) const;
@@ -596,6 +601,8 @@ private:
 
 	void applyVideoSize();
 	[[nodiscard]] bool videoShown() const;
+	[[nodiscard]] const void *streamerMediaKey() const;
+	[[nodiscard]] bool streamerHidden() const;
 	[[nodiscard]] QSize videoSize() const;
 	[[nodiscard]] bool streamingRequiresControls() const;
 	[[nodiscard]] QImage videoFrame() const; // ARGB (changes prepare format)
@@ -626,7 +633,7 @@ private:
 	[[nodiscard]] bool contentNeedsScreenshotProtection() const;
 
 	bool _opengl = false;
-	bool _screenshotProtected = false;
+	rpl::variable<bool> _screenshotProtected = false;
 	const std::unique_ptr<Ui::GL::Window> _wrap;
 	const not_null<Ui::RpWindow*> _window;
 	const std::unique_ptr<Platform::OverlayWidgetHelper> _helper;
@@ -636,7 +643,6 @@ private:
 	const not_null<QWidget*> _widget;
 	QRect _normalGeometry;
 	bool _wasWindowedMode = false;
-	bool _restoreFromSystemNormal = false;
 	bool _fullscreenInited = false;
 	bool _normalGeometryInited = false;
 	bool _fullscreen = true;
@@ -725,6 +731,7 @@ private:
 	int32 _dragging = 0;
 	QImage _staticContent;
 	bool _staticContentTransparent = false;
+	const void *_streamerRevealedFor = nullptr;
 	bool _blurred = true;
 	bool _reShow = false;
 
@@ -819,6 +826,7 @@ private:
 	bool _mousePressed = false;
 
 	base::unique_qptr<Ui::PopupMenu> _menu;
+	base::unique_qptr<AyuUi::RecognitionPicker> _recognitionPicker;
 	object_ptr<Ui::DropdownMenu> _dropdown;
 	base::Timer _dropdownShowTimer;
 
@@ -850,8 +858,7 @@ private:
 	std::unique_ptr<Ui::ImportantTooltip> _ttlTooltip;
 	FullMsgId _ttlBadgeItem;
 	TimeId _ttlBadgeDestroyAt = 0;
-	std::optional<uint64> _ttlDeferredClose;
-	uint64 _displayGeneration = 0;
+	bool _ttlDeferredClose = false;
 
 	QString _chapterText;
 	QRect _chapterRect;

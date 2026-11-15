@@ -18,7 +18,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_transcribes.h"
 #include "main/main_session.h"
 #include "main/main_account.h"
-#include "main/main_app_config.h"
 #include "mtproto/mtp_instance.h"
 #include "mtproto/mtproto_config.h"
 #include "mtproto/mtproto_dc_options.h"
@@ -67,17 +66,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/storage_shared_media.h"
 #include "calls/calls_instance.h"
 #include "base/unixtime.h"
-#include "tgw/tgw_state.h"
-#include "tgw/tgw_storage.h"
 #include "window/window_session_controller.h"
 #include "window/window_controller.h"
-#include "wallet/wallet_panel.h"
-#include "wallet/wallet_session.h"
-#include "wallet/wallet_transfer_messages.h"
 #include "iv/editor/iv_editor_session.h"
 #include "ui/boxes/confirm_box.h"
 #include "apiwrap.h"
 #include "ui/text/format_values.h" // Ui::FormatPhone
+
+#include "ayu/features/peek/peek_online.h"
+#include "ayu/features/plugins/plugins_data.h"
+#include "ayu/secret/secret_manager.h"
+#include "ayu/secret/secret_policy.h"
+#include "ayu/ayu_settings.h"
+#include "ayu/ayu_worker.h"
+
 
 namespace Api {
 namespace {
@@ -366,6 +368,9 @@ void Updates::setState(int32 pts, int32 date, int32 qts, int32 seq) {
 	}
 	if (_updatesDate < date && !_byMinChannelTimer.isActive()) {
 		_updatesDate = date;
+		if (FreshSecret::Enabled()) {
+			FreshSecret::NoteDate(&session(), date);
+		}
 	}
 	if (qts && _updatesQts < qts) {
 		_updatesQts = qts;
@@ -481,12 +486,33 @@ void Updates::stateDone(const MTPupdates_State &state) {
 	const auto &d = state.c_updates_state();
 	setState(d.vpts().v, d.vdate().v, d.vqts().v, d.vseq().v);
 
+	auto secretMissed = false;
+	if (FreshSecret::Enabled()) {
+		const auto range = FreshSecret::CatchUpRange(
+			&session(),
+			d.vqts().v,
+			d.vdate().v);
+		if (range.missed) {
+			if (range.qts > 0 && range.qts < _updatesQts) {
+				_updatesQts = range.qts;
+			}
+			if (range.date > 0 && range.date < _updatesDate) {
+				_updatesDate = range.date;
+			}
+			secretMissed = true;
+		}
+	}
+
 	_lastUpdateTime = crl::now();
 	_noUpdatesTimer.callOnce(kNoUpdatesTimeout);
 	_ptsWaiter.setRequesting(false);
 
 	session().api().requestDialogs();
 	updateOnline();
+	FreshPeek::restoreIfNeeded(&session());
+	if (secretMissed) {
+		getDifference();
+	}
 }
 
 void Updates::differenceDone(const MTPupdates_Difference &result) {
@@ -496,6 +522,10 @@ void Updates::differenceDone(const MTPupdates_Difference &result) {
 	case mtpc_updates_differenceEmpty: {
 		const auto &d = result.c_updates_differenceEmpty();
 		setState(_ptsWaiter.current(), d.vdate().v, _updatesQts, d.vseq().v);
+		if (FreshSecret::Enabled()) {
+			FreshSecret::SaveState(&session(), _updatesQts, d.vdate().v);
+			FreshSecret::CatchUpFinished(&session());
+		}
 
 		_lastUpdateTime = crl::now();
 		_noUpdatesTimer.callOnce(kNoUpdatesTimeout);
@@ -507,6 +537,12 @@ void Updates::differenceDone(const MTPupdates_Difference &result) {
 		feedDifference(d.vusers(), d.vchats(), d.vnew_messages(), d.vother_updates());
 
 		const auto &s = d.vintermediate_state().c_updates_state();
+		if (FreshSecret::Enabled()) {
+			FreshSecret::Get(&session()).handleDifference(
+				d.vnew_encrypted_messages().v,
+				s.vqts().v);
+			FreshSecret::SaveState(&session(), s.vqts().v, s.vdate().v);
+		}
 		setState(s.vpts().v, s.vdate().v, s.vqts().v, s.vseq().v);
 
 		_ptsWaiter.setRequesting(false);
@@ -520,10 +556,20 @@ void Updates::differenceDone(const MTPupdates_Difference &result) {
 		const auto &d = result.c_updates_difference();
 		feedDifference(d.vusers(), d.vchats(), d.vnew_messages(), d.vother_updates());
 
+		if (FreshSecret::Enabled()) {
+			FreshSecret::Get(&session()).handleDifference(
+				d.vnew_encrypted_messages().v,
+				d.vstate().c_updates_state().vqts().v);
+			FreshSecret::SaveState(
+				&session(),
+				d.vstate().c_updates_state().vqts().v,
+				d.vstate().c_updates_state().vdate().v);
+			FreshSecret::CatchUpFinished(&session());
+		}
 		stateDone(d.vstate());
 	} break;
 	case mtpc_updates_differenceTooLong: {
-		LOG(("API Error: updates.differenceTooLong is not supported by Telegram Desktop!"));
+		LOG(("API Error: updates.differenceTooLong is not supported by freshGram!"));
 	} break;
 	};
 }
@@ -1000,8 +1046,11 @@ void Updates::updateOnline(crl::time lastNonIdleTime, bool gotOtherOffline) {
 		Core::App().checkAutoLock(lastNonIdleTime);
 	});
 
-	const auto &config = _session->serverConfig();
-	bool isOnline = Core::App().hasActiveWindow(&session());
+	const auto &ghost = AyuSettings::ghost(_session);
+	const auto& config = _session->serverConfig();
+	bool isOnlineOrig = Core::App().hasActiveWindow(&session());
+	bool isOnline = ghost.sendOnlinePackets() && isOnlineOrig;
+
 	int updateIn = config.onlineUpdatePeriod;
 	Assert(updateIn >= 0);
 	if (isOnline) {
@@ -1025,7 +1074,7 @@ void Updates::updateOnline(crl::time lastNonIdleTime, bool gotOtherOffline) {
 		|| (isOnline && gotOtherOffline)) {
 		api().request(base::take(_onlineRequest)).cancel();
 
-		_lastWasOnline = isOnline;
+		_lastWasOnline = isOnlineOrig;
 		_lastSetOnline = ms;
 		if (!Core::Quitting()) {
 			_onlineRequest = api().request(MTPaccount_UpdateStatus(
@@ -1048,7 +1097,7 @@ void Updates::updateOnline(crl::time lastNonIdleTime, bool gotOtherOffline) {
 		session().changes().peerUpdated(
 			self,
 			Data::PeerUpdate::Flag::OnlineStatus);
-		if (!isOnline) { // Went offline, so we need to save message draft to the cloud.
+		if (!isOnlineOrig) { // Went offline, so we need to save message draft to the cloud.
 			api().saveCurrentDraftToCloud();
 			session().data().maybeStopWatchForOffline(self);
 		}
@@ -1345,7 +1394,7 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 		auto unknownReadIds = base::flat_set<MsgId>();
 		for (const auto &msgId : d.vmessages().v) {
 			if (const auto item = _session->data().nonChannelMessage(msgId.v)) {
-				if (item->isUnreadMedia() || item->isUnreadMention()) {
+				if (item->isUnreadMedia() || item->isUnreadMention() || (item->unsupportedTTL() && item->hasUnreadMediaFlag())) {
 					item->markMediaAndMentionRead();
 					_session->data().requestItemRepaint(item);
 
@@ -1369,20 +1418,11 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 		const auto &d = update.c_updateReadHistoryInbox();
 		const auto peer = peerFromMTP(d.vpeer());
 		if (const auto history = _session->data().historyLoaded(peer)) {
-			const auto rootId = d.vtop_msg_id().value_or_empty();
-			if (history->peer->forumTopicFor(rootId)) {
-				session().data().updateRepliesReadTill({
-					{ peer, rootId },
-					d.vmax_id().v,
-					false,
-				});
-			} else {
-				const auto folderId = d.vfolder_id().value_or_empty();
-				history->applyInboxReadUpdate(
-					folderId,
-					d.vmax_id().v,
-					d.vstill_unread_count().v);
-			}
+			const auto folderId = d.vfolder_id().value_or_empty();
+			history->applyInboxReadUpdate(
+				folderId,
+				d.vmax_id().v,
+				d.vstill_unread_count().v);
 		}
 	} break;
 
@@ -1456,7 +1496,11 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 		for (const auto &msgId : d.vmessages().v) {
 			const auto item = session().data().message(peerId, msgId.v);
 			if (item) {
+				const auto was = item->isPinned();
 				item->setIsPinned(d.is_pinned());
+				if (was != item->isPinned()) {
+					session().data().notifyItemPinnedChange(item);
+				}
 			} else if (d.is_pinned()) {
 				if (const auto peer = session().data().channelLoaded(
 						d.vchannel_id())) {
@@ -1473,11 +1517,6 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 	case mtpc_updateEditMessage: {
 		const auto &d = update.c_updateEditMessage();
 		_session->data().updateEditedMessage(d.vmessage());
-	} break;
-
-	case mtpc_updateMessageWidgetData: {
-		const auto &d = update.c_updateMessageWidgetData();
-		Tgw::ApplyStateUpdate(_session, d);
 	} break;
 
 	case mtpc_updateChannelWebPage: {
@@ -1498,7 +1537,11 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 		for (const auto &msgId : d.vmessages().v) {
 			const auto item = session().data().message(peerId, msgId.v);
 			if (item) {
+				const auto was = item->isPinned();
 				item->setIsPinned(d.is_pinned());
+				if (was != item->isPinned()) {
+					session().data().notifyItemPinnedChange(item);
+				}
 			} else if (d.is_pinned()) {
 				if (const auto peer = session().data().peerLoaded(peerId)) {
 					session().api().requestPinnedMessagesIfNeeded(
@@ -1690,40 +1733,21 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		if (const auto id = session().data().messageIdByRandomId(randomId)) {
 			const auto newId = d.vid().v;
 			const auto &owner = session().data();
-			auto &drafts = session().wallet().transferMessages();
 			if (const auto local = owner.message(id)) {
 				if (local->isScheduled()) {
 					session().scheduledMessages().apply(d, local);
 				} else if (local->isBusinessShortcut()) {
 					session().data().shortcutMessages().apply(d, local);
-				} else if (drafts.refusePairing(local, newId)) {
-					// A Gram transfer draft is refused only when some
-					// item already sits at the served id, and the wallet
-					// keeps the draft sending exactly when it settled
-					// that id from one of its own drafts: an identical
-					// draft took this one's message, so its own message
-					// is still coming and settles it later, by content,
-					// which is why its random id deliberately stays
-					// registered until then. Otherwise the served id is
-					// this draft's own message, arrived through a path
-					// that never reaches the adoption hook, and the
-					// registry retired the draft itself. The refusal is
-					// returned in both cases, because promoting here
-					// would destroy the server's settled card to make
-					// room for a draft that carries none of its content.
-					// The registry answers false for every item it does
-					// not own, so no other message changes branch, and
-					// the skipped unregisterMessageSentData is a no-op
-					// here: nothing under wallet/ ever calls
-					// registerMessageSentData.
-					return;
 				} else {
 					const auto existing = session().data().message(
 						id.peer,
 						newId);
 					if (existing && !local->mainView()) {
 						const auto history = local->history();
-						Tgw::MoveStorage(local, existing);
+						FreshPlugins::NoteMessageIdChange(
+							&session(),
+							id,
+							newId);
 						local->destroy();
 						history->requestChatListMessage();
 					} else {
@@ -1747,7 +1771,6 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 			} else {
 				owner.histories().checkTopicCreated(id, newId);
 			}
-			owner.histories().checkReplyTargetSent(id, newId);
 			session().data().unregisterMessageRandomId(randomId);
 		} else {
 			Core::App().calls().handleUpdate(&session(), update);
@@ -1774,7 +1797,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		auto unknownReadIds = base::flat_set<MsgId>();
 		for (const auto &msgId : d.vmessages().v) {
 			if (auto item = session().data().message(channel->id, msgId.v)) {
-				if (item->isUnreadMedia() || item->isUnreadMention()) {
+				if (item->isUnreadMedia() || item->isUnreadMention() || (item->unsupportedTTL() && item->hasUnreadMediaFlag())) {
 					item->markMediaAndMentionRead();
 					session().data().requestItemRepaint(item);
 					item->applyMediaContentsRead(TimeId(0));
@@ -1792,11 +1815,6 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 	// Edited messages.
 	case mtpc_updateEditMessage: {
 		const auto &d = update.c_updateEditMessage();
-		updateAndApply(d.vpts().v, d.vpts_count().v, update);
-	} break;
-
-	case mtpc_updateMessageWidgetData: {
-		const auto &d = update.c_updateMessageWidgetData();
 		updateAndApply(d.vpts().v, d.vpts_count().v, update);
 	} break;
 
@@ -2151,6 +2169,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 			} else if (d.vstatus().type() == mtpc_userStatusOnline) {
 				cSetOtherOnline(
 					d.vstatus().c_userStatusOnline().vexpires().v);
+				AyuWorker::markAsOnline(_session);
 			}
 		}
 	} break;
@@ -2207,7 +2226,6 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 
 	case mtpc_updateConfig: {
 		session().mtp().requestConfig();
-		session().appConfig().refresh(true);
 		session().promoSuggestions().invalidate();
 	} break;
 
@@ -2226,7 +2244,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 						|| user->phone().isEmpty())
 						? QString()
 						: Ui::FormatPhone(user->phone())),
-					user->editableUsername());
+					user->username());
 
 				session().changes().peerUpdated(
 					user,
@@ -2243,16 +2261,26 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		}
 	} break;
 
-	case mtpc_updateNewEncryptedMessage: {
-	} break;
-
-	case mtpc_updateEncryptedChatTyping: {
-	} break;
-
-	case mtpc_updateEncryption: {
-	} break;
-
+	case mtpc_updateNewEncryptedMessage:
+	case mtpc_updateEncryptedChatTyping:
+	case mtpc_updateEncryption:
 	case mtpc_updateEncryptedMessagesRead: {
+		if (FreshSecret::Enabled()) {
+			FreshSecret::Get(&session()).handleUpdate(update);
+			if (update.type() == mtpc_updateNewEncryptedMessage) {
+				const auto &data = update.c_updateNewEncryptedMessage();
+				const auto date = data.vmessage().match([](const auto &message) {
+					return message.vdate().v;
+				});
+				FreshSecret::SaveState(&session(), data.vqts().v, date);
+				setState(0, 0, data.vqts().v, 0);
+			} else if (update.type() == mtpc_updateEncryption) {
+				FreshSecret::SaveState(
+					&session(),
+					FreshSecret::LoadState(&session()).qts,
+					update.c_updateEncryption().vdate().v);
+			}
+		}
 	} break;
 
 	case mtpc_updatePhoneCall:
@@ -2378,8 +2406,6 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 			return;
 		} else if (d.is_popup()) {
 			if (const auto show = Iv::Editor::ActiveWindowShow(&session())) {
-				show->showBox(Ui::MakeInformBox(text));
-			} else if (const auto show = Wallet::ActiveWindowShow(&session())) {
 				show->showBox(Ui::MakeInformBox(text));
 			} else {
 				const auto &windows = session().windows();
@@ -2648,10 +2674,6 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 
 	case mtpc_updateChannelAvailableMessages: {
 		const auto &d = update.c_updateChannelAvailableMessages();
-		Tgw::ClearHistoryStorage(
-			&session(),
-			peerFromChannel(d.vchannel_id()),
-			d.vavailable_min_id().v);
 		if (const auto channel = session().data().channelLoaded(d.vchannel_id())) {
 			channel->setAvailableMinId(d.vavailable_min_id().v);
 			if (const auto history = session().data().historyLoaded(channel)) {
@@ -2695,27 +2717,6 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 				}();
 				if (!done) {
 					forum->reloadTopics();
-				}
-			}
-		}
-	} break;
-
-	case mtpc_updateEditForumTopic: {
-		const auto &d = update.c_updateEditForumTopic();
-		const auto peerId = peerFromMTP(d.vpeer());
-		if (const auto peer = session().data().peerLoaded(peerId)) {
-			if (const auto topic = peer->forumTopicFor(d.vtopic_id().v)) {
-				if (const auto &title = d.vtitle()) {
-					topic->applyTitle(qs(*title));
-				}
-				if (const auto icon = d.vicon_emoji_id()) {
-					topic->applyIconId(icon->v);
-				}
-				if (const auto closed = d.vclosed()) {
-					topic->setClosed(mtpIsTrue(*closed));
-				}
-				if (const auto hidden = d.vhidden()) {
-					topic->setHidden(mtpIsTrue(*hidden));
 				}
 			}
 		}
@@ -2959,31 +2960,6 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 	case mtpc_updateStarsBalance: {
 		const auto &data = update.c_updateStarsBalance();
 		_session->credits().apply(data);
-	} break;
-
-	case mtpc_updateWalletState: {
-		const auto &data = update.c_updateWalletState();
-		_session->wallet().applyUpdate(data);
-	} break;
-
-	case mtpc_updateSentWalletTransaction: {
-		const auto &data = update.c_updateSentWalletTransaction();
-		_session->wallet().applyUpdate(data);
-	} break;
-
-	case mtpc_updateWalletGaslessInfo: {
-		const auto &data = update.c_updateWalletGaslessInfo();
-		_session->wallet().applyUpdate(data);
-	} break;
-
-	case mtpc_updateWalletTonConnectSession: {
-		const auto &data = update.c_updateWalletTonConnectSession();
-		_session->wallet().applyUpdate(data);
-	} break;
-
-	case mtpc_updateWalletTonConnectPendingDisconnect: {
-		const auto &data = update.c_updateWalletTonConnectPendingDisconnect();
-		_session->wallet().applyUpdate(data);
 	} break;
 
 	case mtpc_updatePaidReactionPrivacy: {

@@ -5,6 +5,7 @@ the official desktop application for the Telegram messaging service.
 For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
+#include "ayu/secret/secret_peer.h"
 #include "history/history_item.h"
 
 #include "api/api_premium.h"
@@ -25,6 +26,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "iv/editor/iv_editor_page_blocks.h"
 #include "iv/iv_rich_page.h"
 #include "mtproto/mtproto_config.h"
+#include "tgw/tgw_media.h"
 #include "ui/controls/ton_common.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_isolated_emoji.h"
@@ -40,14 +42,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/audio/media_audio.h"
 #include "core/application.h"
 #include "wallet/wallet_address.h"
-#include "wallet/wallet_fiat.h"
-#include "wallet/wallet_panel.h"
-#include "wallet/wallet_session.h"
-#include "wallet/wallet_ton_connect.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
 #include "core/click_handler_types.h"
-#include "base/call_delayed.h"
 #include "base/unixtime.h"
 #include "base/timer_rpl.h"
 #include "boxes/send_credits_box.h"
@@ -87,18 +84,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "payments/payments_non_panel_process.h" // ProcessNonPanelPaymentFormFactory.
 #include "platform/platform_notifications_manager.h"
 #include "spellcheck/spellcheck_highlight_syntax.h"
-#include "tgw/tgw_media.h"
-
-#include "styles/style_chat.h"
-#include "styles/style_credits.h"
 #include "styles/style_dialogs.h"
+#include "styles/style_credits.h"
+
+#include "ayu/ayu_settings.h"
+#include "ayu/data/messages_storage.h"
+#include "ayu/utils/ayu_mapper.h"
+#include "ayu/features/filters/filters_controller.h"
+#include "ayu/features/message_shot/message_shot.h"
+#include "ayu/utils/telegram_helpers.h"
+#include "ui/emoji_config.h"
+
 
 namespace {
 
 constexpr auto kNotificationTextLimit = 255;
 constexpr auto kPinnedMessageTextLimit = 16;
 constexpr auto kMinLoginCode = 5;
-constexpr auto kTonConnectRequestMaxDelay = 24 * 3600 * crl::time(1000);
 
 using ItemPreview = HistoryView::ItemPreview;
 
@@ -129,38 +131,6 @@ template <typename T>
 		LOG(("API Error: %1 received.").arg(name));
 	}
 	return PreparedServiceText{ { tr::lng_message_empty(tr::now) } };
-}
-
-[[nodiscard]] bool TonConnectRequestPending(
-		not_null<const HistoryServiceTonConnectRequest*> request) {
-	return !request->accepted
-		&& !request->declined
-		&& (request->expires > base::unixtime::now());
-}
-
-[[nodiscard]] QString TonConnectAppName(
-		not_null<Main::Session*> session,
-		not_null<const HistoryServiceTonConnectRequest*> request) {
-	const auto info = session->wallet().tonConnect().session(
-		request->sessionId);
-	return (info && info->manifest)
-		? Wallet::TonConnectManifestName(*info->manifest)
-		: Wallet::TonConnectDappName(request->dappName);
-}
-
-[[nodiscard]] bool TonConnectTopicReviewable(const QString &topic) {
-	return (topic != u"signData"_q)
-		&& (topic != u"signMessage"_q)
-		&& (topic != u"disconnect"_q);
-}
-
-[[nodiscard]] ClickHandlerPtr TonConnectRequestLink(FullMsgId itemId) {
-	return std::make_shared<LambdaClickHandler>([=](ClickContext context) {
-		const auto my = context.other.value<ClickHandlerContext>();
-		if (const auto window = my.sessionWindow.get()) {
-			Wallet::OpenTonConnectRequest(window, itemId);
-		}
-	});
 }
 
 [[nodiscard]] TextWithEntities SpoilerLoginCode(
@@ -211,13 +181,7 @@ template <typename T>
 [[nodiscard]] std::shared_ptr<const Iv::RichPage> ParsedRichPage(
 		not_null<Main::Session*> session,
 		const MTPRichMessage *richMessage) {
-	if (!richMessage) {
-		return nullptr;
-	}
-	return Iv::ParseRichPage(
-		session,
-		*richMessage,
-		Iv::RichParseMode::Quotable);
+	return richMessage ? Iv::ParseRichPage(session, *richMessage) : nullptr;
 }
 
 [[nodiscard]] std::shared_ptr<const Iv::RichPage> BestRichPage(
@@ -246,39 +210,6 @@ template <typename T>
 			Lang::FormatCountDecimal(std::abs(amount)));
 	}
 	return { Ui::FillAmountAndCurrency(amount, currency) };
-}
-
-[[nodiscard]] PreparedServiceText PrepareGiftCostText(
-		not_null<PeerData*> from,
-		not_null<PeerData*> peer,
-		bool isSelf,
-		int64 amount,
-		const QString &currency) {
-	auto result = PreparedServiceText();
-	const auto cost = AmountAndStarCurrency(amount, currency);
-	const auto anonymous = from->isServiceUser();
-	if (anonymous) {
-		result.text = tr::lng_action_gift_received_anonymous(
-			tr::now,
-			lt_cost,
-			cost,
-			tr::marked);
-	} else {
-		result.links.push_back(peer->createOpenLink());
-		result.text = isSelf
-			? tr::lng_action_gift_sent(tr::now,
-				lt_cost,
-				cost,
-				tr::marked)
-			: tr::lng_action_gift_received(
-				tr::now,
-				lt_user,
-				tr::link(peer->shortName(), 1), // Link 1.
-				lt_cost,
-				cost,
-				tr::marked);
-	}
-	return result;
 }
 
 [[nodiscard]] bool IsNavigableForInstantViewMedia(
@@ -390,7 +321,11 @@ std::unique_ptr<Data::Media> HistoryItem::CreateMedia(
 		not_null<HistoryItem*> item,
 		const MTPMessageMedia &media) {
 	using Result = std::unique_ptr<Data::Media>;
-	return media.match([&](const MTPDmessageMediaContact &media) -> Result {
+	return media.match([&](const MTPDmessageMediaWidget &data) -> Result {
+		return std::make_unique<Tgw::WidgetMedia>(
+			item,
+			Tgw::ParseWidgetFields(data));
+	}, [&](const MTPDmessageMediaContact &media) -> Result {
 		return std::make_unique<Data::MediaContact>(
 			item,
 			media.vuser_id().v,
@@ -399,30 +334,53 @@ std::unique_ptr<Data::Media> HistoryItem::CreateMedia(
 			qs(media.vphone_number()),
 			Data::SharedContact::ParseVcard(qs(media.vvcard())));
 	}, [&](const MTPDmessageMediaGeo &media) -> Result {
-		const auto point = Data::LocationPoint::FromMTP(media.vgeo());
-		if (!point) {
+		return media.vgeo().match([&](const MTPDgeoPoint &point) -> Result {
+			const auto location = Data::LocationPoint::FromCoordinates(
+				point.vlat().v,
+				point.vlong().v,
+				point.vaccess_hash().v);
+			if (!location) {
+				return nullptr;
+			}
+			return std::make_unique<Data::MediaLocation>(
+				item,
+				*location);
+		}, [](const MTPDgeoPointEmpty &) -> Result {
 			return nullptr;
-		}
-		return std::make_unique<Data::MediaLocation>(item, *point);
+		});
 	}, [&](const MTPDmessageMediaGeoLive &media) -> Result {
-		const auto point = Data::LocationPoint::FromMTP(media.vgeo());
-		if (!point) {
+		return media.vgeo().match([&](const MTPDgeoPoint &point) -> Result {
+			const auto location = Data::LocationPoint::FromCoordinates(
+				point.vlat().v,
+				point.vlong().v,
+				point.vaccess_hash().v);
+			if (!location) {
+				return nullptr;
+			}
+			return std::make_unique<Data::MediaLocation>(
+				item,
+				*location,
+				media.vperiod().v);
+		}, [](const MTPDgeoPointEmpty &) -> Result {
 			return nullptr;
-		}
-		return std::make_unique<Data::MediaLocation>(
-			item,
-			*point,
-			media.vperiod().v);
+		});
 	}, [&](const MTPDmessageMediaVenue &media) -> Result {
-		const auto point = Data::LocationPoint::FromMTP(media.vgeo());
-		if (!point) {
+		return media.vgeo().match([&](const MTPDgeoPoint &point) -> Result {
+			const auto location = Data::LocationPoint::FromCoordinates(
+				point.vlat().v,
+				point.vlong().v,
+				point.vaccess_hash().v);
+			if (!location) {
+				return nullptr;
+			}
+			return std::make_unique<Data::MediaLocation>(
+				item,
+				*location,
+				qs(media.vtitle()),
+				qs(media.vaddress()));
+		}, [](const MTPDgeoPointEmpty &data) -> Result {
 			return nullptr;
-		}
-		return std::make_unique<Data::MediaLocation>(
-			item,
-			*point,
-			qs(media.vtitle()),
-			qs(media.vaddress()));
+		});
 	}, [&](const MTPDmessageMediaPhoto &media) -> Result {
 		const auto photo = media.vphoto();
 		if (!photo) {
@@ -560,10 +518,6 @@ std::unique_ptr<Data::Media> HistoryItem::CreateMedia(
 	}, [](const MTPDmessageMediaVideoStream &) -> Result {
 		// Live stories.
 		return nullptr;
-	}, [&](const MTPDmessageMediaWidget &media) -> Result {
-		return std::make_unique<Tgw::WidgetMedia>(
-			item,
-			Tgw::ParseWidgetFields(media));
 	}, [](const MTPDmessageMediaEmpty &) -> Result {
 		return nullptr;
 	}, [](const MTPDmessageMediaUnsupported &) -> Result {
@@ -600,9 +554,7 @@ HistoryItem::HistoryItem(
 		_flags |= MessageFlag::Legacy;
 		createComponents(data);
 		if (const auto richMessage = data.vrich_message()) {
-			const auto richPage = ParsedRichPage(
-				&history->session(),
-				richMessage);
+			const auto richPage = Iv::ParseRichPage(&history->session(), *richMessage);
 			setRichPage(richPage);
 			setText(Iv::FlattenRichPageSummary(richPage));
 		} else {
@@ -613,13 +565,32 @@ HistoryItem::HistoryItem(
 		setServiceText({
 			tr::lng_message_empty(tr::now, tr::marked)
 		});
-	} else if ((checked == MediaCheckResult::HasExpiredMediaTimeToLive)
-			|| (checked == MediaCheckResult::Good
-				&& media
-				&& ShowTtlMediaAsExpired(this, *media))) {
-		createServiceFromMtp(data);
-		setReactions(data.vreactions());
-		applyTTL(data);
+	} else if (checked == MediaCheckResult::HasExpiredMediaTimeToLive) {
+		if (const auto saved = AyuMessages::savedTtlMedia(history, id)) {
+			createComponents(data);
+			setMedia(*saved);
+			AyuMessages::restoreTtlBytes(this);
+			setText(TextWithEntities{
+				qs(data.vmessage()),
+				Api::EntitiesFromMTP(
+					&history->session(),
+					data.ventities().value_or_empty())
+			});
+			setReactions(data.vreactions());
+			applyTTL(data);
+			_deleted = true;
+			_deletedAnimated = true;
+			_freshExpired = true;
+		} else {
+			createServiceFromMtp(data);
+			setReactions(data.vreactions());
+			applyTTL(data);
+			if (AyuSettings::getInstance().saveDeletedMessages()) {
+				_deleted = true;
+				_deletedAnimated = true;
+				setAyuHint(AyuSettings::getInstance().deletedMark());
+			}
+		}
 	} else if (checked == MediaCheckResult::HasStoryMention) {
 		setMedia(*data.vmedia());
 		createServiceFromMtp(data);
@@ -627,7 +598,7 @@ HistoryItem::HistoryItem(
 		applyTTL(data);
 	} else {
 		createComponents(data);
-		if (const auto media = data.vmedia()) {
+		if (media) {
 			setMedia(*media);
 		}
 		if (const auto media = _media.get()) {
@@ -642,9 +613,7 @@ HistoryItem::HistoryItem(
 			}
 		}
 		if (const auto richMessage = data.vrich_message()) {
-			const auto richPage = ParsedRichPage(
-				&history->session(),
-				richMessage);
+			const auto richPage = Iv::ParseRichPage(&history->session(), *richMessage);
 			setRichPage(richPage);
 			setText(Iv::FlattenRichPageSummary(richPage));
 		} else {
@@ -697,7 +666,6 @@ HistoryItem::HistoryItem(
 	.from = data.vfrom_id() ? peerFromMTP(*data.vfrom_id()) : PeerId(0),
 	.date = data.vdate().v,
 }) {
-	_isServiceMessage = true;
 	data.vaction().match([&](const MTPDmessageActionPhoneCall &data) {
 		createComponents(CreateConfig());
 		_media = std::make_unique<Data::MediaCall>(
@@ -728,7 +696,6 @@ HistoryItem::HistoryItem(
 	PreparedServiceText{ tr::lng_message_empty(
 		tr::now,
 		tr::marked) }) {
-	_isServiceMessage = false;
 }
 
 HistoryItem::HistoryItem(
@@ -737,7 +704,6 @@ HistoryItem::HistoryItem(
 	PreparedServiceText &&message,
 	PhotoData *photo)
 : HistoryItem(history, fields) {
-	_isServiceMessage = true;
 	setServiceText(std::move(message));
 	if (photo) {
 		_media = std::make_unique<Data::MediaPhoto>(
@@ -757,10 +723,7 @@ HistoryItem::HistoryItem(
 	auto config = CreateConfig();
 
 	const auto originalMedia = original->media();
-	// drop_author never applies to widgets: the server keeps their header.
-	const auto ignoreForwardFrom = fields.ignoreForwardFrom
-		&& !dynamic_cast<const Tgw::WidgetMedia*>(originalMedia);
-	const auto dropForwardInfo = ignoreForwardFrom
+	const auto dropForwardInfo = fields.ignoreForwardFrom
 		|| original->computeDropForwardedInfo();
 	const auto topicRootId = fields.replyTo.topicRootId;
 	config.reply.messageId = config.reply.topMessageId = topicRootId;
@@ -1252,6 +1215,13 @@ void HistoryItem::updateServiceDependent(bool force) {
 	}
 }
 
+MsgId HistoryItem::dependencyMsgId() const {
+	if (auto dependent = GetServiceDependentData()) {
+		return dependent->msgId;
+	}
+	return replyToId();
+}
+
 void HistoryItem::checkBuyButton() {
 	if (const auto invoice = _media ? _media->invoice() : nullptr) {
 		if (invoice->receiptMsgId) {
@@ -1427,7 +1397,6 @@ void HistoryItem::setReplyMarkup(
 			this,
 			Data::MessageUpdate::Flag::ReplyMarkup);
 	};
-	_flags &= ~MessageFlag::HasSwitchInlineButton;
 	if (markup.isNull()) {
 		if (_flags & MessageFlag::HasReplyMarkup) {
 			_flags &= ~MessageFlag::HasReplyMarkup;
@@ -1461,11 +1430,7 @@ void HistoryItem::setReplyMarkup(
 		if (!Has<HistoryMessageReplyMarkup>()) {
 			AddComponents(HistoryMessageReplyMarkup::Bit());
 		}
-		const auto component = Get<HistoryMessageReplyMarkup>();
-		component->updateData(std::move(markup));
-		if (component->data.flags & ReplyMarkupFlag::HasSwitchInlineButton) {
-			_flags |= MessageFlag::HasSwitchInlineButton;
-		}
+		Get<HistoryMessageReplyMarkup>()->updateData(std::move(markup));
 		requestUpdate();
 	}
 }
@@ -1531,6 +1496,15 @@ bool HistoryItem::areCommentsUnread() const {
 			peerFromChannel(views->commentsMegagroupId))
 		: _history.get();
 	return !group || (views->commentsMaxId > group->inboxReadTillId());
+}
+
+FullMsgId HistoryItem::commentsItemId() const {
+	if (const auto views = Get<HistoryMessageViews>()) {
+		return FullMsgId(
+			PeerId(views->commentsMegagroupId),
+			views->commentsRootId);
+	}
+	return FullMsgId();
 }
 
 void HistoryItem::setCommentsItemId(FullMsgId id) {
@@ -1915,6 +1889,15 @@ bool HistoryItem::isIncomingUnreadMedia() const {
 	return !out() && isUnreadMedia();
 }
 
+bool HistoryItem::keepsUnburnt() const {
+	const auto media = _media.get();
+	return AyuSettings::getInstance().saveDeletedMessages()
+		&& !out()
+		&& isRegular()
+		&& media
+		&& (media->ttlSeconds() > 0);
+}
+
 bool HistoryItem::isTtlCoveredMedia() const {
 	const auto media = _media.get();
 	if (!media || !media->ttlSeconds()) {
@@ -1964,6 +1947,10 @@ void HistoryItem::markMediaAndMentionRead() {
 			}
 		}
 	}
+
+	if (isBurnt()) {
+		_history->owner().notifyItemDataChange(this);
+	}
 }
 
 void HistoryItem::markReactionsRead() {
@@ -2001,7 +1988,7 @@ bool HistoryItem::markContentsRead(bool fromThisClient) {
 		markReactionsRead();
 		result = true;
 	}
-	if (isUnreadMention() || isIncomingUnreadMedia()) {
+	if (isUnreadMention() || isIncomingUnreadMedia() || (unsupportedTTL() && hasUnreadMediaFlag())) {
 		markMediaAndMentionRead();
 		result = true;
 	}
@@ -2302,7 +2289,6 @@ bool HistoryItem::hideLinks() const {
 bool HistoryItem::hideInlineKeyboard() const {
 	using Flag = ReplyMarkupFlag;
 	const auto markup = inlineReplyMarkup();
-	// Only the client sets these flags, for its own Accept / Decline rows.
 	const auto clientControls = Flag::SuggestionAccept
 		| Flag::SuggestionDecline;
 	if (!markup || (markup->data.flags & clientControls) || !hideLinks()) {
@@ -2340,6 +2326,10 @@ TimeId HistoryItem::scheduleRepeatPeriod() const {
 
 bool HistoryItem::isSponsored() const {
 	return _flags & MessageFlag::Sponsored;
+}
+
+bool HistoryItem::isAyuNoForwards() const {
+	return _flags & MessageFlag::AyuNoForwards;
 }
 
 bool HistoryItem::canLookupMessageAuthor() const {
@@ -2398,24 +2388,22 @@ void HistoryItem::destroy() {
 	_history->destroyMessage(this);
 }
 
-MsgId HistoryItem::notificationTopicRootId() const {
-	const auto rootId = topicRootId();
-	// A bot has no General topic, enforcing one would list it empty.
-	const auto botGeneral = (rootId == Data::ForumTopic::kGeneralId)
-		&& _history->peer->isBot();
-	return (_history->asForum() && !botGeneral) ? rootId : MsgId();
-}
-
 not_null<Data::Thread*> HistoryItem::notificationThread() const {
-	if (const auto rootId = notificationTopicRootId()) {
-		return _history->asForum()->enforceTopicFor(rootId);
+	if (const auto rootId = topicRootId()) {
+		if (const auto forum = _history->asForum()) {
+			if (!_history->peer->isBot()) {
+				return forum->enforceTopicFor(rootId);
+			}
+		}
 	}
 	return _history;
 }
 
 Data::Thread *HistoryItem::maybeNotificationThread() const {
-	if (const auto rootId = notificationTopicRootId()) {
-		return _history->asForum()->topicFor(rootId);
+	if (const auto rootId = topicRootId()) {
+		if (const auto forum = _history->asForum()) {
+			return forum->topicFor(rootId);
+		}
 	}
 	return _history;
 }
@@ -2427,6 +2415,13 @@ Data::ForumTopic *HistoryItem::topic() const {
 		}
 	}
 	return nullptr;
+}
+
+void HistoryItem::refreshMainView() {
+	if (const auto view = mainView()) {
+		_history->owner().notifyHistoryChangeDelayed(_history);
+		view->refreshInBlock();
+	}
 }
 
 void HistoryItem::removeMainView(Data::ViewRemovalReason reason) {
@@ -2441,9 +2436,6 @@ void HistoryItem::clearMainView() {
 }
 
 void HistoryItem::applyEdition(HistoryMessageEdition &&edition) {
-	if (_isServiceMessage) {
-		return;
-	}
 	history()->session().ephemeralMessages().revertAnchored(this);
 
 	int keyboardTop = -1;
@@ -2516,9 +2508,6 @@ void HistoryItem::applyEdition(HistoryMessageEdition &&edition) {
 			refreshMedia(edition.mtpMedia);
 			if (_flags & MessageFlag::Legacy) {
 				_flags &= ~MessageFlag::Legacy;
-			}
-			if (_media && _media->location()) {
-				RemoveComponents(HistoryServiceData::Bit());
 			}
 		}
 	}
@@ -2645,9 +2634,6 @@ void HistoryItem::setStoryFields(not_null<Data::Story*> story) {
 }
 
 void HistoryItem::applyEdition(const MTPDmessageService &message) {
-	if (message.vaction().type() == mtpc_messageActionPhoneCall) {
-		return;
-	}
 	const auto wasNfr = Get<HistoryServiceNoForwardsRequest>();
 	const auto wasActionTaken = wasNfr && wasNfr->actionTaken;
 	const auto wasSublist = savedSublist();
@@ -2680,7 +2666,6 @@ void HistoryItem::applyEdition(const MTPDmessageService &message) {
 		finishEditionToEmpty();
 		_flags &= ~MessageFlag::DisplayFromChecked;
 	} else if (message.vaction().type() == mtpc_messageActionConferenceCall) {
-		_isServiceMessage = true;
 		removeFromSharedMediaIndex();
 		const auto owner = &history()->owner();
 		const auto &data = message.vaction().c_messageActionConferenceCall();
@@ -2847,9 +2832,6 @@ void HistoryItem::applyStreamedDraftFinish(const MTPDmessage &data) {
 }
 
 void HistoryItem::applySentMessage(const MTPDmessage &data) {
-	if (_isServiceMessage) {
-		return;
-	}
 	history()->session().ephemeralMessages().revertAnchored(this);
 
 	if (data.is_invert_media()) {
@@ -2858,9 +2840,9 @@ void HistoryItem::applySentMessage(const MTPDmessage &data) {
 		_flags &= ~MessageFlag::InvertMedia;
 	}
 	if (data.is_noforwards()) {
-		_flags |= MessageFlag::NoForwards;
+		_flags |= MessageFlag::AyuNoForwards;
 	} else {
-		_flags &= ~MessageFlag::NoForwards;
+		_flags &= ~MessageFlag::AyuNoForwards;
 	}
 
 	const auto wasTypes = sharedMediaTypes();
@@ -2944,9 +2926,6 @@ void HistoryItem::applySentMessage(const MTPDmessage &data) {
 }
 
 void HistoryItem::updateSentContent(const MTPDmessage &data) {
-	if (_isServiceMessage) {
-		return;
-	}
 	updateSentContent({
 		qs(data.vmessage()),
 		Api::EntitiesFromMTP(
@@ -2959,9 +2938,6 @@ void HistoryItem::applySentMessage(
 		const QString &text,
 		const MTPDupdateShortSentMessage &data,
 		bool wasAlready) {
-	if (_isServiceMessage) {
-		return;
-	}
 	const auto existingRichPage = Get<HistoryMessageRichPageSource>();
 	updateSentContent({
 		text,
@@ -2991,9 +2967,6 @@ void HistoryItem::updateSentContent(
 		const TextWithEntities &textWithEntities,
 		const MTPMessageMedia *media,
 		const MTPRichMessage *richMessage) {
-	if (_isServiceMessage) {
-		return;
-	}
 	updateSentContent(
 		textWithEntities,
 		media,
@@ -3005,7 +2978,7 @@ void HistoryItem::updateSentContent(
 		const MTPMessageMedia *media,
 		std::shared_ptr<const Iv::RichPage> richPage,
 		std::shared_ptr<const Iv::RichPage> preservedFullPage) {
-	if (_isServiceMessage || isEditingMedia()) {
+	if (isEditingMedia()) {
 		return;
 	}
 	const auto mediaCheck = media
@@ -3119,7 +3092,17 @@ void HistoryItem::clearMediaAsExpired() {
 	}
 	unarmMediaDestroy();
 	auto &owner = _history->owner();
-	const auto wasServiceMessage = _isServiceMessage;
+
+	const auto &settings = AyuSettings::getInstance();
+	if (settings.saveDeletedMessages()) {
+		if (!_deleted) {
+			RemoveComponents(HistoryServiceSelfDestruct::Bit());
+			_freshExpired = true;
+			setDeleted();
+		}
+		return;
+	}
+
 	if (const auto document = media->document()) {
 		document->cancel();
 		if (const auto active = document->activeMediaView()) {
@@ -3129,7 +3112,6 @@ void HistoryItem::clearMediaAsExpired() {
 		owner.cache().remove(document->goodThumbnailCacheKey());
 
 		applyEditionToHistoryCleared();
-		_isServiceMessage = wasServiceMessage;
 		auto text = (document->isVideoFile()
 			? tr::lng_ttl_video_expired
 			: document->isVoiceMessage()
@@ -3141,7 +3123,6 @@ void HistoryItem::clearMediaAsExpired() {
 		_flags |= MessageFlag::ReactionsAllowed;
 	} else if (const auto photo = media->photo()) {
 		applyEditionToHistoryCleared();
-		_isServiceMessage = wasServiceMessage;
 		photo->clearLocalCache();
 		updateServiceText({
 			tr::lng_ttl_photo_expired(tr::now, tr::marked)
@@ -3419,6 +3400,10 @@ void HistoryItem::setRealId(MsgId newId) {
 }
 
 bool HistoryItem::canPin() const {
+	if (_deleted) {
+		return false;
+	}
+
 	if (!isRegular() || isService()) {
 		return false;
 	} else if (const auto m = media(); m && m->call()) {
@@ -3442,7 +3427,7 @@ bool HistoryItem::allowsReschedule() const {
 
 bool HistoryItem::allowsForward() const {
 	return !isService()
-		&& (isRegular() || isEphemeral())
+		&& (isRegular() || isEphemeral() || isFreshSecret() || isFreshRestored())
 		&& !forbidsForward()
 		&& history()->peer->allowsForwarding()
 		&& (!_media || _media->allowsForward());
@@ -3456,6 +3441,10 @@ bool HistoryItem::isTooOldForEdit(TimeId now) const {
 }
 
 bool HistoryItem::allowsEdit(TimeId now) const {
+	if (_deleted) {
+		return false;
+	}
+
 	const auto richPageSource = Get<HistoryMessageRichPageSource>();
 	const auto richPage = BestRichPage(richPageSource);
 	return !isService()
@@ -3472,11 +3461,14 @@ bool HistoryItem::allowsEdit(TimeId now) const {
 bool HistoryItem::allowsEditMedia() const {
 	return !awaitingVideoProcessing()
 		&& !richPage()
-		&& (!_media || _media->allowsEditMedia() || _media->webpage())
-		&& !isWelcomeTemplate();
+		&& (!_media || _media->allowsEditMedia() || _media->webpage());
 }
 
 bool HistoryItem::canBeEdited() const {
+	if (_deleted) {
+		return false;
+	}
+
 	if ((!isRegular()
 			&& !isScheduled()
 			&& !isBusinessShortcut()
@@ -3515,17 +3507,15 @@ bool HistoryItem::canStopPoll() const {
 }
 
 bool HistoryItem::forbidsForward() const {
-	return (_flags & MessageFlag::NoForwards);
+	return false;
 }
 
 bool HistoryItem::forbidsSaving() const {
 	if (forbidsForward()) {
 		return true;
-	} else if (_media && _media->ttlSeconds()) {
-		return true;
-	} else if (const auto invoice = _media ? _media->invoice() : nullptr) {
+	}/* else if (const auto invoice = _media ? _media->invoice() : nullptr) {
 		return HasExtendedMedia(*invoice);
-	}
+	}*/
 	return false;
 }
 
@@ -3552,6 +3542,11 @@ bool HistoryItem::canDelete() const {
 		&& !isWelcomeTemplate()) {
 		return false;
 	}
+
+	if (isDeleted()) {
+		return true;
+	}
+
 	if (isWelcomeTemplate()) {
 		return CanEditPeerInfo(_history->peer);
 	}
@@ -3613,12 +3608,19 @@ bool HistoryItem::canDeleteForEveryone(TimeId now) const {
 }
 
 bool HistoryItem::canBeSelected() const {
-	return (isRegular() || isEphemeral())
+	return (isRegular()
+			|| isEphemeral()
+			|| isFreshSecret()
+			|| isFreshRestored())
 		&& !isService()
 		&& !IsAnchoredEphemeral(this);
 }
 
 bool HistoryItem::suggestReport() const {
+	if (_deleted) {
+		return false;
+	}
+
 	if (out() || isService() || !isRegular() || IsAnchoredEphemeral(this)) {
 		return false;
 	} else if (_history->peer->isChannel()) {
@@ -3630,6 +3632,10 @@ bool HistoryItem::suggestReport() const {
 }
 
 bool HistoryItem::suggestBanReport() const {
+	if (_deleted) {
+		return false;
+	}
+
 	const auto channel = _history->peer->asChannel();
 	if (!channel || !channel->canRestrictParticipant(from())) {
 		return false;
@@ -3638,6 +3644,10 @@ bool HistoryItem::suggestBanReport() const {
 }
 
 bool HistoryItem::suggestDeleteAllReport() const {
+	if (_deleted) {
+		return false;
+	}
+
 	auto channel = _history->peer->asChannel();
 	if (!channel || !channel->canDeleteMessages()) {
 		return false;
@@ -3714,6 +3724,28 @@ Data::SendError HistoryItem::errorTextForForwardIgnoreRights(
 
 const HistoryMessageTranslation *HistoryItem::translation() const {
 	return Get<HistoryMessageTranslation>();
+}
+
+const TextWithEntities *HistoryItem::pluginDisplay() const {
+	const auto display = Get<HistoryMessagePluginDisplay>();
+	return (display && !isService()) ? &display->text : nullptr;
+}
+
+void HistoryItem::setPluginDisplay(std::optional<TextWithEntities> text) {
+	if (!text) {
+		if (!Has<HistoryMessagePluginDisplay>()) {
+			return;
+		}
+		RemoveComponents(HistoryMessagePluginDisplay::Bit());
+	} else {
+		if (!Has<HistoryMessagePluginDisplay>()) {
+			AddComponents(HistoryMessagePluginDisplay::Bit());
+		}
+		Get<HistoryMessagePluginDisplay>()->text = std::move(*text);
+	}
+	_history->owner().requestItemTextRefresh(this);
+	_history->owner().updateDependentMessages(this);
+	invalidateChatListEntry();
 }
 
 bool HistoryItem::translationShowRequiresCheck(LanguageId to) const {
@@ -3819,6 +3851,10 @@ void HistoryItem::translationDone(
 }
 
 bool HistoryItem::canReact() const {
+	if (_deleted) {
+		return false;
+	}
+
 	if (!isRegular()) {
 		return false;
 	} else if (isService()) {
@@ -3840,6 +3876,9 @@ void HistoryItem::addPaidReaction(
 	Expects(count >= 0);
 	Expects(_history->peer->isBroadcast() || isDiscussionPost());
 
+	if (_deleted) {
+		return;
+	}
 	if (!_reactions) {
 		_reactions = std::make_unique<Data::MessageReactions>(this);
 	}
@@ -3876,6 +3915,9 @@ void HistoryItem::toggleReaction(
 		HistoryReactionSource source) {
 	Expects(!reaction.paid());
 
+	if (_deleted) {
+		return;
+	}
 	const auto addToRecent = (source == HistoryReactionSource::Selector);
 	if (_reactions
 		&& ranges::contains(_reactions->chosen(), reaction)) {
@@ -3927,11 +3969,11 @@ void HistoryItem::updateReactionsUnknown() {
 
 const std::vector<Data::MessageReaction> &HistoryItem::reactions() const {
 	static const auto kEmpty = std::vector<Data::MessageReaction>();
-	return _reactions ? _reactions->list() : kEmpty;
+	return _reactions && !AyuFeatures::MessageShot::ignoreRender(AyuFeatures::MessageShot::RenderPart::Reactions) ? _reactions->list() : kEmpty;
 }
 
 std::vector<Data::MessageReaction> HistoryItem::reactionsWithLocal() const {
-	if (!_reactions) {
+	if (!_reactions || AyuFeatures::MessageShot::ignoreRender(AyuFeatures::MessageShot::RenderPart::Reactions)) {
 		return {};
 	}
 	auto result = _reactions->list();
@@ -4151,27 +4193,6 @@ bool HistoryItem::showForwardsFromSender(
 			|| forwarded->imported);
 }
 
-bool HistoryItem::displayForwardedFrom() const {
-	if (const auto forwarded = Get<HistoryMessageForwarded>()) {
-		if (forwarded->story) {
-			return true;
-		} else if (showForwardsFromSender(forwarded)) {
-			return forwarded->savedFromHiddenSenderInfo
-				|| (forwarded->savedFromSender
-					&& (forwarded->savedFromSender
-						!= forwarded->originalSender));
-		}
-		if (const auto sender = discussionPostOriginalSender()) {
-			if (sender == forwarded->originalSender) {
-				return false;
-			}
-		}
-		const auto media = this->media();
-		return !media || !media->dropForwardedInfo();
-	}
-	return false;
-}
-
 not_null<PeerData*> HistoryItem::fromOriginal() const {
 	if (const auto forwarded = Get<HistoryMessageForwarded>()) {
 		if (forwarded->originalSender) {
@@ -4192,6 +4213,16 @@ QString HistoryItem::originalPostAuthor() const {
 		}
 	}
 	return QString();
+}
+
+void HistoryItem::freshSetFromRank(const QString &rank) {
+	if (rank.isEmpty()) {
+		return;
+	}
+	if (!Has<HistoryMessageFromRank>()) {
+		AddComponents(HistoryMessageFromRank::Bit());
+	}
+	Get<HistoryMessageFromRank>()->rank = rank;
 }
 
 QString HistoryItem::fromRank() const {
@@ -4217,6 +4248,8 @@ const TextWithEntities &HistoryItem::translatedText() const {
 	if (isService()) {
 		static const auto kEmpty = TextWithEntities();
 		return kEmpty;
+	} else if (const auto display = pluginDisplay()) {
+		return *display;
 	} else if (const auto translation = this->translation()
 		; translation
 		&& translation->used
@@ -4337,6 +4370,116 @@ void HistoryItem::setPostAuthor(const QString &postAuthor) {
 	msgsigned->isAnonymousRank = !isDiscussionPost()
 		&& this->author()->isMegagroup();
 	history()->owner().requestItemResize(this);
+}
+
+bool HistoryItem::hideEditedBadge() const {
+	if (!(_flags & MessageFlag::HideEdited)) {
+		return false;
+	} else if (_freshEditedBadge < 0) {
+		_freshEditedBadge = (Has<HistoryMessageEdited>()
+			&& AyuMessages::isBotMessage(this)
+			&& AyuMessages::hasRevisions(this)) ? 1 : 0;
+	}
+	return !_freshEditedBadge;
+}
+
+void HistoryItem::freshShowEditedBadge() {
+	_freshEditedBadge = 1;
+}
+
+void HistoryItem::setDeleted() {
+	_deleted = true;
+	_deletedAnimated = true;
+	if (!_freshDeletedAt) {
+		_freshDeletedAt = base::unixtime::now();
+	}
+	history()->session().changes().messageUpdated(
+		this,
+		Data::MessageUpdate::Flag::Deleted);
+
+	// cleanup reactions as they tend to bug with deleted messages
+	if (hasUnreadReaction()) {
+		history()->unreadReactions().erase(id);
+		if (const auto topic = this->topic()) {
+			topic->unreadReactions().erase(id);
+		} else if (const auto sublist = this->savedSublist()) {
+			sublist->unreadReactions().erase(id);
+		}
+	}
+
+	if (isService()) {
+		const auto &settings = AyuSettings::getInstance();
+		setAyuHint(settings.deletedMark());
+	} else {
+		history()->owner().requestItemViewRefresh(this);
+		history()->owner().requestItemResize(this);
+	}
+}
+
+bool HistoryItem::isDeleted() const {
+	return _deleted;
+}
+
+bool HistoryItem::isBurnt() const {
+	return _freshExpired
+		|| (((media() && media()->ttlSeconds()) || unsupportedTTL()) && !hasUnreadMediaFlag());
+}
+
+bool HistoryItem::wasDeletedAnimated() const {
+	return _deletedAnimated;
+}
+
+void HistoryItem::markDeletedAnimated() {
+	_deletedAnimated = false;
+}
+
+void HistoryItem::setAyuHint(const QString &hint) {
+	try {
+		auto msgsigned = Get<HistoryMessageSigned>();
+		if (hint.isEmpty()) {
+			if (!msgsigned) {
+				return;
+			}
+			RemoveComponents(HistoryMessageSigned::Bit());
+			history()->owner().requestItemViewRefresh(this);
+			history()->owner().requestItemResize(this);
+			return;
+		}
+
+		if (!isService()) {
+			if (!(_flags & MessageFlag::HasPostAuthor)) {
+				_flags |= MessageFlag::HasPostAuthor;
+			}
+
+			if (!msgsigned) {
+				AddComponents(HistoryMessageSigned::Bit());
+				msgsigned = Get<HistoryMessageSigned>();
+			} else if (msgsigned->author == hint) {
+				return;
+			}
+			msgsigned->author = hint;
+			msgsigned->isAnonymousRank = !isDiscussionPost()
+				&& this->author()->isMegagroup();
+		} else if (/* isService() && */!_text.empty()) {
+			const auto data = Get<HistoryServiceData>();
+			const auto postfix = QString(" (%1)").arg(hint);
+			if (!_text.text.endsWith(postfix)) { // fix stacking for TTL messages
+				auto prepared = PreparedServiceText{
+					.text = _text.append(postfix),
+					.links = data->textLinks
+				};
+				setServiceText(std::move(prepared));
+			}
+		} else {
+			return;
+		}
+
+		// update bottom info
+		history()->owner().requestItemViewRefresh(this);
+		history()->owner().requestItemResize(this);
+	} catch (...) {
+		DEBUG_LOG(("freshGram: crash in setting hint"));
+	}
 }
 
 void HistoryItem::setReplies(HistoryMessageRepliesData &&data, bool notify) {
@@ -4523,7 +4666,7 @@ void HistoryItem::applyTTL(TimeId destroyAt) {
 		const auto session = &_history->session();
 		crl::on_main(session, [session, id = fullId()]{
 			if (const auto item = session->data().message(id)) {
-				session->data().destroyMessageWithCacheCleanup(item);
+				processMessageDelete(item);
 			}
 		});
 	} else {
@@ -4667,7 +4810,22 @@ bool HistoryItem::unread(not_null<Data::Thread*> thread) const {
 		return true;
 	}
 
+	if (out() && isFreshSecret()) {
+		return !_freshSecretRead;
+	}
 	return out() || (_flags & MessageFlag::ClientSideUnread);
+}
+
+bool HistoryItem::isFreshSecret() const {
+	return FreshSecret::IsSecretPeer(_history->peer);
+}
+
+void HistoryItem::setFreshSecretRead() {
+	if (_freshSecretRead) {
+		return;
+	}
+	_freshSecretRead = true;
+	_history->owner().requestItemRepaint(this);
 }
 
 MsgId HistoryItem::replyToId() const {
@@ -4743,7 +4901,6 @@ FullReplyTo HistoryItem::replyTo() const {
 			result.messageId = { replyToPeer, id };
 			result.quote = fields.quote;
 			result.quoteOffset = fields.quoteOffset;
-			result.richQuote = fields.richQuote;
 		}
 		if (const auto id = fields.storyId) {
 			result.storyId = { replyToPeer, id };
@@ -4760,7 +4917,6 @@ void HistoryItem::detectTextLinks(
 			|| type == EntityType::CustomUrl
 			|| type == EntityType::Phone
 			|| type == EntityType::BankCard
-			|| type == EntityType::TonAddress
 			|| type == EntityType::Email) {
 			_flags |= MessageFlag::HasTextLinks;
 			break;
@@ -4769,10 +4925,18 @@ void HistoryItem::detectTextLinks(
 }
 
 void HistoryItem::setText(TextWithEntities textWithEntities) {
-	detectTextLinks(textWithEntities);
-	setTextValue((_media && _media->consumeMessageText(textWithEntities))
+	auto text = textWithEntities;
+	const auto &settings = AyuSettings::getInstance();
+	if (settings.filterZalgo()) {
+		text.text = filterZalgo(text.text);
+	}
+
+	applyLocalPremiumEmoji(text);
+
+	detectTextLinks(text);
+	setTextValue((_media && _media->consumeMessageText(text))
 		? TextWithEntities()
-		: std::move(textWithEntities));
+		: std::move(text));
 }
 
 std::shared_ptr<const Iv::RichPage> HistoryItem::richPage() const {
@@ -4879,6 +5043,7 @@ void HistoryItem::setTextValue(TextWithEntities text, bool force) {
 	const auto had = !_text.empty();
 	_text = std::move(text);
 	RemoveComponents(HistoryMessageTranslation::Bit());
+	RemoveComponents(HistoryMessagePluginDisplay::Bit());
 	if (had || force) {
 		history()->owner().requestItemTextRefresh(this);
 	}
@@ -4946,6 +5111,10 @@ bool HistoryItem::hasPossibleRestrictions() const {
 }
 
 bool HistoryItem::isEmpty() const {
+	if (isMessageHidden(const_cast<HistoryItem*>(this))) {
+		return true;
+	}
+
 	return _text.empty()
 		&& !_media
 		&& !Has<HistoryMessageRichPageSource>()
@@ -5013,19 +5182,13 @@ TextWithEntities HistoryItem::notificationText(
 	auto result = [&] {
 		if (_media && !isService()) {
 			return _media->notificationText();
-		}
-		const auto request = Get<HistoryServiceTonConnectRequest>();
-		if (request && !request->notificationText.empty()) {
-			return request->notificationText;
 		} else if (!emptyText()) {
-			return _text;
+			const auto display = pluginDisplay();
+			return display ? *display : _text;
 		}
 		return TextWithEntities();
 	}();
-	// A transfer's amount and comment are never a login code.
-	if (options.spoilerLoginCode
-		&& !out()
-		&& !Has<HistoryServiceGramTransfer>()) {
+	if (options.spoilerLoginCode && !out()) {
 		const auto peer = history()->peer;
 		if (peer->isNotificationsUser()) {
 			result = SpoilerLoginCode(std::move(result), kMinLoginCode);
@@ -5041,6 +5204,10 @@ TextWithEntities HistoryItem::notificationText(
 }
 
 ItemPreview HistoryItem::toPreview(ToPreviewOptions options) const {
+	if (FiltersController::filtered(const_cast<HistoryItem*>(this))) {
+		return {};
+	}
+
 	if (isService()) {
 		const_cast<HistoryItem*>(this)->resolveDependent();
 
@@ -5066,7 +5233,9 @@ ItemPreview HistoryItem::toPreview(ToPreviewOptions options) const {
 				// wrap_rtl "adds" a newline in case text starts with quote.
 				// So we remove those by DialogsPreviewText call.
 				.text = st::wrap_rtl(Dialogs::Ui::DialogsPreviewText(
-					options.translated ? translatedText() : _text))
+					(options.translated || pluginDisplay())
+						? translatedText()
+						: _text))
 			};
 		}
 		return {};
@@ -5162,8 +5331,7 @@ void HistoryItem::createComponents(CreateConfig &&config) {
 	if (config.reply.messageId
 		|| config.reply.externalSenderId
 		|| !config.reply.externalSenderName.isEmpty()
-		|| config.reply.storyId
-		|| config.reply.richQuote) {
+		|| config.reply.storyId) {
 		mask |= HistoryMessageReply::Bit();
 	}
 	if (config.viaBotId) {
@@ -5533,11 +5701,7 @@ void HistoryItem::createComponentsHelper(HistoryItemCommonFields &&fields) {
 				|| (to && to->Has<HistoryServiceTopicInfo>())
 				|| (forum && forum->creating(config.reply.topMessageId)));
 		config.reply.topicPost = topicPost ? 1 : 0;
-		config.reply.richQuote = replyTo.messageId
-			? replyTo.richQuote
-			: nullptr;
-		config.reply.manualQuote = (config.reply.richQuote
-			|| !replyTo.quote.empty()) ? 1 : 0;
+		config.reply.manualQuote = replyTo.quote.empty() ? 0 : 1;
 		config.reply.quoteOffset = replyTo.quoteOffset;
 		config.reply.quote = std::move(replyTo.quote);
 	}
@@ -5564,6 +5728,10 @@ void HistoryItem::setReactions(const MTPMessageReactions *reactions) {
 }
 
 void HistoryItem::updateReactions(const MTPMessageReactions *reactions) {
+	if (_deleted) {
+		// Reactions of a deleted message are frozen.
+		return;
+	}
 	const auto wasRecentUsers = LookupRecentUnreadReactedUsers(this);
 	const auto hadUnread = hasUnreadReaction();
 	const auto changed = changeReactions(reactions);
@@ -5693,7 +5861,11 @@ void HistoryItem::refreshMedia(const MTPMessageMedia *media) {
 	}
 	_media = nullptr;
 	if (media) {
+		auto saved = std::move(_freshSavedMedia);
 		setMedia(*media);
+		if (_freshSavedMedia.empty()) {
+			_freshSavedMedia = std::move(saved);
+		}
 	}
 	if (was || _media) {
 		if (const auto views = Get<HistoryMessageViews>()) {
@@ -5820,7 +5992,6 @@ void HistoryItem::createServiceFromMtp(const MTPDmessage &message) {
 }
 
 void HistoryItem::createServiceFromMtp(const MTPDmessageService &message) {
-	_isServiceMessage = true;
 	AddComponents(HistoryServiceData::Bit());
 
 	const auto &action = message.vaction();
@@ -5901,18 +6072,6 @@ void HistoryItem::createServiceFromMtp(const MTPDmessageService &message) {
 		transfer->peerAddress = qs(data.vpeer_address());
 		transfer->transactionId = qs(data.vtransaction_id());
 		transfer->comment = qs(data.vcomment().value_or_empty());
-		transfer->commentEncrypted = data.is_comment_encrypted();
-	} else if (type == mtpc_messageActionWalletTonConnectRequest) {
-		const auto &data = action.c_messageActionWalletTonConnectRequest();
-		UpdateComponents(HistoryServiceTonConnectRequest::Bit());
-		const auto request = Get<HistoryServiceTonConnectRequest>();
-		request->sessionId = uint64(data.vsession_id().v);
-		request->topic = qs(data.vtopic().value_or_empty());
-		request->dappName = qs(data.vdapp_name().value_or_empty());
-		request->expires = data.vexpires().v;
-		request->accepted = data.is_accepted();
-		request->declined = data.is_declined();
-		setupTonConnectRequest();
 	} else if (type == mtpc_messageActionGroupCall
 		|| type == mtpc_messageActionGroupCallScheduled) {
 		const auto started = (type == mtpc_messageActionGroupCall);
@@ -6212,9 +6371,19 @@ void HistoryItem::createServiceFromMtp(const MTPDmessageService &message) {
 }
 
 void HistoryItem::setMedia(const MTPMessageMedia &media) {
+	_freshSavedMedia = AyuMapper::serializeSavableMedia(media);
 	_media = CreateMedia(this, media);
 	checkStoryForwardInfo();
 	checkBuyButton();
+	if (_media && _media->ttlSeconds() && isRegular()) {
+		const auto session = &_history->session();
+		crl::on_main(session, [session, id = fullId()] {
+			if (const auto item = session->data().message(id)) {
+				AyuMessages::saveTtlMedia(item);
+				AyuMessages::cacheDeletedMedia(item);
+			}
+		});
+	}
 }
 
 void HistoryItem::checkStoryForwardInfo() {
@@ -6465,27 +6634,6 @@ void HistoryItem::setServiceMessageByAction(const MTPmessageAction &action) {
 
 	auto prepareGramTransfer = [&](const MTPDmessageActionGramTransfer &) {
 		return prepareGramTransferText();
-	};
-
-	auto prepareTonConnectRequest = [&](const MTPDmessageActionWalletTonConnectRequest &) {
-		return prepareTonConnectRequestText();
-	};
-
-	auto prepareNoPaidMessagesTokenUsed = [this](const MTPDmessageActionNoPaidMessagesTokenUsed &) {
-		auto result = PreparedServiceText();
-		if (out()) {
-			result.text = tr::lng_action_you_no_paid_token_used(
-				tr::now,
-				tr::marked);
-		} else {
-			result.links.push_back(fromLink());
-			result.text = tr::lng_action_no_paid_token_used(
-				tr::now,
-				lt_from,
-				fromLinkText(), // Link 1.
-				tr::marked);
-		}
-		return result;
 	};
 
 	auto preparePaymentSentMe = [&](const MTPDmessageActionPaymentSentMe &data) {
@@ -6919,16 +7067,37 @@ void HistoryItem::setServiceMessageByAction(const MTPmessageAction &action) {
 
 	auto prepareGiftPremium = [&](
 			const MTPDmessageActionGiftPremium &action) {
+		auto result = PreparedServiceText();
 		const auto session = &_history->session();
 		const auto isSelf = _from->isSelf();
 		const auto peer = isSelf ? _history->peer : _from;
 		session->giftBoxStickersPacks().load();
-		return PrepareGiftCostText(
-			_from,
-			peer,
-			isSelf,
-			action.vamount().v,
-			qs(action.vcurrency()));
+		const auto amount = action.vamount().v;
+		const auto currency = qs(action.vcurrency());
+		const auto cost = AmountAndStarCurrency(amount, currency);
+		const auto anonymous = _from->isServiceUser();
+		if (anonymous) {
+			result.text = tr::lng_action_gift_received_anonymous(
+				tr::now,
+				lt_cost,
+				cost,
+				tr::marked);
+		} else {
+			result.links.push_back(peer->createOpenLink());
+			result.text = isSelf
+				? tr::lng_action_gift_sent(tr::now,
+					lt_cost,
+					cost,
+					tr::marked)
+				: tr::lng_action_gift_received(
+					tr::now,
+					lt_user,
+					tr::link(peer->shortName(), 1), // Link 1.
+					lt_cost,
+					cost,
+					tr::marked);
+		}
+		return result;
 	};
 
 	auto prepareTopicCreate = [&](const MTPDmessageActionTopicCreate &action) {
@@ -7261,28 +7430,70 @@ void HistoryItem::setServiceMessageByAction(const MTPmessageAction &action) {
 
 	auto prepareGiftStars = [&](
 			const MTPDmessageActionGiftStars &action) {
+		auto result = PreparedServiceText();
 		const auto isSelf = (_from->id == _from->session().userPeerId());
 		const auto peer = isSelf ? _history->peer : _from;
 		_history->session().giftBoxStickersPacks().load();
-		return PrepareGiftCostText(
-			_from,
-			peer,
-			isSelf,
-			action.vamount().v,
-			qs(action.vcurrency()));
+		const auto amount = action.vamount().v;
+		const auto currency = qs(action.vcurrency());
+		const auto cost = AmountAndStarCurrency(amount, currency);
+		const auto anonymous = _from->isServiceUser();
+		if (anonymous) {
+			result.text = tr::lng_action_gift_received_anonymous(
+				tr::now,
+				lt_cost,
+				cost,
+				tr::marked);
+		} else {
+			result.links.push_back(peer->createOpenLink());
+			result.text = isSelf
+				? tr::lng_action_gift_sent(tr::now,
+					lt_cost,
+					cost,
+					tr::marked)
+				: tr::lng_action_gift_received(
+					tr::now,
+					lt_user,
+					tr::link(peer->shortName(), 1), // Link 1.
+					lt_cost,
+					cost,
+					tr::marked);
+		}
+		return result;
 	};
 
 	auto prepareGiftTon = [&](
 			const MTPDmessageActionGiftTon &action) {
+		auto result = PreparedServiceText();
 		const auto isSelf = (_from->id == _from->session().userPeerId());
 		const auto peer = isSelf ? _history->peer : _from;
 		_history->session().giftBoxStickersPacks().tonLoad();
-		return PrepareGiftCostText(
-			_from,
-			peer,
-			isSelf,
-			action.vamount().v,
-			qs(action.vcurrency()));
+		const auto amount = action.vamount().v;
+		const auto currency = qs(action.vcurrency());
+		const auto cost = AmountAndStarCurrency(amount, currency);
+		const auto anonymous = _from->isServiceUser();
+		if (anonymous) {
+			result.text = tr::lng_action_gift_received_anonymous(
+				tr::now,
+				lt_cost,
+				cost,
+				tr::marked);
+		} else {
+			result.links.push_back(peer->createOpenLink());
+			result.text = isSelf
+				? tr::lng_action_gift_sent(tr::now,
+					lt_cost,
+					cost,
+					tr::marked)
+				: tr::lng_action_gift_received(
+					tr::now,
+					lt_user,
+					tr::link(peer->shortName(), 1), // Link 1.
+					lt_cost,
+					cost,
+					tr::marked);
+		}
+		return result;
 	};
 
 	auto prepareGiftPrize = [&](
@@ -8033,6 +8244,7 @@ void HistoryItem::setServiceMessageByAction(const MTPmessageAction &action) {
 		prepareGameScore,
 		preparePhoneCall,
 		preparePaymentSent,
+		prepareGramTransfer,
 		prepareScreenshotTaken,
 		prepareCustomAction,
 		prepareBotAllowed,
@@ -8087,9 +8299,8 @@ void HistoryItem::setServiceMessageByAction(const MTPmessageAction &action) {
 		preparePollDeleteAnswer,
 		PrepareEmptyText<MTPDmessageActionRequestedPeerSentMe>,
 		prepareChangeCommunity,
-		prepareGramTransfer,
-		prepareTonConnectRequest,
-		prepareNoPaidMessagesTokenUsed,
+		PrepareEmptyText<MTPDmessageActionWalletTonConnectRequest>,
+		PrepareEmptyText<MTPDmessageActionNoPaidMessagesTokenUsed>,
 		PrepareErrorText<MTPDmessageActionEmpty>));
 
 	processAction(action);
@@ -8401,19 +8612,16 @@ void HistoryItem::processAction(const MTPMessageAction &action) {
 			std::move(fields));
 	}, [&](const MTPDmessageActionSuggestBirthday &data) {
 		const auto &fields = data.vbirthday().data();
-		const auto birthday = Data::Birthday(
-			fields.vday().v,
-			fields.vmonth().v,
-			fields.vyear().value_or_empty());
-		if (birthday) {
-			_media = std::make_unique<Data::MediaGiftBox>(
-				this,
-				_from,
-				Data::GiftCode{
-					.count = birthday.serialize(),
-					.type = Data::GiftType::BirthdaySuggest,
-				});
-		}
+		_media = std::make_unique<Data::MediaGiftBox>(
+			this,
+			_from,
+			Data::GiftCode{
+				.count = Data::Birthday(
+					fields.vday().v,
+					fields.vmonth().v,
+					fields.vyear().value_or_empty()).serialize(),
+				.type = Data::GiftType::BirthdaySuggest,
+			});
 	}, [&](const MTPDmessageActionStarGiftPurchaseOffer &data) {
 		if (const auto suggestion = Get<HistoryMessageSuggestion>()) {
 			Assert(suggestion->gift != nullptr);
@@ -8646,10 +8854,12 @@ PreparedServiceText HistoryItem::preparePinnedText() {
 			tr::marked);
 	} else {
 		result.links.push_back(fromLink());
-		result.text = tr::lng_action_pinned_deleted(
+		result.text = tr::lng_action_pinned_media(
 			tr::now,
 			lt_from,
 			fromLinkText(), // Link 1.
+			lt_media,
+			{ .text = tr::lng_deleted_message(tr::now) },
 			tr::marked);
 	}
 	return result;
@@ -8663,11 +8873,6 @@ PreparedServiceText HistoryItem::prepareGameScoreText() {
 		if (gamescore && gamescore->msg) {
 			if (const auto media = gamescore->msg->media()) {
 				if (const auto game = media->game()) {
-					auto titleText = game->title;
-					if (gamescore->msg->hideInlineKeyboard()) {
-						setHasHiddenLinks(true);
-						return tr::marked(titleText);
-					}
 					const auto row = 0;
 					const auto column = 0;
 					result.links.push_back(
@@ -8676,6 +8881,7 @@ PreparedServiceText HistoryItem::prepareGameScoreText() {
 							row,
 							column,
 							gamescore->msg->fullId()));
+					auto titleText = game->title;
 					return tr::link(titleText, QString());
 				}
 			}
@@ -8787,54 +8993,25 @@ PreparedServiceText HistoryItem::prepareGramTransferText(
 		bool includeComment) {
 	auto result = PreparedServiceText();
 	const auto transfer = Get<HistoryServiceGramTransfer>();
-	if (!transfer) {
-		return result;
-	}
-	auto amount = tr::lng_action_gram_transfer_amount(
-		tr::now,
-		lt_count,
-		transfer->amount / float64(Ui::kNanosInOne),
-		lt_amount,
-		tr::marked(Ui::FormatTonAmount(transfer->amount).full),
-		tr::marked);
-	const auto usdPerGram = history()->session().appConfig().get<float64>(
-		u"ton_usd_rate"_q,
-		0.);
-	if (usdPerGram > 0.) {
-		amount = tr::lng_action_gram_transfer_amount_fiat(
-			tr::now,
-			lt_amount,
-			amount,
-			lt_fiat,
-			tr::marked(Wallet::FormatFiat(
-				transfer->amount,
-				Wallet::FiatRate{ u"USD"_q, usdPerGram })),
-			tr::marked);
-	}
-	const auto hidden = history()->peer->isNotificationsUser();
+	Assert(transfer != nullptr);
+
+	const auto amount = Ui::Text::IconEmoji(&st::tonIconEmojiLarge, u"◆"_q)
+		.append(' ')
+		.append(Ui::FormatTonAmount(transfer->amount).full);
+	const auto counterparty = out() ? history()->peer : from();
+	const auto user = history()->owner().userLoaded(
+		peerToUser(counterparty->id));
 	auto name = tr::marked();
-	if (!hidden) {
-		const auto counterparty = out() ? history()->peer : from();
-		const auto user = history()->owner().userLoaded(
-			peerToUser(counterparty->id));
-		if (user && !user->shortName().isEmpty()) {
-			name = tr::link(user->shortName(), 1);
-			result.links.push_back(user->createOpenLink());
-		} else if (const auto address = Wallet::ParseAddress(
-				transfer->peerAddress)) {
-			name = tr::marked(Wallet::FormatFriendly(
-				address->raw,
-				address->bounceable,
-				address->testnet));
-		}
+	if (user && !user->shortName().isEmpty()) {
+		name = tr::link(user->shortName(), 1);
+		result.links.push_back(user->createOpenLink());
+	} else if (const auto address = Wallet::ParseAddress(transfer->peerAddress)) {
+		name = tr::marked(Wallet::FormatFriendly(
+			address->raw,
+			address->bounceable,
+			address->testnet));
 	}
-	if (hidden && !out()) {
-		result.text = tr::lng_action_gram_transfer_received_unknown(
-			tr::now,
-			lt_amount,
-			amount,
-			tr::marked);
-	} else if (name.empty()) {
+	if (name.empty()) {
 		result.text = (out()
 			? tr::lng_action_gram_transfer_sent_unknown
 			: tr::lng_action_gram_transfer_received_unknown)(
@@ -8868,50 +9045,6 @@ PreparedServiceText HistoryItem::prepareGramTransferText(
 			lt_comment,
 			tr::marked(comment),
 			tr::marked);
-	}
-	return result;
-}
-
-PreparedServiceText HistoryItem::prepareTonConnectRequestText() {
-	auto result = PreparedServiceText();
-	const auto request = Get<HistoryServiceTonConnectRequest>();
-	if (!request) {
-		return result;
-	}
-	request->notificationText = {};
-	const auto name = TonConnectAppName(&_history->session(), request);
-	const auto app = tr::bold(name);
-	const auto pick = [&](auto &&named, auto &&unknown) {
-		return name.isEmpty()
-			? unknown(tr::now, tr::marked)
-			: named(tr::now, lt_app, app, tr::marked);
-	};
-	if (request->accepted) {
-		result.text = pick(
-			tr::lng_action_ton_connect_accepted,
-			tr::lng_action_ton_connect_accepted_unknown);
-	} else if (request->declined) {
-		result.text = pick(
-			tr::lng_action_ton_connect_declined,
-			tr::lng_action_ton_connect_declined_unknown);
-	} else if (!TonConnectRequestPending(request)) {
-		result.text = pick(
-			tr::lng_action_ton_connect_expired,
-			tr::lng_action_ton_connect_expired_unknown);
-	} else {
-		const auto text = Wallet::TonConnectRequestText(request->topic, name);
-		if (TonConnectTopicReviewable(request->topic)) {
-			request->notificationText = text;
-			result.text = tr::lng_action_ton_connect_review(
-				tr::now,
-				lt_text,
-				text,
-				lt_arrow,
-				Ui::Text::IconEmoji(&st::textMoreIconEmoji),
-				tr::marked);
-		} else {
-			result.text = text;
-		}
 	}
 	return result;
 }
@@ -9203,56 +9336,6 @@ void HistoryItem::setupTTLChange() {
 	Get<HistoryServiceTTLChange>()->link = std::move(link);
 }
 
-void HistoryItem::setupTonConnectRequest() {
-	const auto request = Get<HistoryServiceTonConnectRequest>();
-	Assert(request != nullptr);
-
-	const auto sessionId = request->sessionId;
-	auto &wallet = _history->session().wallet();
-	if (TonConnectRequestPending(request)) {
-		setCustomServiceLink(TonConnectRequestLink(fullId()));
-		// WHY: nothing else loads the wallet for an incoming request, and
-		// the store that names the dApp fills only once the wallet is
-		// Ready, so the first pending request asks for that one load.
-		wallet.ensureLoaded();
-		armTonConnectRequestExpiry();
-	}
-	wallet.tonConnect().updates(
-	) | rpl::filter([=](uint64 id) {
-		return !id || (id == sessionId);
-	}) | rpl::on_next([=] {
-		updateTonConnectRequestText();
-	}, Get<HistoryServiceTonConnectRequest>()->lifetime);
-}
-
-void HistoryItem::armTonConnectRequestExpiry() {
-	const auto request = Get<HistoryServiceTonConnectRequest>();
-	if (!request || !TonConnectRequestPending(request)) {
-		return;
-	}
-	const auto session = &_history->session();
-	const auto delay = crl::time(request->expires - base::unixtime::now());
-	base::call_delayed(
-		std::clamp(delay * 1000, crl::time(0), kTonConnectRequestMaxDelay),
-		session,
-		[session, id = fullId()] {
-			if (const auto item = session->data().message(id)) {
-				item->updateTonConnectRequestText();
-				item->armTonConnectRequestExpiry();
-			}
-		});
-}
-
-void HistoryItem::updateTonConnectRequestText() {
-	const auto request = Get<HistoryServiceTonConnectRequest>();
-	if (!request) {
-		return;
-	} else if (!TonConnectRequestPending(request)) {
-		RemoveComponents(HistoryServiceCustomLink::Bit());
-	}
-	updateServiceText(prepareTonConnectRequestText());
-}
-
 void HistoryItem::clearDependencyMessage() {
 	if (const auto dependent = GetServiceDependentData()) {
 		if (dependent->msg) {
@@ -9269,4 +9352,8 @@ void HistoryItem::overrideMedia(std::unique_ptr<Data::Media> media) {
 	Expects(!media || media->parent() == this);
 
 	_media = std::move(media);
+}
+
+void HistoryItem::removeTranslationBit() {
+	RemoveComponents(HistoryMessageTranslation::Bit());
 }

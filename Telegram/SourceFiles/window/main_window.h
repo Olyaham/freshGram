@@ -35,8 +35,9 @@ class TitleWidget;
 struct TermsLock;
 struct SeparateId;
 
-[[nodiscard]] const QImage &Logo();
-[[nodiscard]] const QImage &LogoNoMargin();
+[[nodiscard]] QImage Logo();
+[[nodiscard]] QImage LogoNoMargin();
+[[nodiscard]] const QImage &LogoTelegramDefault();
 void OverrideApplicationIcon(QImage image);
 [[nodiscard]] QIcon CreateIcon(
 	Main::Session *session = nullptr,
@@ -196,6 +197,7 @@ protected:
 
 private:
 	void refreshTitleWidget();
+	void reassertFramelessHint();
 	void setupCanaryTitleLabel();
 	[[nodiscard]] QString nativeTitleSuffix() const;
 	void updateMinimumSize();

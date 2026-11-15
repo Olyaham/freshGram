@@ -6,8 +6,8 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "intro/intro_widget.h"
+#include "ayu/ayu_ui_settings.h"
 
-#include "intro/intro_start.h"
 #include "intro/intro_phone.h"
 #include "intro/intro_qr.h"
 #include "intro/intro_code.h"
@@ -38,6 +38,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/application.h"
 #include "mtproto/mtproto_dc_options.h"
 #include "window/window_slide_animation.h"
+#include "window/themes/window_theme.h"
 #include "window/window_connecting_widget.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
@@ -47,6 +48,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_layers.h"
 #include "styles/style_intro.h"
 #include "base/qt/qt_common_adapters.h"
+
+#include "boxes/about_box.h"
+
 
 namespace Intro {
 namespace {
@@ -92,6 +96,7 @@ Widget::Widget(
 , _next(
 	this,
 	object_ptr<Ui::RoundButton>(this, nullptr, *_nextStyle))
+, _footer(this, st::introFooter)
 , _connecting(std::make_unique<Window::ConnectionState>(
 		this,
 		account,
@@ -101,6 +106,11 @@ Widget::Widget(
 
 	getData()->country = ComputeNewAccountCountry();
 
+	if (!Core::App().domain().accountsAuthedCount() && !AyuUiSettings::isTelegramDesign()) {
+		Window::Theme::Apply(u":/gui/Google Day.tdesktop-theme"_q);
+		Window::Theme::KeepApplied();
+	}
+
 	_account->mtpValue(
 	) | rpl::on_next([=](not_null<MTP::Instance*> instance) {
 		_api.emplace(instance);
@@ -108,10 +118,6 @@ Widget::Widget(
 	}, lifetime());
 
 	switch (point) {
-	case EnterPoint::Start:
-		getNearestDC();
-		appendStep(new StartWidget(this, _account, getData()));
-		break;
 	case EnterPoint::Phone:
 		appendStep(new PhoneWidget(this, _account, getData()));
 		break;
@@ -178,6 +184,8 @@ Widget::Widget(
 			checkUpdateStatus();
 		}, lifetime());
 	}
+
+	_footer->setText(QString("freshGram v%1").arg(currentVersionText()));
 }
 
 rpl::producer<> Widget::showSettingsRequested() const {
@@ -870,6 +878,8 @@ void Widget::updateControlsGeometry() {
 			(width() - _terms->width()) / 2,
 			height() - st::introTermsBottom - _terms->height());
 	}
+
+	_footer->move((width() - _footer->width()) / 2, height() - _footer->height() - st::lineWidth * 6);
 }
 
 void Widget::keyPressEvent(QKeyEvent *e) {
@@ -898,7 +908,7 @@ void Widget::backRequested() {
 		Core::App().domain().activate(parent);
 	} else {
 		moveToStep(
-			Ui::CreateChild<StartWidget>(this, _account, getData()),
+			Ui::CreateChild<QrWidget>(this, _account, getData()),
 			StackAction::Replace,
 			Animate::Back);
 	}

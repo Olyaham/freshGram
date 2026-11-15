@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/reactions/history_view_reactions_selector.h"
+#include "ayu/ayu_ui_settings.h"
 
 #include "ui/widgets/labels.h"
 #include "ui/widgets/scroll_area.h"
@@ -39,6 +40,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/call_delayed.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_chat.h"
+
+#include "ayu/ui/context_menu/context_menu.h"
+#include "ayu/ayu_settings.h"
+#include "ayu/utils/qt_key_modifiers_extended.h"
+
 
 namespace HistoryView::Reactions {
 namespace {
@@ -474,10 +480,10 @@ void Selector::initGeometry(int innerTop) {
 	const auto top = innerTop
 		- margins.top()
 		- (_useTransparency ? _collapsedTopSkip : 0);
-	const auto add = _useTransparency
+	_outer = QRect(0, _collapsedTopSkip - _aboutExtend, width, height);
+	const auto add = (_useTransparency && AyuUiSettings::isTelegramDesign())
 		? (_st.icons.stripBubble.height() - margins.bottom())
 		: 0;
-	_outer = QRect(0, _collapsedTopSkip - _aboutExtend, width, height);
 	_outerWithBubble = _outer.marginsAdded({ 0, 0, 0, add });
 	setGeometry(_outerWithBubble.marginsAdded(
 		{ 0, _outer.y(), 0, 0}
@@ -641,7 +647,8 @@ int Selector::skipYBubbleUpShift() const {
 	if (!_bubbleUp) {
 		return 0;
 	}
-	return -_st.icons.stripBubble.height() + marginsForShadow().bottom();
+	return (AyuUiSettings::isTelegramDesign() ? -_st.icons.stripBubble.height() : 0)
+		+ marginsForShadow().bottom();
 }
 
 void Selector::paintCollapsed(QPainter &p) {
@@ -830,6 +837,9 @@ void Selector::finishExpand() {
 }
 
 void Selector::paintBubble(QPainter &p, int innerWidth) {
+	if (!AyuUiSettings::isTelegramDesign()) {
+		return;
+	}
 	const auto &bubble = _st.icons.stripBubble;
 	const auto bubbleRight = std::min(
 		st::reactStripBubbleRight,
@@ -1344,6 +1354,18 @@ AttachSelectorResult AttachSelectorToMenu(
 		Fn<void(ChosenReaction)> chosen,
 		TextWithEntities about,
 		IconFactory iconFactory) {
+	const auto &settings = AyuSettings::getInstance();
+	if (!AyuUi::needToShowItem(settings.showReactionsPanelInContextMenu())) {
+		return AttachSelectorResult::Skipped;
+	}
+
+	const auto peer = item->history()->peer;
+	if ((peer->isChannel() && !peer->isMegagroup() && !settings.showChannelReactions())
+		|| (peer->isMegagroup() && !settings.showGroupReactions())
+		|| (peer->isUser() && !settings.showPrivateChatReactions())) {
+		return AttachSelectorResult::Skipped;
+	}
+
 	const auto result = AttachSelectorToMenu(
 		menu,
 		desiredPosition,
@@ -1359,7 +1381,9 @@ AttachSelectorResult AttachSelectorToMenu(
 	const auto itemId = item->fullId();
 
 	selector->chosen() | rpl::on_next([=](ChosenReaction reaction) {
-		menu->hideMenu();
+		if (!base::IsExtendedContextMenuModifierPressed()) {
+			menu->hideMenu();
+		}
 		reaction.context = itemId;
 		chosen(std::move(reaction));
 	}, selector->lifetime());
@@ -1391,6 +1415,11 @@ auto AttachSelectorToMenu(
 	IconFactory iconFactory,
 	Fn<bool()> paused)
 -> base::expected<not_null<Selector*>, AttachSelectorResult> {
+	const auto &settings = AyuSettings::getInstance();
+	if (!AyuUi::needToShowItem(settings.showReactionsPanelInContextMenu())) {
+		return base::make_unexpected(AttachSelectorResult::Skipped);
+	}
+
 	if (reactions.recent.empty()) {
 		return base::make_unexpected(AttachSelectorResult::Skipped);
 	}

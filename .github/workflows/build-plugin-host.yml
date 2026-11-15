@@ -1,0 +1,245 @@
+name: Build plugin host
+
+# The plugin host runs in the OS sandbox of each platform, so it is built and
+# tested on the platform itself. The signed binaries are artifacts: they go
+# into the runtime bundles with Telegram/plugins_host/runtime/add_platform.py.
+
+on:
+  push:
+    branches-ignore:
+      - 'dependabot/**'
+    paths:
+      - 'Telegram/plugins_host/**'
+      - '.github/workflows/build-plugin-host.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: build-plugin-host-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    # Rocky 8 keeps the host on the oldest glibc the runtime supports. Docker's
+    # default seccomp profile would block the sandbox system calls.
+    container:
+      image: rockylinux:8
+      options: --security-opt seccomp=unconfined
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            wasmtime: x86_64-linux
+            platform: linux-x86_64
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            wasmtime: aarch64-linux
+            platform: linux-aarch64
+
+    steps:
+      - name: Install tools
+        run: |
+          dnf -q -y install dnf-plugins-core
+          dnf config-manager --set-enabled powertools
+          dnf -q -y install gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils \
+            cmake make git openssl-devel zlib-devel python3.11
+
+      - name: Clone
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Fetch Wasmtime
+        run: python3.11 Telegram/plugins_host/runtime/fetch_wasmtime.py ${{ matrix.wasmtime }}
+
+      - name: Configure
+        run: |
+          source /opt/rh/gcc-toolset-13/enable
+          cmake -S Telegram/plugins_host -B build -D CMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: |
+          source /opt/rh/gcc-toolset-13/enable
+          cmake --build build -j"$(nproc)"
+
+      - name: Check what the host depends on
+        run: python3.11 Telegram/plugins_host/runtime/check_host.py build/fgpl_plugin_host
+
+      - name: Start the host without a channel
+        run: |
+          set +e
+          build/fgpl_plugin_host
+          test $? -eq 64
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j4
+
+      - name: Strip the host
+        run: |
+          mkdir dist
+          strip -o dist/fgpl_plugin_host build/fgpl_plugin_host
+
+      - name: Upload the host
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fgpl_plugin_host-${{ matrix.platform }}
+          path: dist/fgpl_plugin_host
+          if-no-files-found: error
+
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            wasmtime: x86_64-windows
+            triplet: x64-windows-static
+            platform: windows-x86_64
+          - arch: arm64
+            runner: windows-11-arm
+            wasmtime: aarch64-windows
+            triplet: arm64-windows-static
+            platform: windows-arm64
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up the compiler
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Fetch Wasmtime
+        shell: bash
+        run: python Telegram/plugins_host/runtime/fetch_wasmtime.py ${{ matrix.wasmtime }}
+
+      - name: Install OpenSSL and zlib
+        shell: bash
+        run: vcpkg install openssl zlib --triplet ${{ matrix.triplet }}
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -S Telegram/plugins_host -B build -G Ninja \
+            -D CMAKE_BUILD_TYPE=Release \
+            -D CMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -D VCPKG_TARGET_TRIPLET=${{ matrix.triplet }}
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Check what the host depends on
+        shell: bash
+        run: python Telegram/plugins_host/runtime/check_host.py build/fgpl_plugin_host.exe
+
+      # Without a channel the host must refuse with status 64: this tells a host
+      # that does not load from one that does not answer.
+      - name: Start the host without a channel
+        shell: pwsh
+        run: |
+          & build/fgpl_plugin_host.exe
+          Write-Host "exit code $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 64) { exit 1 }
+          exit 0
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Upload the host
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fgpl_plugin_host-${{ matrix.platform }}
+          path: build/fgpl_plugin_host.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            wasmtime: aarch64-macos
+            platform: macos-arm64
+            tests: true
+          - arch: x86_64
+            wasmtime: x86_64-macos
+            platform: macos-x86_64
+            tests: false
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Fetch Wasmtime
+        run: python3 Telegram/plugins_host/runtime/fetch_wasmtime.py ${{ matrix.wasmtime }}
+
+      - name: Install tools
+        if: matrix.tests
+        run: brew install ninja openssl@3
+
+      - name: Install tools for the host only
+        if: ${{ !matrix.tests }}
+        run: brew install ninja
+
+      # An x86_64 host built on this arm64 runner has no x86_64 OpenSSL to link
+      # the tests with, so only the host itself is built for it.
+      - name: Configure
+        run: |
+          flags="-D CMAKE_BUILD_TYPE=Release -D CMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -D CMAKE_OSX_DEPLOYMENT_TARGET=10.15"
+          if [ "${{ matrix.tests }}" = "true" ]; then
+            flags="$flags -D OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)"
+          else
+            flags="$flags -D FGPL_HOST_ONLY=ON -D FGPL_BUILD_TESTS=OFF"
+          fi
+          cmake -S Telegram/plugins_host -B build -G Ninja $flags
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Check what the host depends on
+        run: python3 Telegram/plugins_host/runtime/check_host.py build/fgpl_plugin_host
+
+      # Apple Silicon starts only signed code. The signature has to be on the
+      # binary before it is hashed into the runtime index. The hardened
+      # runtime is on, so the tests run with the entitlements the shipped
+      # host gets.
+      - name: Sign
+        run: |
+          codesign --force --sign - --options runtime \
+            --entitlements Telegram/plugins_host/runtime/host.entitlements \
+            build/fgpl_plugin_host
+          codesign --verify --verbose build/fgpl_plugin_host
+
+      - name: Test
+        if: matrix.tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke test under Rosetta
+        if: ${{ !matrix.tests }}
+        continue-on-error: true
+        run: |
+          softwareupdate --install-rosetta --agree-to-license
+          # No channel handle is the one thing it must refuse with status 64.
+          set +e
+          arch -x86_64 build/fgpl_plugin_host
+          test $? -eq 64
+
+      - name: Upload the host
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fgpl_plugin_host-${{ matrix.platform }}
+          path: build/fgpl_plugin_host
+          if-no-files-found: error

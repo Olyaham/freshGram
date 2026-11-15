@@ -270,6 +270,7 @@ public:
 
 	void requestWebPageDelayed(not_null<WebPageData*> page);
 	void clearWebPageRequest(not_null<WebPageData*> page);
+	void clearWebPageRequests();
 
 	void scheduleStickerSetRequest(uint64 setId, uint64 access);
 	void requestStickerSets();
@@ -491,6 +492,9 @@ public:
 		PeerId targetPeerId,
 		PeerId fromPeerId);
 
+	[[nodiscard]] std::unique_ptr<TaskQueue> &fileLoader() {
+		return _fileLoader;
+	}
 private:
 	struct MessageDataRequest {
 		using Callbacks = std::vector<Fn<void()>>;

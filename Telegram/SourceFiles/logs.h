@@ -24,6 +24,7 @@ void finish();
 bool instanceChecked();
 
 void closeMain();
+void removeFiles();
 
 void writeMain(const QString &v);
 void writeDebug(const QString &v);

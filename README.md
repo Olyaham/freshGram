@@ -1,105 +1,174 @@
-# [Telegram Desktop][telegram_desktop] – Official Messenger
+<p align="center">
+  <img src="Telegram/Resources/art/icon256.png" width="128" alt="freshGram">
+</p>
 
-This is the complete source code and the build instructions for the official [Telegram][telegram] messenger desktop client, based on the [Telegram API][telegram_api] and the [MTProto][telegram_proto] secure protocol.
+<h1 align="center">freshGram</h1>
 
-[![Version](https://badge.fury.io/gh/telegramdesktop%2Ftdesktop.svg)](https://github.com/telegramdesktop/tdesktop/releases)
-[![Build Status](https://github.com/telegramdesktop/tdesktop/workflows/Windows./badge.svg)](https://github.com/telegramdesktop/tdesktop/actions)
-[![Build Status](https://github.com/telegramdesktop/tdesktop/workflows/MacOS./badge.svg)](https://github.com/telegramdesktop/tdesktop/actions)
-[![Build Status](https://github.com/telegramdesktop/tdesktop/workflows/Linux./badge.svg)](https://github.com/telegramdesktop/tdesktop/actions)
-[![Built with Depot](https://img.shields.io/badge/Built%20with-Depot.dev-46A75A)](https://depot.dev)
+<p align="center">
+  A fast, private and endlessly customizable ToS-breaking desktop Telegram client.<br>
+  Ghost mode, saved deleted messages, secret chats, on-device tools, full-functional plugins and a fresh Material look.
+</p>
 
-[![Preview of Telegram Desktop][preview_image]][preview_image_url]
+<p align="center">
+  <a href="https://t.me/freshGramDesktop">Telegram channel</a> ·
+  <a href="#features">Features</a> ·
+  <a href="README-RU.md">Русский</a>
+</p>
+
+---
+
+freshGram is built on [Telegram Desktop](https://github.com/telegramdesktop/tdesktop), the [Telegram API][telegram_api]
+and the [MTProto][telegram_proto] secure protocol. It includes everything from
+[AyuGram Desktop](https://github.com/AyuGram/AyuGramDesktop) and
+[materialgram](https://github.com/kukuruzka165/materialgram), and goes far beyond them with its own features.
+
+## Plugins
+
+**freshGram is made to be extended.** Full-functional plugins let you change almost anything: add your own buttons, menus, commands, settings pages and whole windows, read and send messages, react to events and use the network.
+
+- Plugins run isolated from the app and ask for permissions you can review before installing
+- Install from plugin files, update and roll back in a couple of clicks
+
+**Plugins can do almost anything. Filter messages, manage chats, draw your own windows and much more.**
+
+**[Plugin documentation](https://freshgram.suckmost.org)**
+
+## Features
+
+Everything from [AyuGram Desktop](https://github.com/AyuGram/AyuGramDesktop) and [materialgram](https://github.com/kukuruzka165/materialgram), plus:
+
+### Privacy
+
+- Flexible ghost mode: read chats and stay unseen
+- Streamer mode that hides photos, names, IDs and phone numbers, and can hide the window from screen capture
+- Peek at a user's exact last seen without Telegram Premium
+- Fake passcodes that can log out accounts, clear data or wipe everything
+- A customizable lock screen with wipe after failed attempts
+- Message screenshots with a privacy mode that blurs names and avatars
+- Clear metadata from media before sending
+- Safer links, mini apps and chat export
+
+### Deleted messages and history
+
+- Deleted messages and edits are saved in a local encrypted database with automatic backups
+- Saved messages keep their reactions, comments and buttons, and can be searched, replied to, forwarded and translated
+- Deleted chats, channels and topics stay in your chat list
+- Flexible storage settings and a button to wipe everything saved
+
+### Secret chats
+
+- Secret chats right in the main chat list, protected by your local passcode
+- Text, photos, files, stickers, GIFs, voice messages and video notes
+- Self-destruct timers, encryption key comparison and private notifications
+
+### On-device tools
+
+- Offline translation that keeps your formatting, with automatic language detection
+- Translate the message you are writing and media captions, or translate automatically on send
+- Voice message and video note transcription
+- Text recognition from images in the media viewer
+- Everything works on your device
+
+### Stories
+
+- Post stories right from freshGram with video editing, audiences, albums and drafts
+- Post from your avatar or by dropping a file onto the stories list
+
+### Chats
+
+- Search messages by type, sender or channel
+- Stash a draft and attached files for later
+- Delete your own messages for a period, the last N messages or by topic
+- Pin any number of chats locally
+- Read your archive from the menu
+- Mentions and reactions in topics are read per topic
+
+### Look and feel
+
+- Three looks to choose from: Material, Fagram and classic Telegram
+- Material You themes, Google Sans font and Material icons
+- Rounded photos, videos and message bubbles
+- Font customization and a choice of app icons
+
+### And more
+
+- Seek round videos, delete more than 100 messages at once, mention several users with a right click
+- Faster uploads and a better chat export
+- Unlimited recent stickers
+- Account creation date and datacenter in a profile
+- Flatpak and Arch Linux packages
+
+## Arch Linux
+
+freshGram is in the AUR, the packages are maintained by [Snowy-Fluffy](https://github.com/Snowy-Fluffy):
+
+- [`freshgram-bin`](https://aur.archlinux.org/packages/freshgram-bin): prebuilt package
+- [`freshgram-git`](https://aur.archlinux.org/packages/freshgram-git): built from the latest source
+
+```bash
+yay -S freshgram-bin
+```
+
+## NixOS
+
+freshGram is available on NixOS through a **community-maintained flake**. It is not related to the official freshGram developers: it simply repackages the official Linux release (x86_64), so use it at your own risk.
+
+Try it without changing your system:
+
+```bash
+nix run 'git+https://relay.ngit.dev/npub18eectrgnhcmmp6e0ec6sp3scf4mvs8nh4vk9pxq5hhsuej9y7qrsrv9dm4/freshgram-flake.git?ref=main'
+```
+
+Install it into your profile:
+
+```bash
+nix profile install 'git+https://relay.ngit.dev/npub18eectrgnhcmmp6e0ec6sp3scf4mvs8nh4vk9pxq5hhsuej9y7qrsrv9dm4/freshgram-flake.git?ref=main#freshgram-latest'
+```
+
+A NixOS module and Home Manager setup are described in the [flake repository](https://gitworkshop.dev/npub18eectrgnhcmmp6e0ec6sp3scf4mvs8nh4vk9pxq5hhsuej9y7qrsrv9dm4/relay.ngit.dev/freshgram-flake).
+
+## Links
+
+- Telegram channel: [freshGramDesktop](https://t.me/freshGramDesktop)
+- Source code: [Snowy-Fluffy/freshGram](https://github.com/Snowy-Fluffy/freshGram)
+
+## License
 
 The source code is published under GPLv3 with OpenSSL exception, the license is available [here][license].
 
-## Supported systems
+## Credits
 
-The latest version is available for
+### Telegram clients
 
-* [Windows 7 and above (64 bit)](https://telegram.org/dl/desktop/win64) ([portable](https://telegram.org/dl/desktop/win64_portable))
-* [Windows 7 and above (32 bit)](https://telegram.org/dl/desktop/win) ([portable](https://telegram.org/dl/desktop/win_portable))
-* [macOS 10.13 and above](https://telegram.org/dl/desktop/mac)
-* [Linux static build for 64 bit](https://telegram.org/dl/desktop/linux)
-* [Snap](https://snapcraft.io/telegram-desktop)
-* [Flatpak](https://flathub.org/apps/details/org.telegram.desktop)
+- [Telegram Desktop](https://github.com/telegramdesktop/tdesktop)
+- [AyuGram Desktop](https://github.com/AyuGram/AyuGramDesktop)
+- [materialgram](https://github.com/kukuruzka165/materialgram)
+- [Kotatogram](https://github.com/kotatogram/kotatogram-desktop)
+- [64Gram](https://github.com/TDesktop-x64/tdesktop)
+- [Forkgram](https://github.com/forkgram/tdesktop)
+- [FAgram Desktop](https://github.com/fagramdesktop/fadesktop)
+- [PTelegram Desktop](https://github.com/wrwrabbit/tdesktop)
 
-## Old system versions
+### Libraries used
 
-Version **4.9.9** was the last that supports older systems
+- [JSON for Modern C++](https://github.com/nlohmann/json)
+- [SQLite](https://github.com/sqlite/sqlite)
+- [sqlite_orm](https://github.com/fnc12/sqlite_orm)
+- [androidx sources](https://github.com/androidx/androidx)
+- [Tesseract](https://github.com/tesseract-ocr/tesseract) and [Leptonica](https://github.com/DanBloomberg/leptonica) for text recognition
+- [whisper.cpp](https://github.com/ggml-org/whisper.cpp) for speech recognition
+- [CTranslate2](https://github.com/OpenNMT/CTranslate2) and [SentencePiece](https://github.com/google/sentencepiece) for offline translation, with [Opus-MT](https://github.com/Helsinki-NLP/Opus-MT) models
+- [fastText](https://github.com/facebookresearch/fastText) for language detection, with its [language identification model](https://fasttext.cc/docs/en/language-identification.html) ([CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/))
+- **Qt 6**, **OpenSSL**, **WebRTC**, **FFmpeg**, **Opus**, **OpenAL Soft** and the other libraries listed in the Telegram Desktop repository
+- **Vazirmatn font** ([SIL Open Font License 1.1](https://github.com/rastikerdar/vazirmatn/blob/master/OFL.txt))
 
-* [macOS 10.12](https://updates.tdesktop.com/tmac/tsetup.4.9.9.dmg)
-* [Linux with glibc < 2.28 static build](https://updates.tdesktop.com/tlinux/tsetup.4.9.9.tar.xz)
+### Icons
 
-Version **2.4.4** was the last that supports older systems
-
-* [OS X 10.10 and 10.11](https://updates.tdesktop.com/tosx/tsetup-osx.2.4.4.dmg)
-* [Linux static build for 32 bit](https://updates.tdesktop.com/tlinux32/tsetup32.2.4.4.tar.xz)
-
-Version **1.8.15** was the last that supports older systems
-
-* [Windows XP and Vista](https://updates.tdesktop.com/tsetup/tsetup.1.8.15.exe) ([portable](https://updates.tdesktop.com/tsetup/tportable.1.8.15.zip))
-* [OS X 10.8 and 10.9](https://updates.tdesktop.com/tmac/tsetup.1.8.15.dmg)
-* [OS X 10.6 and 10.7](https://updates.tdesktop.com/tmac32/tsetup32.1.8.15.dmg)
-
-## Third-party
-
-* Qt 6 ([LGPL](http://doc.qt.io/qt-6/lgpl.html)) and Qt 5.15 ([LGPL](http://doc.qt.io/qt-5/lgpl.html)) slightly patched
-* OpenSSL 3.2.1 ([Apache License 2.0](https://openssl-library.org/source/license/apache-license-2.0.txt))
-* WebRTC ([New BSD License](https://github.com/desktop-app/tg_owt/blob/master/LICENSE))
-* zlib ([zlib License](http://www.zlib.net/zlib_license.html))
-* LZMA SDK 9.20 ([public domain](http://www.7-zip.org/sdk.html))
-* liblzma ([public domain](http://tukaani.org/xz/))
-* Google Breakpad ([License](https://chromium.googlesource.com/breakpad/breakpad/+/master/LICENSE))
-* Google Crashpad ([Apache License 2.0](https://chromium.googlesource.com/crashpad/crashpad/+/master/LICENSE))
-* GYP ([BSD License](https://github.com/bnoordhuis/gyp/blob/master/LICENSE))
-* Ninja ([Apache License 2.0](https://github.com/ninja-build/ninja/blob/master/COPYING))
-* OpenAL Soft ([LGPL](https://github.com/kcat/openal-soft/blob/master/COPYING))
-* Opus codec ([BSD License](http://www.opus-codec.org/license/))
-* FFmpeg ([LGPL](https://www.ffmpeg.org/legal.html))
-* Guideline Support Library ([MIT License](https://github.com/Microsoft/GSL/blob/master/LICENSE))
-* Range-v3 ([Boost License](https://github.com/ericniebler/range-v3/blob/master/LICENSE.txt))
-* Open Sans font ([Apache License 2.0](http://www.apache.org/licenses/LICENSE-2.0.html))
-* Vazirmatn font ([SIL Open Font License 1.1](https://github.com/rastikerdar/vazirmatn/blob/master/OFL.txt))
-* Emoji alpha codes ([MIT License](https://github.com/emojione/emojione/blob/master/extras/alpha-codes/LICENSE.md))
-* xxHash ([BSD License](https://github.com/Cyan4973/xxHash/blob/dev/LICENSE))
-* QR Code generator ([MIT License](https://github.com/nayuki/QR-Code-generator#license))
-* CMake ([New BSD License](https://github.com/Kitware/CMake/blob/master/Copyright.txt))
-* Hunspell ([LGPL](https://github.com/hunspell/hunspell/blob/master/COPYING.LESSER))
-* Ada ([Apache License 2.0](https://github.com/ada-url/ada/blob/main/LICENSE-APACHE))
-* zxcvbn-c ([MIT License](https://github.com/tsyrogit/zxcvbn-c/blob/master/LICENSE.txt))
-* twidget ([BSD 3-Clause License](https://github.com/TelegramMessenger/twidget/blob/main/LICENSE))
-* litehtml ([BSD 3-Clause License](https://github.com/litehtml/litehtml/blob/master/LICENSE))
-* Gumbo ([Apache License 2.0](https://github.com/google/gumbo-parser/blob/master/COPYING))
-* QuickJS-ng ([MIT License](https://github.com/quickjs-ng/quickjs/blob/master/LICENSE))
-* FrequencyWords by Hermit Dave ([Creative Commons Attribution-ShareAlike 4.0](https://creativecommons.org/licenses/by-sa/4.0/))
-
-## Build instructions
-
-* [Windows (32-bit and 64-bit)][win]
-* [macOS][mac]
-* [GNU/Linux using Docker][linux]
+- freshGram icon. Special thanks to [huecoder](https://t.me/huecoder)
+- [Solar Icon Set](https://www.figma.com/community/file/1166831539721848736)
 
 [//]: # (LINKS)
-[telegram]: https://telegram.org
-[telegram_desktop]: https://desktop.telegram.org
 [telegram_api]: https://core.telegram.org
 [telegram_proto]: https://core.telegram.org/mtproto
 [license]: LICENSE
-[win]: docs/building-win.md
-[mac]: docs/building-mac.md
-[linux]: docs/building-linux.md
-[preview_image]: https://github.com/telegramdesktop/tdesktop/blob/dev/docs/assets/preview.png "Preview of Telegram Desktop"
-[preview_image_url]: https://raw.githubusercontent.com/telegramdesktop/tdesktop/dev/docs/assets/preview.png
-
-## Thanks to
-
-<a href="https://depot.dev">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://depot.dev/assets/brand/1693758816/depot-logo-horizontal-on-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="https://depot.dev/assets/brand/1693758816/depot-logo-horizontal-on-light.svg">
-    <img alt="Depot" src="https://depot.dev/assets/brand/1693758816/depot-logo-horizontal-on-light.svg" width="150">
-  </picture>
-</a>
-
-CI infrastructure sponsored by [Depot](https://depot.dev) — fast GitHub Actions runners.
 

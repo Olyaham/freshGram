@@ -24,6 +24,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_boxes.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
+#include "styles/style_ayu_icons.h"
 #include "styles/style_widgets.h"
 
 namespace {
@@ -44,7 +45,21 @@ public:
 		int y,
 		int outerWidth) override;
 
+protected:
+	QSize rightActionSize() const override;
+	QMargins rightActionMargins() const override;
+	bool rightActionDisabled() const override;
+	void rightActionPaint(
+		Painter &p,
+		int x,
+		int y,
+		int outerWidth,
+		bool selected,
+		bool actionSelected) override;
+
 private:
+	[[nodiscard]] bool isMutualContact() const;
+
 	const Fn<bool()> _selecting;
 	Ui::RoundCheckbox _check;
 
@@ -81,6 +96,49 @@ void SelectableContactRow::paintUserpicOverlay(
 	_check.paint(p, x + shift, y + shift, outerWidth);
 }
 
+QSize SelectableContactRow::rightActionSize() const {
+	return isMutualContact()
+		? QSize(st::ayuContactsMutualIcon.width(), st::ayuContactsMutualIcon.height())
+		: QSize();
+}
+
+QMargins SelectableContactRow::rightActionMargins() const {
+	const auto size = rightActionSize();
+	if (size.isEmpty()) {
+		return QMargins();
+	}
+	const auto right = st::contactsWithStories.item.photoPosition.x();
+	return QMargins(
+		right,
+		(st::contactsWithStories.item.height - size.height()) / 2,
+		right,
+		0);
+}
+
+bool SelectableContactRow::rightActionDisabled() const {
+	return false;
+}
+
+void SelectableContactRow::rightActionPaint(
+		Painter &p,
+		int x,
+		int y,
+		int outerWidth,
+		bool selected,
+		bool actionSelected) {
+	if (!isMutualContact()) {
+		return;
+	}
+	(selected || actionSelected
+		? st::ayuContactsMutualIconOver
+		: st::ayuContactsMutualIcon).paint(p, x, y, outerWidth);
+}
+
+bool SelectableContactRow::isMutualContact() const {
+	const auto user = peer()->asUser();
+	return user && (user->flags() & UserDataFlag::MutualContact);
+}
+
 class ContactsListController final
 	: public ContactsBoxController
 	, public base::has_weak_ptr {
@@ -93,6 +151,7 @@ public:
 
 	void rowClicked(not_null<PeerListRow*> row) override;
 	void rowMiddleClicked(not_null<PeerListRow*> row) override;
+	void rowRightActionClicked(not_null<PeerListRow*> row) override;
 	base::unique_qptr<Ui::PopupMenu> rowContextMenu(
 		QWidget *parent,
 		not_null<PeerListRow*> row) override;
@@ -185,6 +244,15 @@ void ContactsListController::rowClicked(not_null<PeerListRow*> row) {
 
 void ContactsListController::rowMiddleClicked(not_null<PeerListRow*> row) {
 	_wheelClicks.fire(row->peer());
+}
+
+void ContactsListController::rowRightActionClicked(
+		not_null<PeerListRow*> row) {
+	if (const auto user = row->peer()->asUser();
+		user && (user->flags() & UserDataFlag::MutualContact)) {
+		delegate()->peerListUiShow()->showToast(
+			tr::ayu_MutualContactInfo(tr::now));
+	}
 }
 
 base::unique_qptr<Ui::PopupMenu> ContactsListController::rowContextMenu(

@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/profile/info_profile_badge.h"
 
+#include "ayu/features/streamer_mode/streamer_mode.h"
 #include "data/data_changes.h"
 #include "data/data_emoji_statuses.h"
 #include "data/data_peer.h"
@@ -22,6 +23,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/text/text_custom_emoji.h"
 #include "main/main_session.h"
 #include "styles/style_info.h"
+
 
 namespace Info::Profile {
 namespace {
@@ -88,6 +90,7 @@ void Badge::setContent(Content content) {
 			return tr::lng_sr_verified_badge(tr::now);
 		case BadgeType::BotVerified:
 			return tr::lng_sr_bot_verified_badge(tr::now);
+		default:
 		case BadgeType::Premium:
 			if (_content.emojiStatusId) {
 				return tr::lng_profile_bot_emoji_status_access(tr::now);
@@ -278,8 +281,18 @@ rpl::producer<Badge::Content> BadgeContentForPeer(not_null<PeerData*> peer) {
 	const auto statusOnlyForPremium = peer->isUser();
 	return rpl::combine(
 		BadgeValue(peer),
-		ShownEmojiStatusIdValue(peer)
-	) | rpl::map([=](BadgeType badge, EmojiStatusId emojiStatusId) {
+		EmojiStatusIdValue(peer),
+		AyuFeatures::StreamerMode::spoilersActiveValue()
+	) | rpl::map([=](
+			BadgeType badge,
+			EmojiStatusId emojiStatusId,
+			bool streamer) {
+		if (streamer) {
+			emojiStatusId = EmojiStatusId();
+			if (badge == BadgeType::Premium) {
+				badge = BadgeType::None;
+			}
+		}
 		if (emojiStatusId.collectible && (badge == BadgeType::Verified)) {
 			return Badge::Content{ BadgeType::Premium, emojiStatusId };
 		}

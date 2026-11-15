@@ -536,7 +536,7 @@ private:
 	void submitTitle();
 	void submitDescription();
 	void deleteWithConfirmation();
-	void deletePeer();
+	void deleteChannel();
 	void editReactions();
 
 	[[nodiscard]] std::optional<Saving> validate() const;
@@ -923,8 +923,6 @@ object_ptr<Ui::RpWidget> Controller::createStickersEdit() {
 		container,
 		tr::lng_group_stickers_description());
 
-	Ui::AddSkip(container, bottomSkip);
-
 	return result;
 }
 
@@ -1101,7 +1099,7 @@ void Controller::fillPrivacyTypeButton() {
 		.usernamesOrder = (_peer->isChannel()
 			? _peer->asChannel()->usernames()
 			: std::vector<QString>()),
-		.noForwards = !_peer->allowsForwarding(),
+		.noForwards = _peer->isAyuNoForwards(),
 		.joinToWrite = (_peer->isMegagroup()
 			&& _peer->asChannel()->joinToWrite()),
 		.requestToJoin = (_peer->isChannel()
@@ -1551,9 +1549,7 @@ void Controller::fillManageSection() {
 		? channel->canEditPreHistoryHidden()
 		: chat->canEditPreHistoryHidden();
 	const auto canEditForum = isChannel
-		? (channel->isMegagroup()
-			&& !channel->isGigagroup()
-			&& channel->amCreator())
+		? (channel->isMegagroup() && channel->amCreator())
 		: chat->amCreator();
 	const auto canEditPermissions = isChannel
 		? channel->canEditPermissions()
@@ -1577,9 +1573,7 @@ void Controller::fillManageSection() {
 		&& isChannel
 		&& channel->canPostMessages();
 	const auto canEditStickers = isChannel && channel->canEditStickers();
-	const auto canDelete = isChannel
-		? channel->canDelete()
-		: chat->amCreator();
+	const auto canDeleteChannel = isChannel && channel->canDelete();
 	const auto canEditColorIndex = isChannel && channel->canEditEmoji();
 	const auto canViewOrEditDiscussionLink = isChannel
 		&& (channel->discussionLink()
@@ -1827,7 +1821,7 @@ void Controller::fillManageSection() {
 		fillCommunitySection();
 	}
 
-	if ((canEditStickers || canDelete) && !communityEligible) {
+	if ((canEditStickers || canDeleteChannel) && !communityEligible) {
 		::AddSkip(_controls.buttonsLayout);
 	}
 
@@ -1835,7 +1829,7 @@ void Controller::fillManageSection() {
 		_controls.buttonsLayout->add(createStickersEdit());
 	}
 
-	if (canDelete) {
+	if (canDeleteChannel) {
 		AddButtonDelete(
 			_controls.buttonsLayout,
 			(_isGroup
@@ -1843,9 +1837,6 @@ void Controller::fillManageSection() {
 				: tr::lng_profile_delete_channel)(),
 			[=]{ deleteWithConfirmation(); }
 		);
-	}
-
-	if (canEditStickers || canDelete) {
 		::AddSkip(_controls.buttonsLayout);
 	}
 }
@@ -2977,7 +2968,7 @@ void Controller::saveSignatures() {
 
 void Controller::saveForwards() {
 	if (!_savingData.noForwards
-		|| *_savingData.noForwards != _peer->allowsForwarding()) {
+		|| *_savingData.noForwards == _peer->isAyuNoForwards()) {
 		return continueSave();
 	}
 	using Flag = MTPmessages_ToggleNoForwards::Flag;
@@ -3069,11 +3060,14 @@ void Controller::savePhoto() {
 }
 
 void Controller::deleteWithConfirmation() {
+	const auto channel = _peer->asChannel();
+	Assert(channel != nullptr);
+
 	const auto text = (_isGroup
 		? tr::lng_sure_delete_group
 		: tr::lng_sure_delete_channel)(tr::now);
 	const auto deleteCallback = crl::guard(this, [=] {
-		deletePeer();
+		deleteChannel();
 	});
 	_navigation->parentController()->show(
 		Ui::MakeConfirmBox({
@@ -3084,24 +3078,18 @@ void Controller::deleteWithConfirmation() {
 		}));
 }
 
-void Controller::deletePeer() {
-	Expects(_peer->isChat() || _peer->isChannel());
+void Controller::deleteChannel() {
+	Expects(_peer->isChannel());
 
-	const auto peer = _peer;
-	const auto chat = peer->asChat();
-	const auto channel = peer->asChannel();
-	const auto migrated = channel ? channel->migrateFrom() : nullptr;
+	const auto channel = _peer->asChannel();
+	const auto chat = channel->migrateFrom();
 
-	const auto session = &peer->session();
+	const auto session = &_peer->session();
 
 	_navigation->parentController()->hideLayer();
-	Core::App().closeChatFromWindows(peer);
+	Core::App().closeChatFromWindows(channel);
 	if (chat) {
-		session->api().deleteConversation(chat, true);
-		return;
-	}
-	if (migrated) {
-		session->api().deleteConversation(migrated, false);
+		session->api().deleteConversation(chat, false);
 	}
 	session->api().request(MTPchannels_DeleteChannel(
 		channel->inputChannel()

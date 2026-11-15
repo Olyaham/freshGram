@@ -132,6 +132,8 @@ public:
 	QRect floatPlayerAvailableRect() override;
 
 	object_ptr<Ui::RpWidget> createTopBarSurrogate(QWidget *parent);
+	[[nodiscard]] not_null<Ui::RpWidget*> topWidget() const;
+	void highlightTopBar();
 
 	[[nodiscard]] bool hasBackButton() const;
 	[[nodiscard]] bool closeByOutsideClick() const;

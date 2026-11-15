@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/main_window.h"
 
 #include "api/api_updates.h"
+#include "ayu/ayu_settings.h"
 #include "storage/localstorage.h"
 #include "platform/platform_specific.h"
 #include "ui/platform/ui_platform_window.h"
@@ -61,6 +62,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QDrag>
 
 #include <kurlmimedata.h>
+
+#include "ayu/ui/ayu_logo.h"
+
 
 namespace Window {
 namespace {
@@ -140,12 +144,15 @@ base::options::toggle OptionDisableTouchbar({
 const char kOptionNewWindowsSizeAsFirst[] = "new-windows-size-as-first";
 const char kOptionDisableTouchbar[] = "touchbar-disabled";
 
-const QImage &Logo() {
-	static const auto result = QImage(u":/gui/art/logo_256.png"_q);
-	return result;
+QImage Logo() {
+	return AyuAssets::currentAppLogo();
 }
 
-const QImage &LogoNoMargin() {
+QImage LogoNoMargin() {
+	return AyuAssets::currentAppLogo();
+}
+
+const QImage &LogoTelegramDefault() {
 	static const auto result = QImage(u":/gui/art/logo_256_no_margin.png"_q);
 	return result;
 }
@@ -216,12 +223,15 @@ QIcon CreateSupportIcon(Main::Session *session) {
 
 QIcon CreateIcon(Main::Session *session, bool returnNullIfDefault) {
 	const auto supportIcon = CreateSupportIcon(session);
-	if (!supportIcon.isNull() || returnNullIfDefault) {
+	if (!supportIcon.isNull()) {
 		return supportIcon;
 	}
 
 	const auto officialIcon = QIcon(
 		Ui::PixmapFromImage(base::duplicate(Logo())));
+	if (!officialIcon.isNull() || returnNullIfDefault) {
+		return officialIcon;
+	}
 
 	if constexpr (!Platform::IsLinux()) {
 		return officialIcon;
@@ -577,6 +587,11 @@ void MainWindow::init() {
 			recountGeometryConstraints();
 		}, lifetime());
 	}
+	AyuSettings::getInstance().framelessWindowChanges(
+	) | rpl::on_next([=](bool) {
+		refreshTitleWidget();
+		recountGeometryConstraints();
+	}, lifetime());
 	refreshTitleWidget();
 	if constexpr (Core::BuildIsCanary) {
 		setupCanaryTitleLabel();
@@ -610,6 +625,7 @@ void MainWindow::handleStateChanged(Qt::WindowState state) {
 		minimizeToTray();
 	}
 	savePosition(state);
+	reassertFramelessHint();
 }
 
 void MainWindow::handleActiveChanged(bool active) {
@@ -624,6 +640,7 @@ void MainWindow::handleActiveChanged(bool active) {
 
 void MainWindow::handleVisibleChanged(bool visible) {
 	if (visible) {
+		reassertFramelessHint();
 		if (_maximizedBeforeHide) {
 			DEBUG_LOG(("Window Pos: Window was maximized before hidding, setting maximized."));
 			setWindowState(Qt::WindowMaximized);
@@ -698,6 +715,19 @@ int MainWindow::computeMinHeight() const {
 }
 
 void MainWindow::refreshTitleWidget() {
+#if !defined Q_OS_WIN && !defined Q_OS_MAC
+	if (AyuSettings::getInstance().framelessWindow()) {
+		setNativeFrame(false);
+		_titleShadow.destroy();
+		if (const auto title = titleWidget()) {
+			title->hide();
+		}
+		if (const auto handle = windowHandle()) {
+			handle->setFlag(Qt::FramelessWindowHint, true);
+		}
+		return;
+	}
+#endif
 	if (Ui::Platform::NativeWindowFrameSupported()
 		&& Core::App().settings().nativeWindowFrame()) {
 		setNativeFrame(true);
@@ -709,6 +739,25 @@ void MainWindow::refreshTitleWidget() {
 		setNativeFrame(false);
 		_titleShadow.destroy();
 	}
+	if (const auto title = titleWidget()) {
+		title->show();
+	}
+}
+
+void MainWindow::reassertFramelessHint() {
+#if !defined Q_OS_WIN && !defined Q_OS_MAC
+	if (!AyuSettings::getInstance().framelessWindow()) {
+		return;
+	}
+	InvokeQueued(this, [=] {
+		if (!AyuSettings::getInstance().framelessWindow()) {
+			return;
+		}
+		if (const auto handle = windowHandle()) {
+			handle->setFlag(Qt::FramelessWindowHint, true);
+		}
+	});
+#endif
 }
 
 void MainWindow::setupCanaryTitleLabel() {
@@ -935,7 +984,7 @@ void MainWindow::updateTitle() {
 		: Dialogs::Key();
 	const auto thread = key ? key.thread() : nullptr;
 	if (!thread) {
-		setTitle((user.isEmpty() ? u"Telegram"_q : user) + added + suffix);
+		setTitle((user.isEmpty() ? u"freshGram"_q : user) + added + suffix);
 		return;
 	}
 	const auto history = thread->owningHistory();

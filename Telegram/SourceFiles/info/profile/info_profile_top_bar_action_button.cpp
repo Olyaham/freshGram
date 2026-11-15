@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/profile/info_profile_top_bar_action_button.h"
+#include "ayu/ui/fagram/fagram_design.h"
 
 #include "ui/effects/animation_value.h"
 #include "ui/effects/ripple_animation.h"
@@ -72,6 +73,12 @@ void TopBarActionButton::toggle(bool state) {
 	}
 	_toggleState = state;
 	const auto &lottie = _toggleState ? _onLottie : _offLottie;
+	if (lottie.isEmpty()) {
+		_icon = _toggleState ? _onIcon : _offIcon;
+		_lottie = nullptr;
+		update();
+		return;
+	}
 	setupLottie(lottie);
 	_lottie->animate([=] {
 		update();
@@ -124,7 +131,7 @@ void TopBarActionButton::paintEvent(QPaintEvent *e) {
 	p.setBrush(_bgColor);
 	{
 		auto hq = PainterHighQualityEnabler(p);
-		p.drawRoundedRect(rect(), st::boxRadius, st::boxRadius);
+		p.drawRoundedRect(rect(), cornerRadius(), cornerRadius());
 
 		const auto hovered = _rippleColor
 			? _overAnimation.value(isOver() ? 1. : 0.)
@@ -132,7 +139,7 @@ void TopBarActionButton::paintEvent(QPaintEvent *e) {
 		if (hovered > 0.) {
 			p.setOpacity(progress * hovered);
 			p.setBrush(*_rippleColor);
-			p.drawRoundedRect(rect(), st::boxRadius, st::boxRadius);
+			p.drawRoundedRect(rect(), cornerRadius(), cornerRadius());
 			p.setOpacity(progress);
 		}
 	}
@@ -188,9 +195,10 @@ void TopBarActionButton::paintEvent(QPaintEvent *e) {
 	p.scale(textScale, textScale);
 	p.translate(-textCenter);
 
+	const auto sides = FA::Ui::Enabled() ? cornerRadius() : 0;
 	const auto elidedText = st::infoProfileTopBarActionButtonFont->elided(
 		_text,
-		textRect.width(),
+		std::max(textRect.width() - sides, 0),
 		Qt::ElideMiddle);
 	p.drawText(textRect, elidedText, style::al_top);
 }
@@ -210,8 +218,12 @@ void TopBarActionButton::onStateChanged(
 	}
 }
 
+int TopBarActionButton::cornerRadius() const {
+	return FA::Ui::Enabled() ? (height() / 2) : st::boxRadius;
+}
+
 QImage TopBarActionButton::prepareRippleMask() const {
-	return Ui::RippleAnimation::RoundRectMask(size(), st::boxRadius);
+	return Ui::RippleAnimation::RoundRectMask(size(), cornerRadius());
 }
 
 QPoint TopBarActionButton::prepareRippleStartPosition() const {

@@ -21,8 +21,68 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QMutex>
 #include <QtSvg/QSvgRenderer>
 
+#include "ayu/ayu_settings.h"
+#include "ayu/ayu_ui_settings.h"
+#include "ayu/ui/ayu_userpic.h"
+
+
 namespace Ui {
 namespace {
+
+[[nodiscard]] QColor UserpicBgColor() {
+	auto bg = QColor(st::sideBarBg->c);
+	const style::color *references[] = {
+		&st::windowBg,
+		&st::dialogsBgOver,
+		&st::dialogsBgActive,
+	};
+	auto highest = 0.f;
+	auto closest = 1.f;
+	for (const auto reference : references) {
+		const auto lightness = float(QColor((*reference)->c).lightnessF());
+		highest = std::max(highest, lightness);
+		closest = std::min(closest, std::abs(lightness - float(bg.lightnessF())));
+	}
+	if (highest >= 0.5f || closest >= 0.05f) {
+		return bg;
+	}
+	bg.setHslF(
+		std::max(float(bg.hslHueF()), 0.f),
+		bg.hslSaturationF(),
+		std::min(highest + 0.13f, 1.f));
+	return bg;
+}
+
+
+[[nodiscard]] QBrush GradientBrush(
+		int y,
+		int size,
+		const style::color &color1,
+		const style::color &color2) {
+	auto gradient = QLinearGradient(0, y, 0, y + size);
+	gradient.setStops({
+		{ 0., color1->c },
+		{ 1., color2->c }
+	});
+	return QBrush(gradient);
+}
+
+[[nodiscard]] QBrush SpecialUserpicBg(
+		int y,
+		int size,
+		const style::color &color1,
+		const style::color &color2) {
+	return AyuUiSettings::isTelegramDesign()
+		? GradientBrush(y, size, color1, color2)
+		: QBrush(UserpicBgColor());
+}
+
+[[nodiscard]] const style::color &SpecialUserpicFg(
+		const style::color &telegram) {
+	return AyuUiSettings::isTelegramDesign()
+		? telegram
+		: st::windowBgActive;
+}
 
 [[nodiscard]] bool IsExternal(const QString &name) {
 	return !name.isEmpty()
@@ -55,7 +115,8 @@ void PaintSavedMessagesInner(
 	// X XX          XX X   |      |
 	// XX              XX  ---    ---
 
-	const auto thinkness = base::SafeRound(size * 0.055);
+	const auto thinkness = base::SafeRound(
+		size * (AyuUiSettings::isTelegramDesign() ? 0.055 : 0.045));
 	const auto increment = int(thinkness) % 2 + (size % 2);
 	const auto width = base::SafeRound(size * 0.15) * 2 + increment;
 	const auto height = base::SafeRound(size * 0.19) * 2 + increment;
@@ -302,30 +363,24 @@ void EmptyUserpic::paint(
 	font.setPixelSize(fontsize);
 
 	PainterHighQualityEnabler hq(p);
-	{
-		auto gradient = QLinearGradient(x, y, x, y + size);
-		gradient.setStops({
-			{ 0., _colors.color1->c },
-			{ 1., _colors.color2->c }
-		});
-		p.setBrush(gradient);
-	}
+	p.setBrush(SpecialUserpicBg(y, size, _colors.color1, _colors.color2));
 	p.setPen(Qt::NoPen);
 	paintBackground();
 
+	const auto &fg = SpecialUserpicFg(st::historyPeerUserpicFg);
 	if (IsExternal(_string)) {
-		PaintExternalMessagesInner(p, x, y, size, st::historyPeerUserpicFg);
+		PaintExternalMessagesInner(p, x, y, size, fg);
 	} else if (IsInaccessible(_string)) {
 		PaintInaccessibleAccountInner(
 			p,
 			x,
 			y,
 			size,
-			st::historyPeerUserpicFg);
+			fg);
 	} else {
 		p.setFont(font);
 		p.setBrush(Qt::NoBrush);
-		p.setPen(st::historyPeerUserpicFg);
+		p.setPen(fg);
 		p.drawText(
 			QRect(x, y, size, size),
 			_string,
@@ -340,7 +395,7 @@ void EmptyUserpic::paintCircle(
 		int outerWidth,
 		int size) const {
 	paint(p, x, y, outerWidth, size, [&] {
-		p.drawEllipse(x, y, size, size);
+		AyuUserpic::PaintShape(p, x, y, size);
 	});
 }
 
@@ -352,7 +407,11 @@ void EmptyUserpic::paintRounded(
 		int size,
 		int radius) const {
 	paint(p, x, y, outerWidth, size, [&] {
-		p.drawRoundedRect(x, y, size, size, radius, radius);
+		if (AyuSettings::getInstance().singleCornerRadius()) {
+			AyuUserpic::PaintShape(p, x, y, size);
+		} else {
+			p.drawRoundedRect(x, y, size, size, radius, radius);
+		}
 	});
 }
 
@@ -363,7 +422,7 @@ void EmptyUserpic::paintSquare(
 		int outerWidth,
 		int size) const {
 	paint(p, x, y, outerWidth, size, [&] {
-		p.fillRect(x, y, size, size, p.brush());
+		AyuUserpic::PaintShape(p, x, y, size);
 	});
 }
 
@@ -374,7 +433,11 @@ void EmptyUserpic::paintMonoforum(
 		int outerWidth,
 		int size) const {
 	paint(p, x, y, outerWidth, size, [&] {
-		PaintMonoforumShape(p, QRect(x, y, size, size));
+		if (AyuSettings::getInstance().singleCornerRadius()) {
+			AyuUserpic::PaintShape(p, x, y, size);
+		} else {
+			PaintMonoforumShape(p, QRect(x, y, size, size));
+		}
 	});
 }
 
@@ -384,13 +447,13 @@ void EmptyUserpic::PaintSavedMessages(
 		int y,
 		int outerWidth,
 		int size) {
-	auto bg = QLinearGradient(x, y, x, y + size);
-	bg.setStops({
-		{ 0., st::historyPeerSavedMessagesBg->c },
-		{ 1., st::historyPeerSavedMessagesBg2->c }
-	});
-	const auto &fg = st::historyPeerUserpicFg;
-	PaintSavedMessages(p, x, y, outerWidth, size, QBrush(bg), fg);
+	const auto bg = SpecialUserpicBg(
+		y,
+		size,
+		st::historyPeerSavedMessagesBg,
+		st::historyPeerSavedMessagesBg2);
+	const auto &fg = SpecialUserpicFg(st::historyPeerUserpicFg);
+	PaintSavedMessages(p, x, y, outerWidth, size, bg, fg);
 }
 
 void EmptyUserpic::PaintSavedMessages(
@@ -406,7 +469,7 @@ void EmptyUserpic::PaintSavedMessages(
 	PainterHighQualityEnabler hq(p);
 	p.setBrush(std::move(bg));
 	p.setPen(Qt::NoPen);
-	p.drawEllipse(x, y, size, size);
+	AyuUserpic::PaintShape(p, x, y, size);
 
 	PaintSavedMessagesInner(p, x, y, size, fg);
 }
@@ -423,13 +486,13 @@ void EmptyUserpic::PaintRepliesMessages(
 		int y,
 		int outerWidth,
 		int size) {
-	auto bg = QLinearGradient(x, y, x, y + size);
-	bg.setStops({
-		{ 0., st::historyPeerSavedMessagesBg->c },
-		{ 1., st::historyPeerSavedMessagesBg2->c }
-	});
-	const auto &fg = st::historyPeerUserpicFg;
-	PaintRepliesMessages(p, x, y, outerWidth, size, QBrush(bg), fg);
+	const auto bg = SpecialUserpicBg(
+		y,
+		size,
+		st::historyPeerSavedMessagesBg,
+		st::historyPeerSavedMessagesBg2);
+	const auto &fg = SpecialUserpicFg(st::historyPeerUserpicFg);
+	PaintRepliesMessages(p, x, y, outerWidth, size, bg, fg);
 }
 
 void EmptyUserpic::PaintRepliesMessages(
@@ -445,7 +508,7 @@ void EmptyUserpic::PaintRepliesMessages(
 	PainterHighQualityEnabler hq(p);
 	p.setBrush(bg);
 	p.setPen(Qt::NoPen);
-	p.drawEllipse(x, y, size, size);
+	AyuUserpic::PaintShape(p, x, y, size);
 
 	PaintRepliesMessagesInner(p, x, y, size, fg);
 }
@@ -462,13 +525,13 @@ void EmptyUserpic::PaintHiddenAuthor(
 		int y,
 		int outerWidth,
 		int size) {
-	auto bg = QLinearGradient(x, y, x, y + size);
-	bg.setStops({
-		{ 0., st::premiumButtonBg2->c },
-		{ 1., st::premiumButtonBg3->c },
-	});
-	const auto &fg = st::premiumButtonFg;
-	PaintHiddenAuthor(p, x, y, outerWidth, size, QBrush(bg), fg);
+	const auto bg = SpecialUserpicBg(
+		y,
+		size,
+		st::premiumButtonBg2,
+		st::premiumButtonBg3);
+	const auto &fg = SpecialUserpicFg(st::premiumButtonFg);
+	PaintHiddenAuthor(p, x, y, outerWidth, size, bg, fg);
 }
 
 void EmptyUserpic::PaintHiddenAuthor(
@@ -484,7 +547,7 @@ void EmptyUserpic::PaintHiddenAuthor(
 	PainterHighQualityEnabler hq(p);
 	p.setBrush(bg);
 	p.setPen(Qt::NoPen);
-	p.drawEllipse(x, y, size, size);
+	AyuUserpic::PaintShape(p, x, y, size);
 
 	PaintHiddenAuthorInner(p, x, y, size, fg);
 }
@@ -495,13 +558,13 @@ void EmptyUserpic::PaintMyNotes(
 		int y,
 		int outerWidth,
 		int size) {
-	auto bg = QLinearGradient(x, y, x, y + size);
-	bg.setStops({
-		{ 0., st::historyPeerSavedMessagesBg->c },
-		{ 1., st::historyPeerSavedMessagesBg2->c }
-	});
-	const auto &fg = st::historyPeerUserpicFg;
-	PaintMyNotes(p, x, y, outerWidth, size, QBrush(bg), fg);
+	const auto bg = SpecialUserpicBg(
+		y,
+		size,
+		st::historyPeerSavedMessagesBg,
+		st::historyPeerSavedMessagesBg2);
+	const auto &fg = SpecialUserpicFg(st::historyPeerUserpicFg);
+	PaintMyNotes(p, x, y, outerWidth, size, bg, fg);
 }
 
 void EmptyUserpic::PaintMyNotes(
@@ -517,7 +580,7 @@ void EmptyUserpic::PaintMyNotes(
 	PainterHighQualityEnabler hq(p);
 	p.setBrush(bg);
 	p.setPen(Qt::NoPen);
-	p.drawEllipse(x, y, size, size);
+	AyuUserpic::PaintShape(p, x, y, size);
 
 	PaintMyNotesInner(p, x, y, size, fg);
 }
