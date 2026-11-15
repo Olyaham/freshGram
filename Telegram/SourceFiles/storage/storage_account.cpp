@@ -71,6 +71,7 @@ constexpr auto kMultiDraftTag = quint64(0xFFFF'FFFF'FFFF'FF03ULL);
 constexpr auto kMultiDraftCursorsTag = quint64(0xFFFF'FFFF'FFFF'FF04ULL);
 constexpr auto kRichDraftsTag = quint64(0xFFFF'FFFF'FFFF'FF05ULL);
 constexpr auto kDraftsTag2 = quint64(0xFFFF'FFFF'FFFF'FF06ULL);
+constexpr auto kWalletEngineFormatVersion = quint32(1);
 
 enum { // Local Storage Keys
 	lskUserMap = 0x00,
@@ -301,6 +302,9 @@ base::flat_set<QString> Account::collectGoodNames() const {
 	for (const auto &[key, value] : _botStoragesMap) {
 		push(value);
 	}
+	for (const auto &[key, value] : _walletEngineStoragesMap) {
+		push(value);
+	}
 	for (const auto &value : keys) {
 		push(value);
 	}
@@ -368,6 +372,9 @@ Account::ReadMapResult Account::readMapWith(
 	quint64 roundPlaceholderKey = 0;
 	quint64 inlineBotsDownloadsKey = 0;
 	quint64 mediaLastPlaybackPositionsKey = 0;
+	quint64 walletLegacyKey = 0;
+	quint64 walletEngineLegacyKey = 0;
+	base::flat_map<QString, FileKey> walletEngineStoragesMap;
 	QByteArray webviewStorageTokenBots, webviewStorageTokenOther;
 	while (!map.stream.atEnd()) {
 		quint32 keyType;
@@ -506,10 +513,11 @@ Account::ReadMapResult Account::readMapWith(
 				botStoragesNotReadMap.emplace(peerId, true);
 			}
 		} break;
-		case lskWalletKey:
+		case lskWalletKey: {
+			map.stream >> walletLegacyKey;
+		} break;
 		case lskWalletEngineKey: {
-			auto walletKey = FileKey();
-			map.stream >> walletKey;
+			map.stream >> walletEngineLegacyKey;
 		} break;
 		case lskWalletEngineStorages: {
 			quint32 count = 0;
@@ -521,6 +529,7 @@ Account::ReadMapResult Account::readMapWith(
 				if (!CheckStreamStatus(map.stream)) {
 					return ReadMapResult::Failed;
 				}
+				walletEngineStoragesMap.emplace(entryKey, key);
 			}
 		} break;
 		default:
@@ -539,6 +548,7 @@ Account::ReadMapResult Account::readMapWith(
 	_draftsNotReadMap = draftsNotReadMap;
 	_botStoragesMap = botStoragesMap;
 	_botStoragesNotReadMap = botStoragesNotReadMap;
+	_walletEngineStoragesMap = walletEngineStoragesMap;
 
 	_prefsKey = prefsKey;
 	_locationsKey = locationsKey;
@@ -573,6 +583,14 @@ Account::ReadMapResult Account::readMapWith(
 		writeMapDelayed();
 	} else {
 		_mapChanged = false;
+	}
+	if (walletLegacyKey) {
+		ClearKey(walletLegacyKey, _basePath);
+		writeMapDelayed();
+	}
+	if (walletEngineLegacyKey) {
+		ClearKey(walletEngineLegacyKey, _basePath);
+		writeMapDelayed();
 	}
 
 	if (_prefsKey) {
@@ -687,6 +705,12 @@ void Account::writeMap() {
 	if (_inlineBotsDownloadsKey) mapSize += sizeof(quint32) + sizeof(quint64);
 	if (_mediaLastPlaybackPositionsKey) mapSize += sizeof(quint32) + sizeof(quint64);
 	if (!_botStoragesMap.empty()) mapSize += sizeof(quint32) * 2 + _botStoragesMap.size() * sizeof(quint64) * 2;
+	if (!_walletEngineStoragesMap.empty()) {
+		mapSize += sizeof(quint32) * 2;
+		for (const auto &[key, value] : _walletEngineStoragesMap) {
+			mapSize += sizeof(quint64) + Serialize::stringSize(key);
+		}
+	}
 
 	EncryptedDescriptor mapData(mapSize);
 	if (!self.isEmpty()) {
@@ -772,6 +796,14 @@ void Account::writeMap() {
 		mapData.stream << quint32(lskMediaLastPlaybackPositions);
 		mapData.stream << quint64(_mediaLastPlaybackPositionsKey);
 	}
+	if (!_walletEngineStoragesMap.empty()) {
+		mapData.stream
+			<< quint32(lskWalletEngineStorages)
+			<< quint32(_walletEngineStoragesMap.size());
+		for (const auto &[key, value] : _walletEngineStoragesMap) {
+			mapData.stream << quint64(value) << key;
+		}
+	}
 	if (!_botStoragesMap.empty()) {
 		mapData.stream << quint32(lskBotStorages) << quint32(_botStoragesMap.size());
 		for (const auto &[key, value] : _botStoragesMap) {
@@ -812,6 +844,7 @@ void Account::reset() {
 	_roundPlaceholderKey = 0;
 	_inlineBotsDownloadsKey = 0;
 	_mediaLastPlaybackPositionsKey = 0;
+	_walletEngineStoragesMap.clear();
 	_oldMapVersion = 0;
 	_fileLocations.clear();
 	_fileLocationPairs.clear();
@@ -3711,6 +3744,88 @@ QByteArray Account::readBotStorage(PeerId botId) {
 	return result;
 }
 
+WalletEngineValue Account::readWalletEngineValue(const QString &key) {
+	const auto i = _walletEngineStoragesMap.find(key);
+	if (i == _walletEngineStoragesMap.cend()) {
+		return { .state = WalletEngineValue::State::Absent };
+	}
+	FileReadDescriptor file;
+	if (!ReadEncryptedFile(file, i->second, _basePath, _localKey)) {
+		return { .state = WalletEngineValue::State::Broken };
+	}
+	quint32 formatVersion = 0;
+	file.stream >> formatVersion;
+	if (!CheckStreamStatus(file.stream)
+		|| formatVersion > kWalletEngineFormatVersion) {
+		return { .state = WalletEngineValue::State::Broken };
+	}
+	auto bytes = QByteArray();
+	file.stream >> bytes;
+	if (!CheckStreamStatus(file.stream)) {
+		return { .state = WalletEngineValue::State::Broken };
+	}
+	return { .state = WalletEngineValue::State::Read, .bytes = bytes };
+}
+
+bool Account::writeWalletEngineValue(
+		const QString &key,
+		const QByteArray &bytes) {
+	auto i = _walletEngineStoragesMap.find(key);
+	const auto created = (i == _walletEngineStoragesMap.cend());
+	if (created) {
+		i = _walletEngineStoragesMap.emplace(
+			key,
+			GenerateKey(_basePath)).first;
+	}
+	const auto size = quint32(sizeof(quint32))
+		+ quint32(Serialize::bytearraySize(bytes));
+	EncryptedDescriptor data(size);
+	data.stream << quint32(kWalletEngineFormatVersion) << bytes;
+	auto written = false;
+	{
+		FileWriteDescriptor file(i->second, _basePath, true);
+		file.writeEncrypted(data, _localKey);
+		written = file.finish();
+	}
+	if (!written) {
+		if (created) {
+			_walletEngineStoragesMap.erase(i);
+		}
+		return false;
+	}
+	if (created) {
+		_mapChanged = true;
+		writeMap();
+		Sync();
+	}
+	return true;
+}
+
+bool Account::removeWalletEngineValue(const QString &key) {
+	const auto i = _walletEngineStoragesMap.find(key);
+	if (i == _walletEngineStoragesMap.cend()) {
+		return false;
+	}
+	const auto fileKey = i->second;
+	_walletEngineStoragesMap.erase(i);
+	_mapChanged = true;
+	writeMap();
+	Sync();
+	ClearKey(fileKey, _basePath);
+	return true;
+}
+
+std::vector<QString> Account::walletEngineStorageKeys(
+		const QString &prefix) const {
+	auto result = std::vector<QString>();
+	for (const auto &[key, fileKey] : _walletEngineStoragesMap) {
+		if (key.startsWith(prefix)) {
+			result.push_back(key);
+		}
+	}
+	return result;
+}
+
 bool Account::encrypt(
 		const void *src,
 		void *dst,
@@ -3862,6 +3977,22 @@ std::optional<bool> Account::readPrefImpl<bool>(std::string_view key) {
 template <>
 void Account::writePrefImpl<bool>(std::string_view key, bool value) {
 	writePrefGeneric(key, value ? "\x1"_q : QByteArray());
+}
+
+template <>
+std::optional<QString> Account::readPrefImpl<QString>(
+		std::string_view key) {
+	if (const auto data = readPrefGeneric(key)) {
+		return QString::fromUtf8(*data);
+	}
+	return {};
+}
+
+template <>
+void Account::writePrefImpl<QString>(
+		std::string_view key,
+		QString value) {
+	writePrefGeneric(key, value.toUtf8());
 }
 
 } // namespace Storage

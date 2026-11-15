@@ -1018,6 +1018,13 @@ not_null<BackgroundEmojiData*> ChatStyle::backgroundEmojiData(
 	return &_backgroundEmojis[id];
 }
 
+not_null<Wallet::CardAngle*> ChatStyle::gramCardAngle() const {
+	if (!_gramCardAngle) {
+		_gramCardAngle = std::make_unique<Wallet::CardAngle>();
+	}
+	return _gramCardAngle.get();
+}
+
 not_null<Text::QuotePaintCache*> ChatStyle::coloredQuoteCache(
 		bool selected,
 		uint8 colorIndex) const {

@@ -30,6 +30,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "passport/passport_encryption.h"
 #include "passport/passport_panel_edit_contact.h"
 #include "settings/sections/settings_privacy_security.h"
+#include "ui/layers/show.h"
 #include "styles/style_layers.h"
 #include "styles/style_passcode_box.h"
 #include "base/qt/qt_common_adapters.h"
@@ -44,16 +45,30 @@ enum class PasswordErrorType {
 
 void SetCloudPassword(
 		not_null<Ui::GenericBox*> box,
-		not_null<Main::Session*> session) {
+		not_null<Main::Session*> session,
+		std::shared_ptr<Ui::Show> show) {
+	if (show && !show->valid()) {
+		return;
+	}
 	session->api().cloudPassword().state(
 	) | rpl::on_next([=] {
+		if (show && !show->valid()) {
+			return;
+		}
 		using namespace Settings;
 		const auto weak = base::make_weak(box);
 		if (CheckEditCloudPassword(session)) {
-			box->getDelegate()->show(
-				EditCloudPasswordBox(session));
+			if (show) {
+				show->showBox(EditCloudPasswordBox(session));
+			} else {
+				box->getDelegate()->show(EditCloudPasswordBox(session));
+			}
 		} else {
-			box->getDelegate()->show(CloudPasswordAppOutdatedBox());
+			if (show) {
+				show->showBox(CloudPasswordAppOutdatedBox());
+			} else {
+				box->getDelegate()->show(CloudPasswordAppOutdatedBox());
+			}
 		}
 		if (weak) {
 			weak->closeBox();
@@ -65,7 +80,8 @@ void TransferPasswordError(
 		not_null<Ui::GenericBox*> box,
 		not_null<Main::Session*> session,
 		TextWithEntities &&about,
-		PasswordErrorType error) {
+		PasswordErrorType error,
+		std::shared_ptr<Ui::Show> show) {
 	box->setTitle(tr::lng_rights_transfer_check());
 	box->setWidth(st::transferCheckWidth);
 
@@ -92,7 +108,7 @@ void TransferPasswordError(
 		box->addButton(tr::lng_box_ok(), [=] { box->closeBox(); });
 	} else {
 		box->addButton(tr::lng_rights_transfer_set_password(), [=] {
-			SetCloudPassword(box, session);
+			SetCloudPassword(box, session, show);
 		});
 		box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
 	}
@@ -257,6 +273,12 @@ bool PasscodeBox::currentlyHave() const {
 
 bool PasscodeBox::onlyCheckCurrent() const {
 	return _turningOff || _cloudFields.customCheckCallback;
+}
+
+void PasscodeBox::showFinished() {
+	if (const auto animate = base::take(_headerAnimate)) {
+		animate();
+	}
 }
 
 void PasscodeBox::prepare() {
@@ -1480,7 +1502,8 @@ RecoveryEmailValidation ConfirmRecoveryEmail(
 [[nodiscard]] object_ptr<Ui::GenericBox> PrePasswordErrorBox(
 		const QString &error,
 		not_null<Main::Session*> session,
-		TextWithEntities &&about) {
+		TextWithEntities &&about,
+		std::shared_ptr<Ui::Show> show) {
 	const auto type = [&] {
 		if (error == u"PASSWORD_MISSING"_q) {
 			return PasswordErrorType::NoPassword;
@@ -1498,5 +1521,6 @@ RecoveryEmailValidation ConfirmRecoveryEmail(
 		TransferPasswordError,
 		session,
 		std::move(about),
-		type);
+		type,
+		std::move(show));
 }

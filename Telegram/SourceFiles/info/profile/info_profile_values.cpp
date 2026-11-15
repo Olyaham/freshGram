@@ -322,6 +322,10 @@ rpl::producer<TextWithEntities> PhoneValue(not_null<UserData*> user) {
 	});
 }
 
+QString PublicLinkByPhone(not_null<UserData*> user) {
+	return user->session().createInternalLinkFull('+' + user->phone());
+}
+
 rpl::producer<TextWithEntities> PhoneOrHiddenValue(not_null<UserData*> user) {
 	return rpl::combine(
 		PhoneValue(user),
@@ -940,6 +944,21 @@ rpl::producer<EmojiStatusId> EmojiStatusIdValue(not_null<PeerData*> peer) {
 		peer,
 		Data::PeerUpdate::Flag::EmojiStatus
 	) | rpl::map([=] { return peer->emojiStatusId(); });
+}
+
+rpl::producer<EmojiStatusId> ShownEmojiStatusIdValue(
+		not_null<PeerData*> peer) {
+	if (peer->isChat()) {
+		return rpl::single(EmojiStatusId());
+	}
+	return rpl::merge(
+		EmojiStatusIdValue(peer) | rpl::to_empty,
+		peer->barSettingsValue() | rpl::to_empty
+	) | rpl::map([=] {
+		return peer->hideEmojiStatus()
+			? EmojiStatusId()
+			: peer->emojiStatusId();
+	}) | rpl::distinct_until_changed();
 }
 
 namespace {

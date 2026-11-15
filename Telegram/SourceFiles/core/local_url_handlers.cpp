@@ -87,6 +87,7 @@ namespace Core {
 namespace {
 
 using Match = qthelp::RegularExpressionMatch;
+constexpr auto kGetPremiumLocal = "internal:tme_getpremium"_cs;
 
 class PersonalChannelController final : public PeerListController {
 public:
@@ -2133,6 +2134,12 @@ QString TryConvertUrlToLocal(QString url) {
 		}
 	}
 	return url;
+}
+
+bool IsGetPremiumLocalUrl(const QString &url) {
+	const auto prefix = kGetPremiumLocal.utf16();
+	return url.startsWith(prefix, Qt::CaseInsensitive)
+		&& ((url.size() == prefix.size()) || (url[prefix.size()] == '?'));
 }
 
 bool IsMiniAppUrl(const QString &url) {

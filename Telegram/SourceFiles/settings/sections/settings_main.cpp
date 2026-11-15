@@ -1344,6 +1344,14 @@ void OpenFaq(base::weak_ptr<Window::SessionController> weak) {
 		}));
 }
 
+void OpenFeatures(base::weak_ptr<Window::SessionController> weak) {
+	HiddenUrlClickHandler::OpenTranslated(
+		tr::lng_telegram_features_url,
+		QVariant::fromValue(ClickHandlerContext{
+			.sessionWindow = weak,
+		}));
+}
+
 void OpenAskQuestionConfirm(not_null<Window::SessionController*> window) {
 	const auto requestId = std::make_shared<mtpRequestId>();
 	const auto sure = [=](Fn<void()> close) {

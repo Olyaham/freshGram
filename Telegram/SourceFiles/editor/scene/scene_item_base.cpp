@@ -68,6 +68,18 @@ bool NumberedItem::isRemovedStatus() const {
 	return _status == Status::Removed;
 }
 
+ItemAction *NumberedItem::asAction() {
+	return nullptr;
+}
+
+ItemAnimated *NumberedItem::asAnimated() {
+	return nullptr;
+}
+
+VideoClip *NumberedItem::videoClip() {
+	return nullptr;
+}
+
 void NumberedItem::save(SaveState state) {
 }
 
@@ -120,6 +132,21 @@ QRectF ItemBase::innerRect() const {
 	const auto &hSize = _horizontalSize;
 	const auto &vSize = _verticalSize;
 	return QRectF(-hSize / 2, -vSize / 2, hSize, vSize);
+}
+
+QRectF ItemBase::fittedRect(QSizeF size) const {
+	const auto rect = contentRect();
+	if (size.isEmpty()) {
+		return rect;
+	}
+	const auto fitted = size.scaled(rect.size(), Qt::KeepAspectRatio);
+	return QRectF(rect.topLeft(), fitted).translated(
+		(rect.width() - fitted.width()) / 2.,
+		(rect.height() - fitted.height()) / 2.);
+}
+
+QRectF ItemBase::visibleRect() const {
+	return contentRect();
 }
 
 void ItemBase::paint(
@@ -257,6 +284,9 @@ void ItemBase::contextMenuEvent(QGraphicsSceneContextMenuEvent *event) {
 	_menu->popup(event->screenPos());
 }
 
+void ItemBase::fillContextMenu(not_null<Ui::PopupMenu*> menu) {
+}
+
 void ItemBase::performForSelectedItems(Action action) {
 	if (const auto s = scene()) {
 		for (const auto item : s->selectedItems()) {
@@ -265,6 +295,10 @@ void ItemBase::performForSelectedItems(Action action) {
 			}
 		}
 	}
+}
+
+bool ItemBase::flippable() const {
+	return true;
 }
 
 void ItemBase::actionFlip() {
@@ -295,6 +329,17 @@ void ItemBase::actionDuplicate() {
 
 void ItemBase::raiseToTop() {
 	setZValue((*_lastZ)++);
+}
+
+bool ItemBase::sceneEvent(QEvent *event) {
+	if (event->type() == QEvent::UngrabMouse) {
+		_handle = HandleType::None;
+	}
+	return NumberedItem::sceneEvent(event);
+}
+
+void ItemBase::keyReleaseEvent(QKeyEvent *e) {
+	NumberedItem::keyReleaseEvent(e);
 }
 
 void ItemBase::keyPressEvent(QKeyEvent *e) {

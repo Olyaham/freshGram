@@ -2897,6 +2897,14 @@ void Panel::openExternalLink(const QJsonObject &args) {
 	}
 }
 
+void Panel::requestOpenLink(const QString &url, Fn<void()> open) {
+	if (allowOpenLink()) {
+		open();
+	} else {
+		confirmExternalLink(url, std::move(open));
+	}
+}
+
 void Panel::confirmExternalLink(const QString &url, Fn<void()> open) {
 	if (!_webview) {
 		return;

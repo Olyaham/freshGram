@@ -18,12 +18,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/delayed_activation.h"
 #include "ui/chat/attach/attach_extensions.h"
 #include "main/main_session.h"
+#include "main/main_account.h"
+#include "main/main_app_config.h"
+#include "main/main_domain.h"
 #include "mainwindow.h"
+#include "lang/lang_keys.h"
+#include "ui/toast/toast.h"
 
 #include <QtWidgets/QFileDialog>
+#include <QtWidgets/QApplication>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QStandardPaths>
 #include <QtGui/QDesktopServices>
+
+#include <array>
 
 bool filedialogGetSaveFile(
 		QPointer<QWidget> parent,
@@ -124,6 +132,49 @@ QString filedialogNextFilename(
 
 namespace File {
 
+bool IsUrlSchemeAllowed(const QString &scheme) {
+	static const auto kSchemes = std::array{
+		u"http"_q,
+		u"https"_q,
+		u"ftp"_q,
+		u"itmss"_q,
+		u"mailto"_q,
+		u"tel"_q,
+		u"tg"_q,
+		u"ton"_q,
+		u"tonsite"_q,
+	};
+	if (ranges::contains(kSchemes, scheme)) {
+		return true;
+	}
+	if (scheme.size() <= 1
+		|| scheme.compare(u"file"_q, Qt::CaseInsensitive) == 0
+		|| scheme.compare(u"webdavs"_q, Qt::CaseInsensitive) == 0
+		|| !Core::IsAppLaunched()) {
+		return false;
+	}
+	for (const auto &[index, account] : Core::App().domain().accounts()) {
+		const auto protocols = account->appConfig().get<std::vector<QString>>(
+			"web_app_allowed_protocols",
+			{});
+		if (ranges::any_of(protocols, [&](const QString &protocol) {
+			return scheme.compare(protocol, Qt::CaseInsensitive) == 0;
+		})) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void ShowUnsupportedUrl() {
+	const auto text = tr::lng_open_link_unsupported(tr::now);
+	if (const auto parent = QApplication::activeWindow()) {
+		Ui::Toast::Show(parent, text);
+	} else {
+		Ui::Toast::Show(text);
+	}
+}
+
 void OpenUrl(const QString &url) {
 	OpenUrlWithOwnAutoLogin(UrlWithoutWebAuthTokens(url));
 }
@@ -148,6 +199,19 @@ void OpenWith(const QString &filepath) {
 			Ui::PreventDelayedActivation();
 			if (!Platform::File::UnsafeShowOpenWith(filepath)) {
 				Platform::File::UnsafeLaunch(filepath);
+			}
+		}
+	});
+}
+
+void OpenWith(const QString &filepath, Fn<void()> fallback) {
+	Expects(fallback != nullptr);
+
+	InvokeQueued(QCoreApplication::instance(), [=] {
+		if (!Platform::File::UnsafeShowOpenWithDropdown(filepath)) {
+			Ui::PreventDelayedActivation();
+			if (!Platform::File::UnsafeShowOpenWith(filepath)) {
+				fallback();
 			}
 		}
 	});

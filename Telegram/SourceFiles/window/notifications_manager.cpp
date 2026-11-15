@@ -657,6 +657,87 @@ void System::clearIncomingFromSublist(
 	_whenAlerts.remove(sublist);
 }
 
+void System::clearReadFromTopic(
+		not_null<Data::ForumTopic*> topic,
+		MsgId readTillId) {
+	clearReadIncoming(topic, [=](not_null<HistoryItem*> item) {
+		return (item->id <= readTillId);
+	});
+}
+
+void System::clearReadFromSublist(
+		not_null<Data::SavedSublist*> sublist,
+		MsgId readTillId) {
+	const auto sublistPeerId = sublist->sublistPeer()->id;
+	const auto read = [=](not_null<HistoryItem*> item) {
+		return (item->id <= readTillId)
+			&& (item->sublistPeerId() == sublistPeerId);
+	};
+	clearReadIncoming(sublist, read);
+	clearReadIncoming(sublist->owningHistory(), read);
+}
+
+void System::clearReadIncoming(
+		not_null<Data::Thread*> thread,
+		Fn<bool(not_null<HistoryItem*>)> read) {
+	thread->clearIncomingNotifications(read);
+	const auto owner = &thread->owner();
+	const auto peerId = thread->peer()->id;
+	const auto covered = [&](HistoryItem *item) {
+		return item && !item->out() && read(item);
+	};
+	const auto i = _whenAlerts.find(thread);
+	if (i != end(_whenAlerts)) {
+		for (auto j = begin(i->second); j != end(i->second);) {
+			const auto &key = j->second.key;
+			if (key.type == Data::ItemNotificationType::Message
+				&& covered(owner->message(peerId, key.messageId))) {
+				j = i->second.erase(j);
+			} else {
+				++j;
+			}
+		}
+		if (i->second.empty()) {
+			_whenAlerts.erase(i);
+		}
+	}
+	const auto k = _shownIncoming.find(thread);
+	if (k == end(_shownIncoming)) {
+		return;
+	}
+	auto kept = base::flat_set<MsgId>();
+	auto hide = std::vector<not_null<HistoryItem*>>();
+	for (const auto id : k->second) {
+		const auto item = owner->message(peerId, id);
+		if (covered(item)) {
+			hide.push_back(item);
+		} else if (item) {
+			kept.emplace(id);
+		}
+	}
+	if (kept.empty()) {
+		_shownIncoming.erase(k);
+	} else {
+		k->second = std::move(kept);
+	}
+	if (_manager) {
+		// Newest first, so the custom popup queue never promotes a hidden one.
+		for (const auto &item : ranges::views::reverse(hide)) {
+			_manager->clearFromItem(item);
+		}
+	}
+}
+
+void System::rememberShownIncoming(
+		not_null<Data::Thread*> thread,
+		not_null<HistoryItem*> item) {
+	if (!item->out()
+		&& (thread->asTopic()
+			|| thread->owningHistory()->amMonoforumAdmin())) {
+		_shownIncoming[thread].emplace(item->id);
+	}
+}
+
 void System::clearFromItem(not_null<HistoryItem*> item) {
 	if (_manager) {
 		_manager->clearFromItem(item);
@@ -1278,6 +1359,28 @@ TextWithEntities Manager::ComposePollVoteNotification(
 		lt_title,
 		poll->question,
 		tr::marked);
+}
+
+Manager::ContextId Manager::ItemContextId(not_null<HistoryItem*> item) {
+	const auto history = item->history();
+	return {
+		.sessionId = history->session().uniqueId(),
+		.peerId = history->peer->id,
+		.topicRootId = item->topicRootId(),
+		.monoforumPeerId = (history->amMonoforumAdmin()
+			? item->sublistPeerId()
+			: PeerId()),
+	};
+}
+
+Manager::ContextId Manager::SublistContextId(
+		not_null<Data::SavedSublist*> sublist) {
+	return {
+		.sessionId = sublist->session().uniqueId(),
+		.peerId = sublist->owningHistory()->peer->id,
+		.topicRootId = Data::ForumTopic::kGeneralId,
+		.monoforumPeerId = sublist->sublistPeer()->id,
+	};
 }
 
 TextWithEntities Manager::addTargetAccountName(

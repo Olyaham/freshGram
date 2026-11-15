@@ -306,6 +306,15 @@ bool PreparedFile::hasAnimatedEditScene() const {
 		&& image->modifications.paint->hasAnimatedItems();
 }
 
+bool PreparedFile::hasAudioEditScene() const {
+	const auto image = information
+		? std::get_if<PreparedFileInformation::Image>(&information->media)
+		: nullptr;
+	return image
+		&& image->modifications.paint
+		&& image->modifications.paint->hasSoundResult();
+}
+
 AlbumType PreparedFile::albumType(bool sendImagesAsPhotos) const {
 	switch (type) {
 	case Type::Photo:
