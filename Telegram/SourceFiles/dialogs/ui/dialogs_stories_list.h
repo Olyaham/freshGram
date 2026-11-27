@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/qt/qt_compare.h"
 #include "base/timer.h"
 #include "base/weak_ptr.h"
+#include "dialogs/ui/dialogs_stories_content.h"
+#include "dialogs/ui/dialogs_story_upload_cancel.h"
 #include "ui/effects/animations.h"
 #include "ui/text/text_custom_emoji.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
@@ -24,7 +26,6 @@ struct DialogsStoriesList;
 
 namespace Ui {
 class PopupMenu;
-class DynamicImage;
 struct OutlineSegment;
 class ImportantTooltip;
 } // namespace Ui
@@ -106,6 +107,9 @@ public:
 
 	[[nodiscard]] bool toggledHidden() const;
 	void setToggledHidden(bool hiddenInstant, bool hiddenAnimated);
+	void updateFromParentDrag(QPoint globalPos);
+	void dragLeft();
+	[[nodiscard]] uint64 finishDropAt(QPoint globalPos);
 
 private:
 	struct Layout;
@@ -130,6 +134,16 @@ private:
 	};
 
 	void showContent(Content &&content);
+	void paintAddBadge(
+		QPainter &p,
+		uint64 id,
+		const QRectF &userpic) const;
+	void updateUploadAnimation();
+	void stepUploadAnimation(crl::time now);
+	[[nodiscard]] float64 uploadShownProgress(uint64 id, crl::time now) const;
+	[[nodiscard]] float64 finishMorphProgress(uint64 id, crl::time now) const;
+	[[nodiscard]] float64 failFadeProgress(uint64 id, crl::time now) const;
+	[[nodiscard]] float64 badgeFadeProgress(uint64 id, crl::time now) const;
 	void validateTitle();
 	//void enterEventHook(QEnterEvent *e) override;
 	void resizeEvent(QResizeEvent *e) override;
@@ -138,6 +152,7 @@ private:
 	void mousePressEvent(QMouseEvent *e) override;
 	void mouseMoveEvent(QMouseEvent *e) override;
 	void mouseReleaseEvent(QMouseEvent *e) override;
+	void leaveEventHook(QEvent *e) override;
 	void contextMenuEvent(QContextMenuEvent *e) override;
 	void dragEnterEvent(QDragEnterEvent *e) override;
 	void dropEvent(QDropEvent *e) override;
@@ -153,6 +168,7 @@ private:
 	void validateName(not_null<Item*> item);
 	void updateScrollMax();
 	void updateSelected();
+	void updateUploadCancel(const Layout &layout, QPoint point);
 	void checkDragging();
 	bool finishDragging();
 	void checkLoadMore();
@@ -161,6 +177,7 @@ private:
 	void updateTooltipGeometry();
 	[[nodiscard]] TextWithEntities computeTooltipText() const;
 	void toggleTooltip(bool fast);
+	[[nodiscard]] bool overMineElement();
 
 	bool checkForFullState();
 	void setState(State state);
@@ -210,6 +227,19 @@ private:
 	Ui::Animations::Simple _expandedAnimation;
 	Ui::Animations::Simple _expandCatchUpAnimation;
 	Ui::Animations::Simple _hiddenAnimation;
+
+	struct UploadProgress {
+		float64 from = 0.;
+		float64 to = 0.;
+		crl::time started = 0;
+		bool finishing = false;
+		float64 startFrom = 0.;
+	};
+	base::flat_map<uint64, UploadProgress> _uploadProgress;
+	base::flat_map<uint64, crl::time> _failFade;
+	base::flat_map<uint64, crl::time> _badgeFade;
+	Ui::Animations::Basic _uploadAnimation;
+	crl::time _uploadStarted = 0;
 	float64 _lastRatio = 0.;
 	int _lastExpandedHeight = 0;
 	bool _hiddenAnimated : 1 = false;
@@ -223,6 +253,8 @@ private:
 
 	int _selected = -1;
 	int _pressed = -1;
+	uint64 _pressedUpload = 0;
+	bool _dragOverBadge = false;
 
 	rpl::event_stream<not_null<QWheelEvent*>> _verticalScrollEvents;
 

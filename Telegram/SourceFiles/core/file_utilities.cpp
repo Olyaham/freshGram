@@ -240,6 +240,10 @@ QString DefaultDownloadPathFolder(not_null<Main::Session*> session) {
 }
 
 QString DefaultDownloadPath(not_null<Main::Session*> session) {
+	const auto test = Test::DefaultDownloadFolder();
+	if (!test.isEmpty()) {
+		return test;
+	}
 	if (!Core::App().canReadDefaultDownloadPath()) {
 		return session->local().tempDirectory();
 	}

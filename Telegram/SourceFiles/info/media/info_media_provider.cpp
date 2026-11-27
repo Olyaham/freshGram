@@ -19,16 +19,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_helpers.h"
-#include "data/data_session.h"
-#include "data/data_chat.h"
-#include "data/data_channel.h"
-#include "data/data_forum_topic.h"
-#include "data/data_user.h"
-#include "data/data_peer_values.h"
-#include "data/data_document.h"
-#include "data/data_saved_sublist.h"
+#include "info/media/info_media_list_section.h"
+#include "info/media/info_media_widget.h"
+#include "info/info_controller.h"
+#include "lang/lang_keys.h"
+#include "layout/layout_selection.h"
+#include "main/main_app_config.h"
+#include "main/main_session.h"
 #include "storage/storage_facade.h"
 #include "storage/storage_shared_media.h"
+
 #include "styles/style_overview.h"
 
 #include "ayu/ayu_settings.h"
@@ -576,7 +576,12 @@ std::unique_ptr<BaseLayout> Provider::createLayout(
 		return nullptr;
 	case Type::RoundVoiceFile:
 		if (const auto file = getFile()) {
-			return std::make_unique<Voice>(delegate, item, file, songSt);
+			return std::make_unique<Voice>(
+				delegate,
+				item,
+				file,
+				songSt,
+				globalSearch);
 		}
 		return nullptr;
 	case Type::Link:
