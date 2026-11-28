@@ -27,3 +27,18 @@ target_link_libraries(
 )
 
 add_test(NAME ayu_migration_legacy_envelopes COMMAND freshgram_ayu_migration_test)
+
+add_executable(
+	freshgram_ayu_state_contract_test
+	state_contract_test.cpp
+)
+target_include_directories(
+	freshgram_ayu_state_contract_test
+	PRIVATE
+		"${source_root}"
+)
+target_compile_features(freshgram_ayu_state_contract_test PRIVATE cxx_std_20)
+add_test(
+	NAME ayu_state_contracts
+	COMMAND freshgram_ayu_state_contract_test
+)

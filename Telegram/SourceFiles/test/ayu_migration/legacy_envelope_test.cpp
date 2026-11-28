@@ -1,6 +1,8 @@
 #include "ayu/data/fresh_migration_v4.h"
 #include "ayu/libs/sqlite/sqlite3.h"
 
+#include <QtCore/QByteArray>
+
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -34,50 +36,51 @@ void Exec(sqlite3 *db, const char *sql) {
 
 void Insert(
 		sqlite3 *db,
-		const std::string &text,
-		const void *blob,
-		int blobSize) {
+		const std::string &table,
+		const std::string &column,
+		const void *value,
+		int size,
+		bool isBlob) {
 	auto statement = static_cast<sqlite3_stmt*>(nullptr);
+	const auto sql = "INSERT INTO \"" + table + "\" (\"" + column + "\") VALUES (?1)";
 	Require(
 		sqlite3_prepare_v2(
 			db,
-			"INSERT INTO LegacyValues (text_value, blob_value) VALUES (?1, ?2)",
+			sql.c_str(),
 			-1,
 			&statement,
 			nullptr) == SQLITE_OK,
 		"could not prepare the fixture insert");
-	const auto textResult = sqlite3_bind_text(
-		statement,
-		1,
-		text.data(),
-		int(text.size()),
-		SQLITE_TRANSIENT);
-	const auto blobResult = sqlite3_bind_blob(
-		statement,
-		2,
-		blob,
-		blobSize,
-		SQLITE_TRANSIENT);
-	const auto stepResult = (textResult == SQLITE_OK && blobResult == SQLITE_OK)
-		? sqlite3_step(statement)
-		: SQLITE_ERROR;
+	const auto bound = isBlob
+		? sqlite3_bind_blob(statement, 1, value, size, SQLITE_TRANSIENT)
+		: sqlite3_bind_text(
+			statement,
+			1,
+			static_cast<const char*>(value),
+			size,
+			SQLITE_TRANSIENT);
+	const auto stepResult = (bound == SQLITE_OK) ? sqlite3_step(statement) : SQLITE_ERROR;
 	sqlite3_finalize(statement);
 	Require(stepResult == SQLITE_DONE, "could not insert the fixture row");
 }
 
 void RunCase(
 		const std::string &name,
-		const std::string &text,
-		const void *blob,
-		int blobSize,
+		const std::string &table,
+		const std::string &column,
+		const void *value,
+		int size,
+		bool isBlob,
 		bool expectRejected) {
 	auto db = static_cast<sqlite3*>(nullptr);
 	Require(
 		sqlite3_open(":memory:", &db) == SQLITE_OK,
 		"could not create the in-memory fixture database");
 	try {
-		Exec(db, "CREATE TABLE LegacyValues (text_value TEXT, blob_value BLOB)");
-		Insert(db, text, blob, blobSize);
+		const auto create = "CREATE TABLE \"" + table + "\" (\""
+			+ column + "\" " + (isBlob ? "BLOB" : "TEXT") + ")";
+		Exec(db, create.c_str());
+		Insert(db, table, column, value, size, isBlob);
 
 		const auto result = FreshMigrationV4::Run(db);
 		if (expectRejected) {
@@ -93,10 +96,11 @@ void RunCase(
 		}
 
 		auto count = static_cast<sqlite3_stmt*>(nullptr);
+		const auto countSql = "SELECT count(*) FROM \"" + table + "\"";
 		Require(
 			sqlite3_prepare_v2(
 				db,
-				"SELECT count(*) FROM LegacyValues",
+				countSql.c_str(),
 				-1,
 				&count,
 				nullptr) == SQLITE_OK,
@@ -107,6 +111,30 @@ void RunCase(
 			: -1;
 		sqlite3_finalize(count);
 		Require(rows == 1, "the preflight changed the legacy source row");
+		auto preserved = static_cast<sqlite3_stmt*>(nullptr);
+		const auto valueSql = "SELECT \"" + column + "\" FROM \"" + table + "\"";
+		Require(
+			sqlite3_prepare_v2(
+				db,
+				valueSql.c_str(),
+				-1,
+				&preserved,
+				nullptr) == SQLITE_OK,
+			"could not prepare the source-value preservation check");
+		const auto valueStep = sqlite3_step(preserved);
+		const auto actualSize = (valueStep == SQLITE_ROW)
+			? sqlite3_column_bytes(preserved, 0)
+			: -1;
+		const auto actualValue = (valueStep == SQLITE_ROW)
+			? (isBlob
+				? sqlite3_column_blob(preserved, 0)
+				: sqlite3_column_text(preserved, 0))
+			: nullptr;
+		const auto sameValue = actualSize == size
+			&& actualValue
+			&& !std::memcmp(actualValue, value, size);
+		sqlite3_finalize(preserved);
+		Require(sameValue, "the preflight changed the legacy source value");
 	} catch (...) {
 		sqlite3_close(db);
 		throw;
@@ -132,31 +160,73 @@ int main(int argc, char **argv) {
 				result.error.find("Unsupported legacy FGV row envelope")
 					!= std::string::npos,
 				"the synthetic profile failed for an unexpected reason");
-			std::cout << "PASS reject synthetic legacy profile before copying\n";
+			std::cout << "PASS MIG-04 reject synthetic profile before copying\n";
 			return 0;
 		} else if (argc != 1) {
 			throw std::runtime_error("usage: freshgram_ayu_migration_test [synthetic-db]");
 		}
 
-		auto fgvText = std::string("ayu2:RkdWMg");
-		fgvText.append(38, 'A');
-		RunCase("reject FGV-wrapped text", fgvText, nullptr, 0, true);
+		auto fgv = QByteArray(32, '\0');
+		std::memcpy(fgv.data(), "FGV2", 4);
+		const auto fgvText = std::string("ayu2:")
+			+ fgv.toBase64().toStdString();
 		RunCase(
-			"reject truncated FGV-wrapped text",
-			"ayu1:RkdWMQ",
-			nullptr,
-			0,
+			"MIG-01 reject FGV text in a known encrypted field",
+			"RegexFilter",
+			"text",
+			fgvText.data(),
+			int(fgvText.size()),
+			false,
 			true);
-
-		const auto fgvBlob = "FGV1";
-		RunCase("reject FGV blob", "", fgvBlob, 4, true);
-
 		RunCase(
-			"preserve literal prefix strings",
-			"ayu1:literal-not-base64; ayu2:also-not-an-envelope",
-			nullptr,
-			0,
+			"MIG-02 reject FGV blob in a known encrypted field",
+			"SecretChat",
+			"keyData",
+			fgv.constData(),
+			fgv.size(),
+			true,
+			true);
+		RunCase(
+			"MIG-03 preserve literal FGV-like user text",
+			"RegexFilter",
+			"text",
+			"ayu1:RkdWMQ",
+			11,
+			false,
 			false);
+		RunCase(
+			"MIG-03 preserve non-envelope strings and unrelated columns",
+			"LegacyValues",
+			"notes",
+			fgvText.data(),
+			int(fgvText.size()),
+			false,
+			false);
+		const auto fgvBlob = "FGV1";
+		RunCase(
+			"MIG-03 preserve unrelated binary columns",
+			"LegacyValues",
+			"payload",
+			fgvBlob,
+			4,
+			true,
+			false);
+		RunCase(
+			"MIG-04 preserve plaintext in known encrypted fields",
+			"RegexFilter",
+			"text",
+			"legacy plaintext",
+			16,
+			false,
+			false);
+		RunCase(
+			"MIG-05 reject truncated FGV binary marker",
+			"SecretChat",
+			"keyData",
+			fgvBlob,
+			4,
+			true,
+			true);
 	} catch (const std::exception &error) {
 		std::cerr << "FAIL " << error.what() << '\n';
 		return 1;

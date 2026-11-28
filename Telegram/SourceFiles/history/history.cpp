@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ayu/data/kept_dialogs.h"
 #include "ayu/secret/secret_peer.h"
 #include "history/history.h"
+#include "history/history_block_indices.h"
 
 #include "api/api_chat_participants.h"
 #include "api/api_text_entities.h"
@@ -2838,11 +2839,10 @@ not_null<HistoryItem*> History::addNewInTheMiddle(
 	const auto it = block->messages.insert(
 		block->messages.begin() + itemIndex,
 		item->createView(_delegateMixin->delegate()));
-	if (itemIndex + 1 < block->messages.size()) {
-		for (auto i = itemIndex + 1, l = int(block->messages.size()); i != l; ++i) {
-			block->messages[i]->setIndexInBlock(i);
-		}
-	}
+	HistoryBlockIndices::SetIndicesFrom(
+		block->messages,
+		itemIndex + 1,
+		[](auto &view, int index) { view->setIndexInBlock(index); });
 	(*it)->attachToBlock(block.get(), itemIndex);
 	if (itemIndex + 1 < block->messages.size()) {
 		block->messages[itemIndex + 1]->previousInBlocksChanged();
@@ -4928,9 +4928,10 @@ void HistoryBlock::remove(
 	const auto item = view->data();
 	item->clearMainView();
 	messages.erase(messages.begin() + itemIndex);
-	for (auto i = itemIndex, l = int(messages.size()); i < l; ++i) {
-		messages[i]->setIndexInBlock(i);
-	}
+	HistoryBlockIndices::SetIndicesFrom(
+		messages,
+		itemIndex,
+		[](auto &element, int index) { element->setIndexInBlock(index); });
 	if (messages.empty()) {
 		// Deletes this.
 		_history->removeBlock(this);

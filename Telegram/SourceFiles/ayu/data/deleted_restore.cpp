@@ -1,4 +1,5 @@
 #include "ayu/data/deleted_restore.h"
+#include "ayu/data/fresh_restore_content.h"
 
 #include "api/api_text_entities.h"
 #include "ayu/ayu_settings.h"
@@ -625,14 +626,14 @@ HistoryItem *State::create(Row &row) {
 		}, std::move(text), AyuMessages::restoredMedia(message));
 	};
 	auto item = build(text);
-	if (item->isEmptyContent() && !text.entities.empty()) {
+	if (FreshRestore::NeedsEntityRetry(*item, !text.entities.empty())) {
 		LOG(("FreshRestore: message %1 is empty, retrying without entities").arg(message.messageId));
 		item->destroy();
 		text.entities.clear();
 		item = build(text);
 	}
 
-	if (item->isEmptyContent()) {
+	if (!FreshRestore::HasRestorableContent(*item)) {
 		LOG(("FreshRestore: message %1 stays empty, text %2 bytes").arg(message.messageId).arg(message.text.size()));
 		row.dead = true;
 		item->destroy();

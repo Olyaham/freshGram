@@ -1,0 +1,43 @@
+[
+  {
+    "id": "WEB-01",
+    "suite": "menu",
+    "seed": 2131198718,
+    "commands": [
+      "populate",
+      "toggle",
+      "block",
+      "unblock",
+      "toggle",
+      "foreign",
+      "escape",
+      "toggle",
+      "hide",
+      "show",
+      "empty",
+      "populate",
+      "toggle",
+      "action"
+    ]
+  },
+  {
+    "id": "WEB-02",
+    "suite": "frame",
+    "seed": 2131198719,
+    "commands": [
+      "send",
+      "send",
+      "load",
+      "reload",
+      "stale_load",
+      "send",
+      "foreign",
+      "load",
+      "reload",
+      "stale_message",
+      "send",
+      "load",
+      "foreign_message"
+    ]
+  }
+]

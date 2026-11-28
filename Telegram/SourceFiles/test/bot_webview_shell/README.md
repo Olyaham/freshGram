@@ -15,9 +15,10 @@ tests exercise the document without WebKit or the rest of Telegram Desktop.
   and icons, fullscreen, move/resize pointer payloads, ripples, frame
   messaging, same-origin filtering, reload fallback, and viewport reporting.
 - `page_sequence.test.mjs` generates seeded stateful menu and iframe sequences,
-  checks invariants after every transition, shrinks failures, and supports
-  deterministic replay with `FG_TRACE`. `FG_SEED`, `FG_CASES`, and `FG_STEPS`
-  control the seed and sequence budget.
+  checks invariants after every transition, shrinks failures, and replays
+  suite-tagged traces (`suite`, `seed`, `commands`) with `FG_TRACE`.
+  `page_sequence.regressions.json` is the checked-in WEB-01/02 corpus.
+  `FG_SEED`, `FG_CASES`, and `FG_STEPS` control the random seed and budget.
 
 `jsdom` is intentionally not required: the fixture implements only the DOM
 surface the shell uses, so the suite also runs in the minimal build image.

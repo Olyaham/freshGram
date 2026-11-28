@@ -2,12 +2,23 @@
 // Exercises the real page.js through the existing fake DOM, no new dependencies.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { loadShell, shellEvents } from './shell_fixture.mjs';
 
 const seedBase = Number(process.env.FG_SEED ?? 0x7f47cafe) >>> 0;
 const cases = Number(process.env.FG_CASES ?? 512);
 const steps = Number(process.env.FG_STEPS ?? 256);
 for (const n of [cases, steps]) assert.ok(Number.isSafeInteger(n) && n > 0);
+const replay = process.env.FG_TRACE ? JSON.parse(process.env.FG_TRACE) : null;
+if (replay) {
+  assert.ok(['menu', 'frame'].includes(replay.suite), 'FG_TRACE needs a known suite');
+  assert.ok(Number.isSafeInteger(replay.seed), 'FG_TRACE needs an integer seed');
+  assert.ok(Array.isArray(replay.commands), 'FG_TRACE needs a commands array');
+}
+const regressions = JSON.parse(readFileSync(
+  new URL('./page_sequence.regressions.json', import.meta.url),
+  'utf8',
+));
 function rng(seed) {
   let x = seed || 1;
   return () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return x >>> 0; };
@@ -47,17 +58,27 @@ function shrink(run, trace, original) {
   }
   return out;
 }
-function checkSequences(name, make, run) {
+function checkSequences(name, suite, make, run) {
   test(name, () => {
-    const replay = process.env.FG_TRACE;
-    if (replay) { run(JSON.parse(replay)); return; }
+    if (replay) {
+      if (replay.suite === suite) run(replay.commands);
+      return;
+    }
+    for (const regression of regressions.filter(item => item.suite === suite)) {
+      run(regression.commands);
+    }
     for (let i = 0; i < cases; ++i) {
       const seed = (seedBase + Math.imul(i, 0x9e3779b9)) >>> 0;
       const trace = make(rng(seed), steps);
       const error = failure(run, trace);
       if (error) {
         const minimal = shrink(run, trace, error);
-        assert.fail(`${error.stack}\nseed=${seed}\nFG_TRACE='${JSON.stringify(minimal)}'`);
+        const replayTrace = JSON.stringify({
+          suite,
+          seed,
+          commands: minimal,
+        });
+        assert.fail(`${error.stack}\nFG_TRACE='${replayTrace}'`);
       }
     }
   });
@@ -119,7 +140,12 @@ function runMenu(trace) {
     eq(events.filter(e=>e.eventType==='shell_menu_action').length,actions,'menu action cardinality');
   }
 }
-checkSequences('stateful menu: model after every transition', menuTrace, runMenu);
+checkSequences(
+  'stateful menu: model after every transition',
+  'menu',
+  menuTrace,
+  runMenu,
+);
 
 const frameOps=['send','send','foreign','reload','load','stale_load','stale_message','foreign_message'];
 function frameTrace(next,length) {
@@ -172,4 +198,9 @@ function runFrame(trace) {
   load();
   eq(s.posted.map(e=>JSON.parse(e.message)).filter(e=>e.eventType===type).map(e=>e.eventData.id),expected,'final queue drain');
 }
-checkSequences('stateful iframe: generation, origin, queue and replay',frameTrace,runFrame);
+checkSequences(
+  'stateful iframe: generation, origin, queue and replay',
+  'frame',
+  frameTrace,
+  runFrame,
+);

@@ -302,16 +302,61 @@ bool restore(int &index) {
 		if (!Verify(list[i].path)) {
 			continue;
 		}
-		QFile::remove(RestorePath());
-		if (QFile::copy(list[i].path, RestorePath())) {
-			if (!AyuUtils::RestrictFile(RestorePath())) {
-				QFile::remove(RestorePath());
+		const auto stamp = QDateTime::currentDateTimeUtc()
+			.toString("yyyyMMdd_HHmmss_zzz");
+		auto temporary = QString("./tdata/freshdata_restore_%1_%2.tmp")
+			.arg(stamp)
+			.arg(i);
+		for (auto attempt = 1; QFile::exists(temporary); ++attempt) {
+			temporary = QString("./tdata/freshdata_restore_%1_%2_%3.tmp")
+				.arg(stamp)
+				.arg(i)
+				.arg(attempt);
+		}
+		if (!QFile::copy(list[i].path, temporary)
+			|| !AyuUtils::RestrictFile(temporary)) {
+			QFile::remove(temporary);
+			continue;
+		}
+
+		auto preserved = QString();
+		if (QFile::exists(RestorePath())) {
+			preserved = QString("./tdata/freshdata_replaced_%1_%2.enc")
+				.arg(stamp)
+				.arg(i);
+			for (auto attempt = 1; QFile::exists(preserved); ++attempt) {
+				preserved = QString("./tdata/freshdata_replaced_%1_%2_%3.enc")
+					.arg(stamp)
+					.arg(i)
+					.arg(attempt);
+			}
+			if (!QFile::rename(RestorePath(), preserved)) {
+				QFile::remove(temporary);
 				continue;
 			}
-			index = i + 1;
-			LOG(("[freshGram] Database restored from '%1'.").arg(list[i].path));
-			return true;
+			if (!AyuUtils::RestrictFile(preserved)) {
+				QFile::rename(preserved, RestorePath());
+				QFile::remove(temporary);
+				continue;
+			}
 		}
+		if (!QFile::rename(temporary, RestorePath())) {
+			if (!preserved.isEmpty()) {
+				QFile::rename(preserved, RestorePath());
+			}
+			QFile::remove(temporary);
+			continue;
+		}
+		if (!AyuUtils::RestrictFile(RestorePath())) {
+			QFile::remove(RestorePath());
+			if (!preserved.isEmpty()) {
+				QFile::rename(preserved, RestorePath());
+			}
+			continue;
+		}
+		index = i + 1;
+		LOG(("[freshGram] Database restored from '%1'.").arg(list[i].path));
+		return true;
 	}
 	index = int(list.size());
 	return false;

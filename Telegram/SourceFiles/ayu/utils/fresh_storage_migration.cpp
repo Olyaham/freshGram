@@ -1,6 +1,7 @@
 // This file is part of freshGram.
 #include "ayu/utils/fresh_storage_migration.h"
 
+#include "ayu/data/fresh_database_state.h"
 #include "logs.h"
 
 #include <QtCore/QDir>
@@ -71,13 +72,24 @@ bool DatabaseMoved = true;
 
 [[nodiscard]] bool HasUnsupportedPrimaryData() {
 	const auto root = Tdata();
-	for (const auto name : {
+	// Once the live SQLite database exists, encrypted database snapshots beside
+	// it are import/recovery copies, not prerequisites for opening the database.
+	// In particular, a pre-migration snapshot must not disable a healthy DB.
+	const auto hasLiveDatabase = QFile::exists(root + "freshdata.sqlite");
+	const auto databaseSources = FreshDatabaseState::ShouldInspectDatabaseSnapshots(
+		hasLiveDatabase)
+		? QStringList{
 			"ayudata.enc",
 			"ayudata_premigration_v4.enc",
 			"freshdata.enc",
-			"freshdata_premigration_v4.enc",
-			"ayu_accounts.enc",
-			"fresh_accounts.enc" }) {
+			"freshdata_premigration_v4.enc" }
+		: QStringList();
+	for (const auto &name : databaseSources) {
+		if (IsFgvOrUnreadable(root + name)) {
+			return true;
+		}
+	}
+	for (const auto name : { "ayu_accounts.enc", "fresh_accounts.enc" }) {
 		if (IsFgvOrUnreadable(root + QString::fromLatin1(name))) {
 			return true;
 		}

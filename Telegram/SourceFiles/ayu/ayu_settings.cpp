@@ -11,6 +11,7 @@
 #include "ayu/utils/file_perms.h"
 #include "ayu/utils/network_privacy.h"
 #include "ayu/ayu_settings.h"
+#include "ayu/fresh_settings_attach.h"
 
 #include "lang_auto.h"
 #include "tray.h"
@@ -38,6 +39,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <stdexcept>
 #include <QApplication>
 #include <QFile>
 #include <QtCore/QFileInfo>
@@ -66,6 +69,65 @@ std::filesystem::path getSettingsPath() {
 #else // Q_OS_WIN
 	return std::filesystem::path(path.toStdString());
 #endif // !Q_OS_WIN
+}
+
+struct GhostModeSettingsData {
+	bool sendReadMessages = true;
+	bool sendReadStories = true;
+	bool sendOnlinePackets = true;
+	bool sendUploadProgress = true;
+	bool sendOfflinePacketAfterOnline = false;
+	bool markReadAfterAction = true;
+	bool useScheduledMessages = false;
+	SendWithoutSoundOption sendWithoutSound = SendWithoutSoundOption::Never;
+	bool suggestGhostModeBeforeViewingStory = true;
+	bool sendReadMessagesLocked = false;
+	bool sendReadStoriesLocked = false;
+	bool sendOnlinePacketsLocked = false;
+	bool sendUploadProgressLocked = false;
+	bool sendOfflinePacketAfterOnlineLocked = false;
+	bool useScheduledMessagesLocked = true;
+	bool markReadAfterActionLocked = false;
+};
+
+GhostModeSettingsData ReadGhostModeSettingsData(const json &value) {
+	auto result = GhostModeSettingsData();
+	result.sendReadMessages = value.value("sendReadMessages", true);
+	result.sendReadStories = value.value("sendReadStories", true);
+	result.sendOnlinePackets = value.value("sendOnlinePackets", true);
+	result.sendUploadProgress = value.value("sendUploadProgress", true);
+	result.sendOfflinePacketAfterOnline = value.value(
+		"sendOfflinePacketAfterOnline",
+		false);
+	result.markReadAfterAction = value.value("markReadAfterAction", true);
+	result.useScheduledMessages = value.value("useScheduledMessages", false);
+	const auto sendWithoutSound = value.find("sendWithoutSound");
+	result.sendWithoutSound = (sendWithoutSound == value.end())
+		? SendWithoutSoundOption::Never
+		: sendWithoutSound->is_boolean()
+		? (sendWithoutSound->get<bool>()
+			? SendWithoutSoundOption::Always
+			: SendWithoutSoundOption::Never)
+		: sendWithoutSound->get<SendWithoutSoundOption>();
+	result.suggestGhostModeBeforeViewingStory = value.value(
+		"suggestGhostModeBeforeViewingStory",
+		true);
+	result.sendReadMessagesLocked = value.value("sendReadMessagesLocked", false);
+	result.sendReadStoriesLocked = value.value("sendReadStoriesLocked", false);
+	result.sendOnlinePacketsLocked = value.value("sendOnlinePacketsLocked", false);
+	result.sendUploadProgressLocked = value.value(
+		"sendUploadProgressLocked",
+		false);
+	result.sendOfflinePacketAfterOnlineLocked = value.value(
+		"sendOfflinePacketAfterOnlineLocked",
+		false);
+	result.useScheduledMessagesLocked = value.value(
+		"useScheduledMessagesLocked",
+		true);
+	result.markReadAfterActionLocked = value.value(
+		"markReadAfterActionLocked",
+		false);
+	return result;
 }
 
 void repaintApp() {
@@ -280,29 +342,23 @@ void to_json(nlohmann::json &j, const GhostModeAccountSettings &s) {
 }
 
 void from_json(const nlohmann::json &j, GhostModeAccountSettings &s) {
-	s._sendReadMessages = j.value("sendReadMessages", true);
-	s._sendReadStories = j.value("sendReadStories", true);
-	s._sendOnlinePackets = j.value("sendOnlinePackets", true);
-	s._sendUploadProgress = j.value("sendUploadProgress", true);
-	s._sendOfflinePacketAfterOnline = j.value("sendOfflinePacketAfterOnline", false);
-	s._markReadAfterAction = j.value("markReadAfterAction", true);
-	s._useScheduledMessages = j.value("useScheduledMessages", false);
-	const auto sendWithoutSound = j.find("sendWithoutSound");
-	s._sendWithoutSound = (sendWithoutSound == j.end())
-		? SendWithoutSoundOption::Never
-		: sendWithoutSound->is_boolean()
-		? (sendWithoutSound->get<bool>()
-			? SendWithoutSoundOption::Always
-			: SendWithoutSoundOption::Never)
-		: sendWithoutSound->get<SendWithoutSoundOption>();
-	s._suggestGhostModeBeforeViewingStory = j.value("suggestGhostModeBeforeViewingStory", true);
-	s._sendReadMessagesLocked = j.value("sendReadMessagesLocked", false);
-	s._sendReadStoriesLocked = j.value("sendReadStoriesLocked", false);
-	s._sendOnlinePacketsLocked = j.value("sendOnlinePacketsLocked", false);
-	s._sendUploadProgressLocked = j.value("sendUploadProgressLocked", false);
-	s._sendOfflinePacketAfterOnlineLocked = j.value("sendOfflinePacketAfterOnlineLocked", false);
-	s._useScheduledMessagesLocked = j.value("useScheduledMessagesLocked", true);
-	s._markReadAfterActionLocked = j.value("markReadAfterActionLocked", false);
+	const auto data = ReadGhostModeSettingsData(j);
+	s._sendReadMessages = data.sendReadMessages;
+	s._sendReadStories = data.sendReadStories;
+	s._sendOnlinePackets = data.sendOnlinePackets;
+	s._sendUploadProgress = data.sendUploadProgress;
+	s._sendOfflinePacketAfterOnline = data.sendOfflinePacketAfterOnline;
+	s._markReadAfterAction = data.markReadAfterAction;
+	s._useScheduledMessages = data.useScheduledMessages;
+	s._sendWithoutSound = data.sendWithoutSound;
+	s._suggestGhostModeBeforeViewingStory = data.suggestGhostModeBeforeViewingStory;
+	s._sendReadMessagesLocked = data.sendReadMessagesLocked;
+	s._sendReadStoriesLocked = data.sendReadStoriesLocked;
+	s._sendOnlinePacketsLocked = data.sendOnlinePacketsLocked;
+	s._sendUploadProgressLocked = data.sendUploadProgressLocked;
+	s._sendOfflinePacketAfterOnlineLocked = data.sendOfflinePacketAfterOnlineLocked;
+	s._useScheduledMessagesLocked = data.useScheduledMessagesLocked;
+	s._markReadAfterActionLocked = data.markReadAfterActionLocked;
 }
 
 void MessageShotSettings::setBackground(Background val) {
@@ -589,34 +645,93 @@ void AyuSettings::attachVault() {
 	auto &settings = getInstance();
 	const auto path = getAccountsPath();
 	if (const auto bytes = FreshVault::ReadFile(path, true)) {
-		try {
+		struct StagedAccounts {
+			std::map<uint64, GhostModeSettingsData> ghosts;
+			std::optional<std::unordered_set<int64>> shadowBanIds;
+			std::optional<PluginsProxy> pluginsProxy;
+			std::optional<std::vector<PluginsProxy>> pluginsProxyList;
+		};
+		auto staged = FreshSettingsAttach::TryPrepare([&] {
 			const auto p = json::parse(bytes->constBegin(), bytes->constEnd());
-			if (p.contains("ghostModeSettings")
-				&& p["ghostModeSettings"].is_object()) {
+			if (!p.is_object()) {
+				throw std::runtime_error("sealed accounts data is not an object");
+			}
+			auto result = StagedAccounts();
+			if (p.contains("ghostModeSettings")) {
+				if (!p["ghostModeSettings"].is_object()) {
+					throw std::runtime_error("ghostModeSettings is not an object");
+				}
 				for (auto &[key, value] : p["ghostModeSettings"].items()) {
-					auto &slot = settings._ghostAccounts[std::stoull(key)];
-					if (!slot) {
-						slot = std::make_unique<GhostModeAccountSettings>();
+					size_t consumed = 0;
+					const auto id = std::stoull(key, &consumed);
+					if (consumed != key.size() || !value.is_object()) {
+						throw std::runtime_error("invalid ghost account entry");
 					}
-					value.get_to(*slot);
+					result.ghosts[uint64(id)] = ReadGhostModeSettingsData(value);
 				}
 			}
 			if (p.contains("shadowBanIds")) {
-				settings._shadowBanIds = p["shadowBanIds"].get<
+				if (!p["shadowBanIds"].is_array()) {
+					throw std::runtime_error("shadowBanIds is not an array");
+				}
+				result.shadowBanIds = p["shadowBanIds"].get<
 					std::unordered_set<int64>>();
 			}
-			if (p.contains("pluginsProxy")
-				&& p["pluginsProxy"].is_object()) {
-				settings._pluginsProxy = p["pluginsProxy"].get<PluginsProxy>();
+			if (p.contains("pluginsProxy")) {
+				if (!p["pluginsProxy"].is_object()) {
+					throw std::runtime_error("pluginsProxy is not an object");
+				}
+				result.pluginsProxy = p["pluginsProxy"].get<PluginsProxy>();
 			}
-			if (p.contains("pluginsProxyList")
-				&& p["pluginsProxyList"].is_array()) {
-				settings._pluginsProxyList = p["pluginsProxyList"].get<
+			if (p.contains("pluginsProxyList")) {
+				if (!p["pluginsProxyList"].is_array()) {
+					throw std::runtime_error("pluginsProxyList is not an array");
+				}
+				result.pluginsProxyList = p["pluginsProxyList"].get<
 					std::vector<PluginsProxy>>();
 			}
-		} catch (...) {
+			return result;
+		});
+		if (!staged) {
 			LOG(("freshGram settings: failed to parse the sealed accounts data"));
 			return;
+		}
+		const auto applyGhost = [](GhostModeAccountSettings &target, const auto &source) {
+			target._sendReadMessages = source.sendReadMessages;
+			target._sendReadStories = source.sendReadStories;
+			target._sendOnlinePackets = source.sendOnlinePackets;
+			target._sendUploadProgress = source.sendUploadProgress;
+			target._sendOfflinePacketAfterOnline = source.sendOfflinePacketAfterOnline;
+			target._markReadAfterAction = source.markReadAfterAction;
+			target._useScheduledMessages = source.useScheduledMessages;
+			target._sendWithoutSound = source.sendWithoutSound;
+			target._suggestGhostModeBeforeViewingStory = source.suggestGhostModeBeforeViewingStory;
+			target._sendReadMessagesLocked = source.sendReadMessagesLocked;
+			target._sendReadStoriesLocked = source.sendReadStoriesLocked;
+			target._sendOnlinePacketsLocked = source.sendOnlinePacketsLocked;
+			target._sendUploadProgressLocked = source.sendUploadProgressLocked;
+			target._sendOfflinePacketAfterOnlineLocked = source.sendOfflinePacketAfterOnlineLocked;
+			target._useScheduledMessagesLocked = source.useScheduledMessagesLocked;
+			target._markReadAfterActionLocked = source.markReadAfterActionLocked;
+		};
+		for (const auto &[id, account] : staged->ghosts) {
+			const auto existing = settings._ghostAccounts.find(id);
+			if (existing == settings._ghostAccounts.end()) {
+				auto created = std::make_unique<GhostModeAccountSettings>();
+				applyGhost(*created, account);
+				settings._ghostAccounts.emplace(id, std::move(created));
+			} else {
+				applyGhost(*existing->second, account);
+			}
+		}
+		if (staged->shadowBanIds) {
+			settings._shadowBanIds.swap(*staged->shadowBanIds);
+		}
+		if (staged->pluginsProxy) {
+			settings._pluginsProxy = std::move(*staged->pluginsProxy);
+		}
+		if (staged->pluginsProxyList) {
+			settings._pluginsProxyList = std::move(*staged->pluginsProxyList);
 		}
 		AccountsAttached = true;
 	} else if (QFile::exists(path)) {

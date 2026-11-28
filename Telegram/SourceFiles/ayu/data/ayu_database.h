@@ -122,7 +122,7 @@ void deleteAllExclusions();
 bool hasFilters();
 bool hasPerDialogFilters();
 
-void moveCurrentDatabase();
+[[nodiscard]] bool moveCurrentDatabase();
 void backupCurrentDatabase();
 
 }

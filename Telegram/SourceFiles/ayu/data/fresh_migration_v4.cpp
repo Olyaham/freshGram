@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace FreshMigrationV4 {
@@ -90,6 +91,7 @@ private:
 		const unsigned char *data,
 		int size,
 		int type) {
+	constexpr auto kFgvHeaderSize = 4 + 12 + 16;
 	if (!data || size < 4) {
 		return false;
 	}
@@ -105,10 +107,10 @@ private:
 	if (!hasPrefix || size < 11) {
 		return false;
 	}
-	// The legacy TEXT wrapper is "ayu[12]:" plus a base64-encoded
-	// FGV envelope. Decode its first four bytes without interpreting
-	// arbitrary user text that happens to start with "ayu1:". The
-	// marker is enough to reject even a truncated envelope.
+	// The legacy TEXT wrapper is "ayu[12]:" plus a base64-encoded FGV
+	// envelope. Require a complete, canonical base64 payload and the full
+	// FGV header. A user message that is literally "ayu1:RkdWMQ" is text,
+	// not evidence of an encrypted row.
 	const auto base64Value = [](unsigned char ch) {
 		if (ch >= 'A' && ch <= 'Z') {
 			return int(ch - 'A');
@@ -123,6 +125,31 @@ private:
 		}
 		return -1;
 	};
+	const auto encodedSize = size - 5;
+	if (encodedSize % 4 != 0) {
+		return false;
+	}
+	auto padding = 0;
+	if (encodedSize && data[size - 1] == '=') {
+		++padding;
+	}
+	if (encodedSize > 1 && data[size - 2] == '=') {
+		++padding;
+	}
+	for (auto i = 0; i != encodedSize; ++i) {
+		const auto ch = data[5 + i];
+		if (ch == '=') {
+			if (i < encodedSize - padding) {
+				return false;
+			}
+		} else if (base64Value(ch) < 0) {
+			return false;
+		}
+	}
+	const auto decodedSize = (encodedSize / 4) * 3 - padding;
+	if (decodedSize < kFgvHeaderSize) {
+		return false;
+	}
 	auto decoded = std::uint64_t(0);
 	for (auto i = 5; i != 11; ++i) {
 		const auto value = base64Value(data[i]);
@@ -139,56 +166,69 @@ private:
 		sqlite3 *db,
 		const std::string &schema,
 		std::string &error) {
-	const auto tables = Statement(db,
-		"SELECT name FROM " + Quote(schema)
-		+ ".sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'");
-	if (!tables.ok()) {
-		error = tables.error();
-		return false;
-	}
-	auto code = SQLITE_OK;
-	while ((code = sqlite3_step(tables.get())) == SQLITE_ROW) {
-		const auto rawName = sqlite3_column_text(tables.get(), 0);
-		if (!rawName) {
+	// Only these columns have documented FGV wrappers in the legacy schema.
+	// Scanning arbitrary user text, serialized metadata, or application-added
+	// columns makes ordinary values look like unsupported encrypted rows.
+	static const auto encryptedColumns =
+		std::vector<std::pair<std::string, std::vector<std::string>>>{
+			{ "DeletedMessage", {
+				"text", "textEntities", "mediaPath", "documentSerialized",
+				"postAuthor", "fwdName", "fwdPostAuthor", "hqThumbPath",
+				"mimeType", "replySerialized", "replyMarkupSerialized",
+				"thumbsSerialized", "documentAttributesSerialized" } },
+			{ "EditedMessage", {
+				"text", "textEntities", "mediaPath", "documentSerialized",
+				"postAuthor", "fwdName", "fwdPostAuthor", "hqThumbPath",
+				"mimeType", "replySerialized", "replyMarkupSerialized",
+				"thumbsSerialized", "documentAttributesSerialized" } },
+			{ "DeletedExtra", { "reactions", "repliers" } },
+			{ "DeletedMarkup", { "markup" } },
+			{ "KeptDialog", { "title", "username" } },
+			{ "KeptTopic", { "title" } },
+			{ "KnownUser", { "firstName", "lastName", "username" } },
+			{ "RegexFilter", { "text" } },
+			{ "SecretChat", { "keyData" } },
+			{ "SecretMessage", { "payload" } },
+		};
+	for (const auto &[table, columns] : encryptedColumns) {
+		if (!TableExists(db, schema, table)) {
 			continue;
 		}
-		const auto table = reinterpret_cast<const char*>(rawName);
-		const auto rows = Statement(db,
-			"SELECT * FROM " + Quote(schema) + "." + Quote(table));
-		if (!rows.ok()) {
-			error = rows.error();
-			return false;
-		}
-		auto rowCode = SQLITE_OK;
-		while ((rowCode = sqlite3_step(rows.get())) == SQLITE_ROW) {
-			for (auto column = 0; column != sqlite3_column_count(rows.get()); ++column) {
-				const auto type = sqlite3_column_type(rows.get(), column);
+		for (const auto &column : columns) {
+			const auto rows = Statement(db,
+				"SELECT " + Quote(column) + " FROM " + Quote(schema)
+				+ "." + Quote(table));
+			if (!rows.ok()) {
+				// Old versions may not have every optional encrypted column.
+				if (std::string(rows.error()).find("no such column") != std::string::npos) {
+					continue;
+				}
+				error = rows.error();
+				return false;
+			}
+			auto code = SQLITE_OK;
+			while ((code = sqlite3_step(rows.get())) == SQLITE_ROW) {
+				const auto type = sqlite3_column_type(rows.get(), 0);
 				if (type != SQLITE_BLOB && type != SQLITE_TEXT) {
 					continue;
 				}
-				const auto size = sqlite3_column_bytes(rows.get(), column);
+				const auto size = sqlite3_column_bytes(rows.get(), 0);
 				const auto data = (type == SQLITE_BLOB)
 					? static_cast<const unsigned char*>(
-						sqlite3_column_blob(rows.get(), column))
-					: sqlite3_column_text(rows.get(), column);
+						sqlite3_column_blob(rows.get(), 0))
+					: sqlite3_column_text(rows.get(), 0);
 				if (IsLegacyEnvelope(data, size, type)) {
-					const auto name = sqlite3_column_name(rows.get(), column);
 					error = "Unsupported legacy FGV row envelope in "
-						+ schema + "." + table + "."
-						+ (name ? name : "<unknown>")
+						+ schema + "." + table + "." + column
 						+ "; refusing migration before copying data";
 					return false;
 				}
 			}
+			if (code != SQLITE_DONE) {
+				error = sqlite3_errmsg(db);
+				return false;
+			}
 		}
-		if (rowCode != SQLITE_DONE) {
-			error = sqlite3_errmsg(db);
-			return false;
-		}
-	}
-	if (code != SQLITE_DONE) {
-		error = sqlite3_errmsg(db);
-		return false;
 	}
 	return true;
 }

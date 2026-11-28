@@ -11,6 +11,7 @@
 #include "ayu/data/fresh_database_report.h"
 #include "ayu/data/fresh_encrypted_vfs.h"
 #include "ayu/data/fresh_legacy_copy.h"
+#include "ayu/data/fresh_database_state.h"
 #include "ayu/data/fresh_migration_v4.h"
 #include "ayu/data/fresh_vault.h"
 #include "ayu/utils/file_perms.h"
@@ -265,6 +266,7 @@ std::recursive_mutex DatabaseMutex;
 std::atomic<bool> DatabaseReady = false;
 std::atomic<int> PurgeDays = 0;
 bool FinishLegacyMigrationPending = false;
+bool SnapshotImportPending = false;
 
 constexpr auto kBusyTimeoutMs = 5000;
 constexpr auto kSqliteBusy = 5;
@@ -581,59 +583,40 @@ void trimRevisions(const EditedMessage &message, int maxRevisions) {
 	return "./tdata/freshdata.sqlite.broken";
 }
 
-// Only the newest copy put aside after a damage is kept.
-void pruneMovedCopies() {
-	static const auto moved = QRegularExpression(
-		u"^freshdata_\\d+\\.(sqlite|enc)$"_q);
-	auto list = QDir("./tdata").entryInfoList(
-		QStringList() << "freshdata_*",
-		QDir::Files,
-		QDir::Time);
-	for (const auto &extension : { u"sqlite"_q, u"enc"_q }) {
-		auto kept = false;
-		for (const auto &info : list) {
-			if (!moved.match(info.fileName()).hasMatch()
-				|| info.suffix() != extension) {
-				continue;
-			} else if (!kept) {
-				kept = true;
-				continue;
-			}
-			QFile::remove(info.absoluteFilePath());
-			QFile::remove(info.absoluteFilePath() + "-journal");
-		}
-	}
+[[nodiscard]] QString recoveryRequiredPath() {
+	return "./tdata/freshdata.sqlite.recovery_required";
 }
 
-void renameDatabaseFiles(const QString &suffix, bool withMainFile) {
-	for (const auto &extension : {QString(), QString("-shm"), QString("-wal")}) {
-		const auto from = legacyPath() + extension;
-		if (QFile::exists(from)) {
-			const auto to = QString("./tdata/ayudata_%1.db%2").arg(suffix, extension);
-			if (QFile::rename(from, to)) {
-				AyuUtils::RestrictFile(to);
-			}
-		}
+[[nodiscard]] bool markRecoveryRequired() {
+	auto file = QFile(recoveryRequiredPath());
+	if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		return false;
 	}
-	if (QFile::exists(snapshotPath())) {
-		const auto to = QString("./tdata/freshdata_%1.enc").arg(suffix);
-		if (QFile::rename(snapshotPath(), to)) {
+	const auto written = file.write("recovery required\n");
+	file.close();
+	return written == 18 && AyuUtils::RestrictFile(recoveryRequiredPath());
+}
+
+[[nodiscard]] bool renameDatabaseFiles(const QString &suffix, bool withMainFile) {
+	if (!withMainFile) {
+		return true;
+	}
+	for (const auto &extension : {
+			QString(),
+			QString("-journal"),
+			QString("-shm"),
+			QString("-wal") }) {
+		const auto from = sqlitePath() + extension;
+		if (QFile::exists(from)) {
+			const auto to = QString("./tdata/freshdata_%1.sqlite%2").arg(suffix, extension);
+			if (!QFile::rename(from, to)) {
+				return false;
+			}
 			AyuUtils::RestrictFile(to);
 		}
 	}
-	if (withMainFile) {
-		for (const auto &extension : {QString(), QString("-journal")}) {
-			const auto from = sqlitePath() + extension;
-			if (QFile::exists(from)) {
-				const auto to = QString("./tdata/freshdata_%1.sqlite%2").arg(suffix, extension);
-				if (QFile::rename(from, to)) {
-					AyuUtils::RestrictFile(to);
-				}
-			}
-		}
-		QFile::remove(dirtyPath());
-	}
-	pruneMovedCopies();
+	QFile::remove(dirtyPath());
+	return true;
 }
 
 void copyDatabaseFiles(const QString &suffix) {
@@ -739,12 +722,8 @@ namespace AyuMigrations {
 
 void migrateToV1(decltype(storage) &storage) {
 	// drop RegexFilter table as we've added primary_key()
-	try {
-		storage.drop_table_if_exists("RegexFilter");
-		LOG(("Migration to V1 successful."));
-	} catch (const std::exception &ex) {
-		LOG(("Migration to V1 failed: %1").arg(ex.what()));
-	}
+	storage.drop_table_if_exists("RegexFilter");
+	LOG(("Migration to V1 successful."));
 }
 
 void migrateToV2(decltype(storage) &) {
@@ -778,17 +757,17 @@ void runMigrations(decltype(storage) &storage) {
 	};
 
 	int currentVersion = 0;
-	try {
-		if (auto versionRow = storage.get_pointer<SchemaVersion>(1)) {
-			currentVersion = versionRow->version;
-		} else {
-			storage.insert(SchemaVersion{1, 0});
-		}
-	} catch (...) {
-		LOG(("No SchemaVersion, assuming 0"));
+	if (auto versionRow = storage.get_pointer<SchemaVersion>(1)) {
+		currentVersion = versionRow->version;
+	} else {
 		storage.insert(SchemaVersion{1, 0});
 	}
 
+	if (currentVersion < 0 || currentVersion > kLatestVersion) {
+		throw std::runtime_error(
+			"Unsupported database schema version: "
+			+ std::to_string(currentVersion));
+	}
 	if (currentVersion >= kLatestVersion) {
 		LOG(("Database is ok"));
 		return;
@@ -797,35 +776,40 @@ void runMigrations(decltype(storage) &storage) {
 	LOG(("Database version: %1. Latest version: %2.").arg(currentVersion).arg(kLatestVersion));
 
 	for (int v = currentVersion + 1; v <= kLatestVersion; ++v) {
-		if (migrations.contains(v)) {
+		const auto migration = migrations.find(v);
+		if (migration == migrations.end()) {
+			throw std::runtime_error(
+				"Missing database migration for version "
+				+ std::to_string(v));
+		}
+		try {
+			LOG(("Migration for version: %1").arg(v));
+			storage.begin_transaction();
+
+			migration->second(storage);
+
+			storage.update_all(set(c(&SchemaVersion::version) = v), where(c(&SchemaVersion::id) == 1));
+			storage.commit();
+			LOG(("Applied migration for version: %1.").arg(v));
+		} catch (...) {
 			try {
-				LOG(("Migration for version: %1").arg(v));
-				storage.begin_transaction();
-
-				migrations.at(v)(storage);
-
-				storage.update_all(set(c(&SchemaVersion::version) = v), where(c(&SchemaVersion::id) == 1));
-				storage.commit();
-				LOG(("Applied migration for version: %1.").arg(v));
+				storage.rollback();
 			} catch (...) {
-				try {
-					storage.rollback();
-				} catch (...) {
-				}
-				LOG(("Failed to apply migration for version: %1.").arg(v));
-				AyuDatabase::backupCurrentDatabase();
-
-				return;
 			}
+			LOG(("Failed to apply migration for version: %1.").arg(v));
+			AyuDatabase::backupCurrentDatabase();
+			throw;
 		}
 	}
 }
 
 namespace AyuDatabase {
 
-void moveCurrentDatabase() {
-	// An open database file stays where it is, only the files to import move.
-	renameDatabaseFiles(QString::number(base::unixtime::now()), !storage.is_opened());
+bool moveCurrentDatabase() {
+	// Import sources stay at their canonical paths until a replacement verifies.
+	return renameDatabaseFiles(
+		QString::number(base::unixtime::now()),
+		!storage.is_opened());
 }
 
 void backupCurrentDatabase() {
@@ -973,9 +957,28 @@ void importSnapshot() {
 	LOG(("[freshGram] Database: moved the snapshot, %1 MB, in %2 ms.")
 		.arg(size / 1048576.0, 0, 'f', 1)
 		.arg(MsSince(started), 0, 'f', 0));
-	// The old image is kept for a while in case something is wrong with the new file.
-	QFile::remove("./tdata/freshdata_premigration_v4.enc");
-	QFile::rename(snapshotPath(), "./tdata/freshdata_premigration_v4.enc");
+	// Keep the source in place until the caller has verified the resulting schema.
+	SnapshotImportPending = true;
+}
+
+void finishSnapshotImport() {
+	if (!SnapshotImportPending) {
+		return;
+	}
+	SnapshotImportPending = false;
+	if (!QFile::exists(snapshotPath())) {
+		return;
+	}
+	auto target = QString("./tdata/freshdata_premigration_v4.enc");
+	if (QFile::exists(target)) {
+		target = QString("./tdata/freshdata_premigration_v4_%1.enc")
+			.arg(base::unixtime::now());
+	}
+	if (QFile::rename(snapshotPath(), target)) {
+		AyuUtils::RestrictFile(target);
+	} else {
+		LOG(("[freshGram] Database: imported snapshot remains in place."));
+	}
 }
 
 void importLegacyFile() {
@@ -1025,24 +1028,33 @@ void prepareStorage() {
 	storage.sync_schema(true);
 
 	// A database without the version was just made or the import did not finish.
-	auto fresh = false;
-	try {
-		fresh = !storage.get_pointer<SchemaVersion>(1);
-	} catch (...) {
-		fresh = true;
-	}
+	const auto fresh = !storage.get_pointer<SchemaVersion>(1);
 	if (fresh) {
 		if (QFile::exists(snapshotPath())) {
 			importSnapshot();
 		} else if (QFile::exists(legacyPath())) {
 			importLegacyFile();
 		} else {
+			if (!FreshDatabaseState::MayCreateEmptyDatabase(
+					QFile::exists(recoveryRequiredPath()),
+					false)) {
+				throw std::runtime_error(
+					"Database recovery is required; refusing to create an empty database.");
+			}
 			storage.insert(SchemaVersion{1, kLatestVersion});
 		}
 	} else {
 		runMigrations(storage);
 	}
 	storage.sync_schema(true);
+	const auto versionRow = storage.get_pointer<SchemaVersion>(1);
+	if (!versionRow || !FreshDatabaseState::MayPublishReady(
+			versionRow->version,
+			kLatestVersion,
+			false)) {
+		throw std::runtime_error(
+			"Database schema did not reach the supported version.");
+	}
 }
 
 void touchDirtyMarker(bool dirty) {
@@ -1078,8 +1090,21 @@ void initialize() {
 	}
 
 	auto retriedBusy = false;
-	auto resetCorrupted = false;
 	auto restoreIndex = 0;
+	if (QFile::exists(recoveryRequiredPath())) {
+		// A previous process failed while the database handle was open. Move
+		// its files aside only now, then attempt a verified backup. If there is
+		// no backup, leave the marker and fail closed on every later start.
+		if (!AyuDatabase::moveCurrentDatabase()) {
+			LOG(("[freshGram] Database recovery could not preserve the current files."));
+			return;
+		}
+		QFile::remove(brokenPath());
+		if (!FreshDatabaseBackup::restore(restoreIndex)) {
+			LOG(("[freshGram] Database recovery has no verified backup; storage stays closed."));
+			return;
+		}
+	}
 	while (true) {
 		try {
 			prepareStorage();
@@ -1089,6 +1114,29 @@ void initialize() {
 					QString("-shm"),
 					QString("-wal") }) {
 				AyuUtils::RestrictFile(sqlitePath() + extension);
+			}
+			const auto readyVersion = storage.get_pointer<SchemaVersion>(1);
+			if (!readyVersion || !FreshDatabaseState::MayPublishReady(
+					readyVersion->version,
+					kLatestVersion,
+					false)) {
+				throw std::runtime_error(
+					"Database is not ready at the supported schema version.");
+			}
+			finishSnapshotImport();
+			QFile::remove(brokenPath());
+			if (QFile::exists(recoveryRequiredPath())
+				&& !QFile::remove(recoveryRequiredPath())) {
+				throw std::runtime_error(
+					"Database recovery marker could not be cleared.");
+			}
+			if (QFile::exists(recoveryRequiredPath())
+				|| !FreshDatabaseState::MayPublishReady(
+					readyVersion->version,
+					kLatestVersion,
+					false)) {
+				throw std::runtime_error(
+					"Database recovery is still pending.");
 			}
 			DatabaseReady = true;
 			touchDirtyMarker(true);
@@ -1125,21 +1173,36 @@ void initialize() {
 			}
 			if (sqliteError && (code == kSqliteCorrupt || code == kSqliteNotADatabase)) {
 				if (storage.is_opened()) {
-					// WHY: an open file cannot be put aside, it is
-					// replaced from a backup at the next start.
-					auto marker = QFile(brokenPath());
-					if (marker.open(QIODevice::WriteOnly)) {
-						marker.close();
-						AyuUtils::RestrictFile(brokenPath());
+					if (!markRecoveryRequired()) {
+						LOG(("[freshGram] Database recovery marker could not be written; source files remain untouched."));
 					}
+					if (FreshDatabaseState::AfterCorruption(
+							true,
+							false,
+							false)
+						== FreshDatabaseState::RecoveryAction::DeferUntilRestart) {
+						break;
+					}
+				}
+				if (!markRecoveryRequired()) {
+					LOG(("[freshGram] Database recovery marker could not be written; source files remain untouched."));
 					break;
 				}
-				moveCurrentDatabase();
-				if (FreshDatabaseBackup::restore(restoreIndex)) {
+				const auto preserved = AyuDatabase::moveCurrentDatabase();
+				if (!preserved) {
+					LOG(("[freshGram] Database recovery could not preserve the current files."));
+					break;
+				}
+				const auto restored = FreshDatabaseBackup::restore(restoreIndex);
+				const auto action = FreshDatabaseState::AfterCorruption(
+					false,
+					preserved,
+					restored);
+				if (action == FreshDatabaseState::RecoveryAction::RetryFromBackup) {
 					continue;
-				} else if (!resetCorrupted) {
-					resetCorrupted = true;
-					continue;
+				}
+				if (action == FreshDatabaseState::RecoveryAction::FailClosed) {
+					break;
 				}
 			}
 			break;
