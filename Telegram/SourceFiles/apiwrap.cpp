@@ -29,9 +29,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_peer_colors.h"
 #include "api/api_peer_photo.h"
 #include "api/api_polls.h"
+#include "api/api_premium.h"
 #include "api/api_sending.h"
 #include "api/api_share_themes.h"
+#include "api/api_stories.h"
 #include "api/api_text_entities.h"
+#include "api/api_todo_lists.h"
 #include "api/api_rich_tasks.h"
 #include "api/api_ringtones.h"
 #include "api/api_self_destruct.h"
@@ -700,6 +703,9 @@ void ApiWrap::sendMessageFail(
 				topic->setClosed(true);
 			}
 		}
+	}
+	if (itemId) {
+		_session->data().histories().checkReplyTargetSent(itemId, MsgId());
 	}
 }
 
@@ -4702,6 +4708,9 @@ void ApiWrap::sendUploadedDocument(
 void ApiWrap::cancelLocalItem(not_null<HistoryItem*> item) {
 	Expects(item->isSending());
 
+	_session->data().histories().checkReplyTargetSent(
+		item->fullId(),
+		MsgId());
 	if (const auto groupId = item->groupId()) {
 		sendAlbumWithCancelled(item, groupId);
 	}

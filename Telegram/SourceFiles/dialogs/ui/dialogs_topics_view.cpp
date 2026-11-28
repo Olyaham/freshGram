@@ -25,6 +25,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/painter.h"
 #include "ui/power_saving.h"
 
+#include "core/ui_integration.h"
+
 #include "styles/style_dialogs.h"
 
 namespace Dialogs::Ui {

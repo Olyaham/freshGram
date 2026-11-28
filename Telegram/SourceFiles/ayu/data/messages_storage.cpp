@@ -12,6 +12,7 @@
 #include "ayu/data/ayu_database.h"
 #include "ayu/data/fresh_vault.h"
 #include "ayu/utils/ayu_mapper.h"
+#include "ayu/utils/file_perms.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "base/flat_set.h"
 #include "base/timer.h"
@@ -131,7 +132,9 @@ bool WritePhotoBytes(
 		}
 	}
 	if (!bytes.isEmpty()) {
-		QDir().mkpath(QFileInfo(path).absolutePath());
+		if (!AyuUtils::EnsurePrivateDir(QFileInfo(path).absolutePath())) {
+			return false;
+		}
 		return FreshVault::WriteFile(path, bytes);
 	}
 	return true;
@@ -200,7 +203,9 @@ bool WriteDocumentBytes(
 	}
 	const auto bytes = DocumentBytes(media);
 	if (!bytes.isEmpty()) {
-		QDir().mkpath(QFileInfo(path).absolutePath());
+		if (!AyuUtils::EnsurePrivateDir(QFileInfo(path).absolutePath())) {
+			return false;
+		}
 		return FreshVault::WriteFile(path, bytes);
 	}
 	return true;
@@ -550,20 +555,21 @@ std::unique_ptr<base::Timer> OpenedTimer;
 		const QString &target,
 		const QByteArray &bytes) {
 	const auto directory = openedMediaDirectory();
-	if (!QDir().mkpath(directory)) {
+	if (!AyuUtils::EnsurePrivateDir(directory)) {
 		return false;
 	}
-	QFile::setPermissions(
-		directory,
-		QFileDevice::ReadOwner
-			| QFileDevice::WriteOwner
-			| QFileDevice::ExeOwner);
 	auto file = QSaveFile(target);
 	if (!file.open(QIODevice::WriteOnly)) {
 		return false;
 	}
-	file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-	return (file.write(bytes) == bytes.size()) && file.commit();
+	if (!file.setPermissions(
+			QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+		return false;
+	}
+	if (file.write(bytes) != bytes.size() || !file.commit()) {
+		return false;
+	}
+	return AyuUtils::RestrictFile(target);
 }
 
 void CheckOpened() {
@@ -695,7 +701,10 @@ void saveTtlMedia(not_null<HistoryItem*> item) {
 	if (QFile::exists(path)) {
 		return;
 	}
-	QDir().mkpath(QFileInfo(path).absolutePath());
+	if (!AyuUtils::EnsurePrivateDir(QFileInfo(path).absolutePath())) {
+		LOG(("freshGram: could not create private TTL media directory"));
+		return;
+	}
 	if (FreshVault::WriteFile(path, QByteArray(saved.data(), qsizetype(saved.size())))) {
 		LOG(("freshGram: saved self-destructing media of %1").arg(item->id.bare));
 	} else {

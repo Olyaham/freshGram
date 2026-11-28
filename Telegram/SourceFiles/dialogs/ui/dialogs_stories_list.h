@@ -32,30 +32,6 @@ class ImportantTooltip;
 
 namespace Dialogs::Stories {
 
-struct Element {
-	uint64 id = 0;
-	QString name;
-	std::shared_ptr<Ui::DynamicImage> thumbnail;
-	uint32 count : 15 = 0;
-	uint32 unreadCount : 15 = 0;
-	uint32 hasVideoStream : 1 = 0;
-	uint32 skipSmall : 1 = 0;
-	uint32 addButton : 1 = 0; // freshGram: a plus to post a story.
-
-	friend inline bool operator==(
-		const Element &a,
-		const Element &b) = default;
-};
-
-struct Content {
-	std::vector<Element> elements;
-	int total = 0;
-
-	friend inline bool operator==(
-		const Content &a,
-		const Content &b) = default;
-};
-
 struct ShowMenuRequest {
 	uint64 id = 0;
 	Ui::Menu::MenuCallback callback;
@@ -96,6 +72,8 @@ public:
 	}
 	void setShowTitle(bool shown);
 	[[nodiscard]] rpl::producer<uint64> clicks() const;
+	[[nodiscard]] rpl::producer<uint64> addStoryClicks() const;
+	[[nodiscard]] rpl::producer<uint64> cancelUploadRequests() const;
 	[[nodiscard]] rpl::producer<QList<QUrl>> fileDrops() const;
 	[[nodiscard]] rpl::producer<ShowMenuRequest> showMenuRequests() const;
 	[[nodiscard]] rpl::producer<bool> toggleExpandedRequests() const;
@@ -198,6 +176,10 @@ private:
 	Content _content;
 	Data _data;
 	rpl::event_stream<uint64> _clicks;
+	rpl::event_stream<uint64> _addStoryClicks;
+	rpl::event_stream<uint64> _cancelUploadRequests;
+	UploadCancelOverlay _uploadCancel;
+	mutable std::optional<std::pair<uint64, QRectF>> _addBadge;
 	rpl::event_stream<QList<QUrl>> _fileDrops;
 	rpl::event_stream<ShowMenuRequest> _showMenuRequests;
 	rpl::event_stream<bool> _toggleExpandedRequests;

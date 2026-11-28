@@ -41,6 +41,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ayu/ayu_worker.h"
 #include "ayu/data/messages_storage.h"
 #include "ayu/utils/telegram_helpers.h"
+#include "history/history_item_components.h"
+#include "iv/iv_rich_page.h"
+#include "main/main_session.h"
+#include "window/notifications_manager.h"
+
 
 
 namespace Data {
@@ -1231,8 +1236,17 @@ void Histories::sendCreateTopicRequest(
 		MTPInputPeer() // send_as
 	)).done([=](const MTPUpdates &result) {
 		api->applyUpdates(result, randomId);
-	}).fail([=](const MTP::Error &error) {
-		api->sendMessageFail(error, history->peer, randomId);
+	}).fail([=](
+			const MTP::Error &error,
+			const MTP::Response &response) {
+		const auto fullRootId = FullMsgId(history->peer->id, rootId);
+		api->sendMessageFail(
+			error,
+			history->peer,
+			randomId,
+			fullRootId);
+		session().data().unregisterMessageRandomId(randomId);
+		failCreatingTopic(fullRootId, error, response);
 	}).send();
 }
 
@@ -1263,7 +1277,7 @@ int Histories::sendPreparedMessage(
 		}
 		i->second.push_back({
 			.randomId = randomId,
-			.replyTo = replyTo.messageId,
+			.replyTo = std::move(replyTo),
 			.message = std::move(message),
 			.done = std::move(done),
 			.fail = std::move(fail),
@@ -1278,6 +1292,27 @@ int Histories::sendPreparedMessage(
 	};
 	realReplyTo.messageId = topicReplyToId(replyTo.messageId);
 	realReplyTo.topicRootId = topicReplyToId(replyTo.topicRootId);
+	if (IsClientMsgId(realReplyTo.topicRootId)) {
+		discardCreatingTopic(history, realReplyTo.topicRootId);
+		return 0;
+	}
+	const auto targetId = realReplyTo.messageId;
+	if (IsClientMsgId(targetId.msg) && targetId.peer == history->peer->id) {
+		const auto target = _owner->message(targetId);
+		if (target && target->isSending()) {
+			const auto id = ++_requestAutoincrement;
+			_delayedByReplyTarget[targetId].push_back({
+				.randomId = randomId,
+				.replyTo = std::move(replyTo),
+				.message = std::move(message),
+				.done = std::move(done),
+				.fail = std::move(fail),
+				.requestId = id,
+			});
+			_delayedByReplyRequests.emplace(id);
+			return id;
+		}
+	}
 	return v::match(message(history, realReplyTo), [&](const auto &request) {
 		const auto type = RequestType::Send;
 		return sendRequest(history, type, [=](Fn<void()> finish) {
@@ -1344,6 +1379,57 @@ void Histories::checkTopicCreated(FullMsgId rootId, MsgId realRoot) {
 	}
 }
 
+void Histories::checkReplyTargetSent(FullMsgId localId, MsgId realId) {
+	const auto i = _delayedByReplyTarget.find(localId);
+	if (i == end(_delayedByReplyTarget)) {
+		return;
+	}
+	auto delayed = base::take(i->second);
+	_delayedByReplyTarget.erase(i);
+
+	const auto history = _owner->history(localId.peer);
+	for (auto &entry : delayed) {
+		_delayedByReplyRequests.remove(entry.requestId);
+		const auto itemId = _owner->messageIdByRandomId(entry.randomId);
+		const auto item = itemId ? _owner->message(itemId) : nullptr;
+		if (!realId || (itemId && !item)) {
+			discardDelayedMessage(entry.randomId);
+			continue;
+		} else if (item) {
+			const auto reply = item->Get<HistoryMessageReply>();
+			item->setReplyFields(
+				realId,
+				item->topicRootId(),
+				reply && reply->topicPost());
+		}
+		entry.replyTo.messageId.msg = realId;
+		sendPreparedMessage(
+			history,
+			std::move(entry.replyTo),
+			entry.randomId,
+			std::move(entry.message),
+			std::move(entry.done),
+			std::move(entry.fail));
+	}
+}
+
+void Histories::discardCreatingTopic(
+		not_null<History*> history,
+		MsgId rootId) {
+	const auto i = _creatingTopics.find({ history->peer->id, rootId });
+	if (i != end(_creatingTopics)) {
+		const auto discarded = base::take(i->second);
+		_creatingTopics.erase(i);
+		for (const auto &entry : discarded) {
+			_creatingTopicRequests.remove(entry.requestId);
+			_owner->unregisterMessageRandomId(entry.randomId);
+		}
+	}
+	crl::on_main(&session(), [=] {
+		history->destroyMessagesByTopic(rootId);
+	});
+}
+
 FullMsgId Histories::convertTopicReplyToId(
 		not_null<History*> history,
 		FullMsgId replyToId) const {
@@ -1375,6 +1461,9 @@ void Histories::cancelRequest(int id) {
 	} else if (_creatingTopicRequests.contains(id)) {
 		cancelDelayedByTopicRequest(id);
 		return;
+	} else if (_delayedByReplyRequests.contains(id)) {
+		cancelDelayedByReplyRequest(id);
+		return;
 	}
 	const auto history = _historyByRequest.take(id);
 	if (!history) {
@@ -1390,11 +1479,83 @@ void Histories::cancelRequest(int id) {
 
 void Histories::cancelDelayedByTopicRequest(int id) {
 	for (auto &[rootId, messages] : _creatingTopics) {
-		messages.erase(
-			ranges::remove(messages, id, &DelayedByTopicMessage::requestId),
-			end(messages));
+		const auto i = ranges::find(
+			messages,
+			id,
+			&DelayedByTopicMessage::requestId);
+		if (i != end(messages)) {
+			const auto randomId = i->randomId;
+			messages.erase(i);
+			_creatingTopicRequests.remove(id);
+			discardDelayedMessage(randomId);
+			return;
+		}
 	}
 	_creatingTopicRequests.remove(id);
+}
+
+void Histories::cancelDelayedByReplyRequest(int id) {
+	for (auto &[targetId, messages] : _delayedByReplyTarget) {
+		const auto i = ranges::find(
+			messages,
+			id,
+			&DelayedByTopicMessage::requestId);
+		if (i != end(messages)) {
+			const auto randomId = i->randomId;
+			messages.erase(i);
+			_delayedByReplyRequests.remove(id);
+			discardDelayedMessage(randomId);
+			return;
+		}
+	}
+	_delayedByReplyRequests.remove(id);
+}
+
+void Histories::discardDelayedMessage(uint64 randomId) {
+	if (!randomId) {
+		return;
+	}
+	const auto itemId = _owner->messageIdByRandomId(randomId);
+	_owner->unregisterMessageRandomId(randomId);
+	if (!itemId || !_owner->message(itemId)) {
+		return;
+	}
+	crl::on_main(&session(), [=] {
+		if (const auto item = _owner->message(itemId)) {
+			item->destroy();
+		}
+	});
+}
+
+void Histories::failCreatingTopic(
+		FullMsgId rootId,
+		const MTP::Error &error,
+		const MTP::Response &response) {
+	const auto i = _creatingTopics.find(rootId);
+	if (i == end(_creatingTopics)) {
+		return;
+	}
+	auto scheduled = base::take(i->second);
+	_creatingTopics.erase(i);
+	const auto history = _owner->history(rootId.peer);
+	for (auto &entry : scheduled) {
+		_creatingTopicRequests.remove(entry.requestId);
+		const auto itemId = _owner->messageIdByRandomId(entry.randomId);
+		if (entry.fail) {
+			entry.fail(error, response);
+		} else {
+			session().api().sendMessageFail(
+				error,
+				history->peer,
+				entry.randomId,
+				itemId);
+		}
+		_owner->unregisterMessageRandomId(entry.randomId);
+	}
+	if (const auto forum = history->asForum();
+		forum && forum->creating(rootId.msg)) {
+		forum->discardCreatingId(rootId.msg);
+	}
 }
 
 void Histories::finishSentRequest(

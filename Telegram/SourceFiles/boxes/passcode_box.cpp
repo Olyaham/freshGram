@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/passcode_box.h"
 
+#include "styles/style_boxes.h"
+
 #include "api/api_cloud_password.h"
 #include "main/main_session.h"
 #include "main/main_domain.h"
@@ -36,6 +38,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "passport/passport_panel_edit_contact.h"
 #include "settings/sections/settings_privacy_security.h"
 #include "ui/layers/show.h"
+#include "apiwrap.h"
+#include "base/qt/qt_common_adapters.h"
+#include "base/bytes.h"
+#include "base/unixtime.h"
+#include "ui/wrap/vertical_layout.h"
+
 #include "styles/style_layers.h"
 #include "styles/style_passcode_box.h"
 

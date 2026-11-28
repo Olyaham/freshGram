@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_polls.h"
 
+#include "styles/style_polls.h"
+
 #include "api/api_common.h"
 #include "api/api_sending.h"
 #include "api/api_statistics_data_deserialize.h"

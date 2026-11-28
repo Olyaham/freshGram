@@ -45,6 +45,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/dropdown_menu.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
+#include "ui/widgets/selecting_scroll.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/table_layout.h"
 #include "ui/wrap/vertical_layout.h"
@@ -67,6 +68,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QGuiApplication>
 #include <QtGui/QClipboard>
 #include <QtWidgets/QTextEdit>
+
+#include <limits>
 
 namespace {
 
@@ -626,6 +629,20 @@ private:
 	int rowHeight() const;
 	void refreshProxyForCalls();
 	void refreshProxyRotation();
+	void refreshButtons();
+	void refreshSelection();
+	void toggleChosen(int id);
+	void chooseRange(int fromId, int tillId, bool chosen);
+	void handleRowEvent(int id, not_null<QEvent*> e);
+	void rowClicked(int id);
+	void updateDragSelection(QPoint globalPosition);
+	void finishPress();
+	void cancelPress();
+	[[nodiscard]] int rowIdAt(QPoint globalPosition) const;
+	[[nodiscard]] int dragScrollDelta(QPoint globalPosition) const;
+	void clearChosen();
+	void deleteChosen();
+	void shareChosen();
 
 	not_null<ProxiesBoxController*> _controller;
 	Core::SettingsProxy &_settings;
@@ -642,6 +659,20 @@ private:
 	int _currentProxySupportsCallsId = 0;
 
 	base::flat_map<int, base::unique_qptr<ProxyRow>> _rows;
+	struct Press {
+		int id = 0;
+		bool selection = false;
+		bool chosen = false;
+		bool dragged = false;
+		bool held = true;
+		base::flat_set<int> initial;
+	};
+
+	base::flat_set<int> _chosen;
+	std::optional<Press> _press;
+	int _anchorId = 0;
+	bool _selecting = false;
+	QPointer<Ui::RpWidget> _inner;
 
 	QPointer<Ui::RpWidget> _addProxyButton;
 	QPointer<Ui::RpWidget> _shareListButton;
@@ -713,11 +744,42 @@ private:
 
 ProxyRow::ProxyRow(QWidget *parent, View &&view)
 : RippleButton(parent, st::proxyRowRipple)
-, _menuToggle(this, st::topBarMenuToggle) {
+, _menuToggle(this, st::topBarMenuToggle)
+, _check(st::proxyRowCheck, [=] { update(); }) {
 	setupControls(std::move(view));
 }
 
 ProxyRow::~ProxyRow() = default;
+
+void ProxyRow::setChosen(bool selecting, bool chosen, anim::type animated) {
+	_check.setChecked(chosen, animated);
+	if (_selecting != selecting) {
+		_selecting = selecting;
+		if (_selecting) {
+			_menuToggle->hide();
+		}
+		_selectingAnimation.start(
+			[=] { update(); },
+			_selecting ? 0. : 1.,
+			_selecting ? 1. : 0.,
+			st::defaultRadio.duration);
+		_selectingAnimation.setFinishedCallback([=] {
+			_menuToggle->setVisible(!_selecting);
+		});
+		if (animated == anim::type::instant) {
+			_selectingAnimation.stop();
+			_menuToggle->setVisible(!_selecting);
+		}
+	}
+}
+
+bool ProxyRow::deleted() const {
+	return _view.deleted;
+}
+
+rpl::producer<> ProxyRow::chooseClicks() const {
+	return _chooseClicks.events();
+}
 
 rpl::producer<> ProxyRow::deleteClicks() const {
 	return _deleteClicks.events();
@@ -752,7 +814,13 @@ void ProxyRow::setupControls(View &&view) {
 }
 
 int ProxyRow::countAvailableWidth() const {
-	return width() - _skipLeft - _skipRight;
+	const auto selecting = _selectingAnimation.value(_selecting ? 1. : 0.);
+	return width()
+		- _skipLeft
+		- anim::interpolate(
+			_skipRight,
+			st::proxyRowSelectingSkipRight,
+			selecting);
 }
 
 void ProxyRow::updateFields(View &&view) {
@@ -851,6 +919,7 @@ void ProxyRow::paintEvent(QPaintEvent *e) {
 	}
 
 	paintCheck(p);
+	paintMenuToggle(p);
 
 	p.setPen(st::proxyRowTitleFg);
 	p.setFont(st::semiboldFont);
@@ -915,6 +984,58 @@ void ProxyRow::paintEvent(QPaintEvent *e) {
 }
 
 void ProxyRow::paintCheck(Painter &p) {
+	const auto selecting = _selectingAnimation.value(_selecting ? 1. : 0.);
+	const auto opacity = p.opacity();
+	if (selecting < 1.) {
+		p.setOpacity(opacity * (1. - selecting));
+		paintRadio(p);
+	}
+	if (selecting > 0.) {
+		p.setOpacity(opacity * selecting);
+		paintChosen(p);
+	}
+	p.setOpacity(opacity);
+}
+
+void ProxyRow::paintChosen(Painter &p) {
+	const auto &radio = st::defaultRadio;
+	const auto size = st::proxyRowCheck.size;
+	const auto left = st::proxyRowPadding.left()
+		+ (radio.diameter - size) / 2;
+	const auto top = (height() - radio.diameter - radio.thickness) / 2
+		+ (radio.diameter - size) / 2;
+	const auto half = radio.thickness / 2.;
+
+	PainterHighQualityEnabler hq(p);
+	auto pen = QPen(radio.untoggledFg);
+	pen.setWidth(radio.thickness);
+	p.setPen(pen);
+	p.setBrush(Qt::NoBrush);
+	p.drawEllipse(style::rtlrect(
+		QRectF(Rect(left, top, Size(size))) - Margins(half),
+		width()));
+	_check.paint(p, left, top, width());
+}
+
+void ProxyRow::paintMenuToggle(Painter &p) {
+	if (!_menuToggle->isHidden()) {
+		return;
+	}
+	const auto selecting = _selectingAnimation.value(_selecting ? 1. : 0.);
+	if (selecting >= 1.) {
+		return;
+	}
+	const auto &st = st::topBarMenuToggle;
+	const auto opacity = p.opacity();
+	p.setOpacity(opacity * (1. - selecting));
+	st.icon.paint(
+		p,
+		myrtlrect(_menuToggle->geometry()).topLeft() + st.iconPosition,
+		width());
+	p.setOpacity(opacity);
+}
+
+void ProxyRow::paintRadio(Painter &p) {
 	const auto loading = _progress
 		? _progress->computeState()
 		: Ui::RadialState{ 0., 0, arc::kFullLength };
@@ -982,37 +1103,12 @@ void ProxyRow::showMenu() {
 		}
 	});
 	_menuToggle->installEventFilter(_menu);
-	const auto addAction = [&](
+	fillMenu([&](
 			const QString &text,
 			Fn<void()> callback,
 			const style::icon *icon) {
-		return _menu->addAction(text, std::move(callback), icon);
-	};
-	addAction(tr::lng_proxy_menu_edit(tr::now), [=] {
-		_editClicks.fire({});
-	}, &st::menuIconEdit);
-	if (_view.canOpenBrowser) {
-		addAction(tr::lng_proxy_web_open(tr::now), [=] {
-			_openBrowserClicks.fire({});
-		}, &st::menuIconLink);
-	}
-	if (_view.supportsShare) {
-		addAction(tr::lng_proxy_edit_share(tr::now), [=] {
-			_shareClicks.fire({});
-		}, &st::menuIconShare);
-		addAction(tr::lng_group_invite_context_qr(tr::now), [=] {
-			_showQrClicks.fire({});
-		}, &st::menuIconQrCode);
-	}
-	if (_view.deleted) {
-		addAction(tr::lng_proxy_menu_restore(tr::now), [=] {
-			_restoreClicks.fire({});
-		}, &st::menuIconRestore);
-	} else {
-		addAction(tr::lng_proxy_menu_delete(tr::now), [=] {
-			_deleteClicks.fire({});
-		}, &st::menuIconDelete);
-	}
+		_menu->addAction(text, std::move(callback), icon);
+	});
 	const auto parentTopLeft = window()->mapToGlobal(QPoint());
 	const auto buttonTopLeft = _menuToggle->mapToGlobal(QPoint());
 	const auto parent = QRect(parentTopLeft, window()->size());
@@ -1044,6 +1140,56 @@ void ProxyRow::showMenu() {
 	}
 }
 
+void ProxyRow::fillMenu(const AddAction &addAction) {
+	addAction(tr::lng_proxy_menu_edit(tr::now), [=] {
+		_editClicks.fire({});
+	}, &st::menuIconEdit);
+	if (!_view.deleted && !_check.checked()) {
+		addAction(tr::lng_context_select_msg(tr::now), [=] {
+			_chooseClicks.fire({});
+		}, &st::menuIconSelect);
+	}
+	if (_view.canOpenBrowser) {
+		addAction(tr::lng_proxy_web_open(tr::now), [=] {
+			_openBrowserClicks.fire({});
+		}, &st::menuIconLink);
+	}
+	if (_view.supportsShare) {
+		addAction(tr::lng_proxy_edit_share(tr::now), [=] {
+			_shareClicks.fire({});
+		}, &st::menuIconShare);
+		addAction(tr::lng_group_invite_context_qr(tr::now), [=] {
+			_showQrClicks.fire({});
+		}, &st::menuIconQrCode);
+	}
+	if (_view.deleted) {
+		addAction(tr::lng_proxy_menu_restore(tr::now), [=] {
+			_restoreClicks.fire({});
+		}, &st::menuIconRestore);
+	} else {
+		addAction(tr::lng_proxy_menu_delete(tr::now), [=] {
+			_deleteClicks.fire({});
+		}, &st::menuIconDelete);
+	}
+}
+
+void ProxyRow::contextMenuEvent(QContextMenuEvent *e) {
+	e->accept();
+	if (_menu || _selecting) {
+		return;
+	}
+	_contextMenu = base::make_unique_q<Ui::PopupMenu>(
+		this,
+		st::popupMenuWithIcons);
+	fillMenu([&](
+			const QString &text,
+			Fn<void()> callback,
+			const style::icon *icon) {
+		_contextMenu->addAction(text, std::move(callback), icon);
+	});
+	_contextMenu->popup(e->globalPos());
+}
+
 namespace {
 
 ProxiesBox::ProxiesBox(
@@ -1062,9 +1208,15 @@ ProxiesBox::ProxiesBox(
 }
 
 void ProxiesBox::keyPressEvent(QKeyEvent *e) {
-	if (e->key() == Qt::Key_Copy
+	if (e->key() == Qt::Key_Escape && _selecting) {
+		clearChosen();
+	} else if (e->key() == Qt::Key_Copy
 		|| (e->key() == Qt::Key_C && e->modifiers() == Qt::ControlModifier)) {
-		_controller->shareItems();
+		if (_selecting) {
+			shareChosen();
+		} else {
+			_controller->shareItems();
+		}
 	} else if (e->key() == Qt::Key_Paste
 		|| (e->key() == Qt::Key_V && e->modifiers() == Qt::ControlModifier)) {
 		AddProxyFromClipboard(_controller, uiShow());
@@ -1075,11 +1227,7 @@ void ProxiesBox::keyPressEvent(QKeyEvent *e) {
 
 void ProxiesBox::prepare() {
 	setTitle(tr::lng_proxy_settings());
-
-	_addProxyButton = addButton(tr::lng_proxy_add(), [=] { addNewProxy(); });
-	addButton(tr::lng_close(), [=] { closeBox(); });
-
-	setupTopButton();
+	refreshButtons();
 	setupContent();
 }
 
@@ -1138,6 +1286,12 @@ void ProxiesBox::setupTopButton() {
 
 void ProxiesBox::setupContent() {
 	const auto inner = setInnerWidget(object_ptr<Ui::VerticalLayout>(this));
+	_inner = inner;
+	scrolls() | rpl::on_next([=] {
+		if (_press && _press->held) {
+			updateDragSelection(QCursor::pos());
+		}
+	}, inner->lifetime());
 
 	_tryIPv6 = inner->add(
 		object_ptr<Ui::Checkbox>(
@@ -1366,6 +1520,20 @@ void ProxiesBox::applyView(View &&view) {
 
 	const auto id = view.id;
 	const auto i = _rows.find(id);
+	if (view.deleted || view.host.isEmpty()) {
+		if (_anchorId == id) {
+			_anchorId = 0;
+		}
+		if (_press) {
+			_press->initial.remove(id);
+			if (_press->id == id && view.host.isEmpty()) {
+				cancelPress();
+			}
+		}
+		if (_chosen.remove(id)) {
+			refreshSelection();
+		}
+	}
 	if (i == _rows.end()) {
 		const auto wrap = _wrap
 			? _wrap.data()
@@ -1377,6 +1545,7 @@ void ProxiesBox::applyView(View &&view) {
 				wrap,
 				std::move(view))));
 		setupButtons(id, i->second.get());
+		i->second->setChosen(_selecting, false, anim::type::instant);
 		if (_noRows) {
 			_noRows.reset();
 		}
@@ -1439,10 +1608,228 @@ void ProxiesBox::setupButtons(int id, not_null<ProxyRow*> button) {
 		_controller->openBrowser(id);
 	}, button->lifetime());
 
+	button->chooseClicks(
+	) | rpl::on_next([=] {
+		toggleChosen(id);
+	}, button->lifetime());
+
+	button->events(
+	) | rpl::on_next([=](not_null<QEvent*> e) {
+		handleRowEvent(id, e);
+	}, button->lifetime());
+
 	button->clicks(
 	) | rpl::on_next([=] {
-		_controller->applyItem(id);
+		rowClicked(id);
 	}, button->lifetime());
+
+	Ui::SetupSelectingScroll(button, [=](int pixels) {
+		scrollToY(scrollTop() + pixels);
+	}, [=](QPoint globalPosition) {
+		return dragScrollDelta(globalPosition);
+	});
+}
+
+void ProxiesBox::handleRowEvent(int id, not_null<QEvent*> e) {
+	const auto type = e->type();
+	if (type != QEvent::MouseButtonPress
+		&& type != QEvent::MouseMove
+		&& type != QEvent::MouseButtonRelease) {
+		return;
+	}
+	const auto mouse = static_cast<QMouseEvent*>(e.get());
+	if (type == QEvent::MouseButtonPress) {
+		if (mouse->button() == Qt::LeftButton) {
+			_press = Press{
+				.id = id,
+				.selection = _selecting
+					|| base::IsCtrlPressed()
+					|| base::IsShiftPressed(),
+				.chosen = !_chosen.contains(id),
+				.initial = _chosen,
+			};
+		}
+	} else if (type == QEvent::MouseMove) {
+		if (!(mouse->buttons() & Qt::LeftButton)) {
+			finishPress();
+		} else {
+			updateDragSelection(mouse->globalPosition().toPoint());
+		}
+	} else if (mouse->button() == Qt::LeftButton) {
+		finishPress();
+	}
+}
+
+void ProxiesBox::rowClicked(int id) {
+	const auto press = base::take(_press);
+	const auto own = press && (press->id == id);
+	if (own && press->dragged) {
+		return;
+	}
+	const auto shift = base::IsShiftPressed();
+	const auto selection = own
+		? press->selection
+		: (_selecting || base::IsCtrlPressed() || shift);
+	if (!selection) {
+		_controller->applyItem(id);
+	} else if (shift && _anchorId && _anchorId != id) {
+		chooseRange(_anchorId, id, true);
+		refreshSelection();
+	} else {
+		toggleChosen(id);
+	}
+}
+
+void ProxiesBox::updateDragSelection(QPoint globalPosition) {
+	if (!_press || !_press->held || !_press->selection) {
+		return;
+	}
+	const auto id = rowIdAt(globalPosition);
+	if (!id || (!_press->dragged && id == _press->id)) {
+		return;
+	}
+	_press->dragged = true;
+	_anchorId = _press->id;
+	_chosen = _press->initial;
+	chooseRange(_press->id, id, _press->chosen);
+	refreshSelection();
+}
+
+void ProxiesBox::finishPress() {
+	if (_press && _press->held) {
+		_press->held = false;
+		if (_press->dragged) {
+			refreshSelection();
+		}
+	}
+}
+
+void ProxiesBox::cancelPress() {
+	if (_press) {
+		_press->held = false;
+		_press->dragged = true;
+	}
+}
+
+int ProxiesBox::rowIdAt(QPoint globalPosition) const {
+	if (!_wrap) {
+		return 0;
+	}
+	const auto y = _wrap->mapFromGlobal(globalPosition).y();
+	auto result = 0;
+	auto distance = std::numeric_limits<int>::max();
+	for (const auto &[id, row] : _rows) {
+		const auto top = row->y();
+		const auto bottom = top + row->height();
+		const auto rowDistance = (y < top)
+			? (top - y)
+			: (y >= bottom)
+			? (y - bottom + 1)
+			: 0;
+		if (rowDistance < distance) {
+			distance = rowDistance;
+			result = id;
+		}
+	}
+	return result;
+}
+
+int ProxiesBox::dragScrollDelta(QPoint globalPosition) const {
+	if (!_press || !_press->held || !_press->selection || !_inner) {
+		return 0;
+	}
+	return Ui::SelectingScrollDelta(
+		_inner->visibleRegion().boundingRect(),
+		_inner->mapFromGlobal(globalPosition).y());
+}
+
+void ProxiesBox::chooseRange(int fromId, int tillId, bool chosen) {
+	const auto from = _rows.find(fromId);
+	const auto till = _rows.find(tillId);
+	if (from == end(_rows) || till == end(_rows)) {
+		return;
+	}
+	const auto top = std::min(from->second->y(), till->second->y());
+	const auto bottom = std::max(from->second->y(), till->second->y());
+	for (const auto &[id, row] : _rows) {
+		if (row->y() < top || row->y() > bottom) {
+			continue;
+		} else if (!chosen) {
+			_chosen.remove(id);
+		} else if (!row->deleted()) {
+			_chosen.emplace(id);
+		}
+	}
+}
+
+void ProxiesBox::refreshButtons() {
+	clearButtons();
+	setupTopButton();
+	if (_selecting) {
+		addLeftButton(
+			tr::lng_selected_delete(),
+			[=] { deleteChosen(); },
+			st::attentionBoxButton);
+		addButton(tr::lng_proxy_edit_share(), [=] { shareChosen(); });
+		addButton(tr::lng_selected_clear(), [=] { clearChosen(); });
+	} else {
+		_addProxyButton = addButton(
+			tr::lng_proxy_add(),
+			[=] { addNewProxy(); });
+		addButton(tr::lng_close(), [=] { closeBox(); });
+	}
+}
+
+void ProxiesBox::refreshSelection() {
+	const auto selecting = !_chosen.empty()
+		|| (_press && _press->held && _press->dragged);
+	if (!selecting) {
+		_anchorId = 0;
+	}
+	for (const auto &[id, row] : _rows) {
+		row->setChosen(selecting, _chosen.contains(id), anim::type::normal);
+	}
+	if (selecting) {
+		setTitle(tr::lng_proxy_selected(
+			tr::now,
+			lt_count,
+			int(_chosen.size())));
+	} else {
+		setTitle(tr::lng_proxy_settings());
+	}
+	if (_selecting != selecting) {
+		_selecting = selecting;
+		refreshButtons();
+	}
+}
+
+void ProxiesBox::toggleChosen(int id) {
+	const auto i = _rows.find(id);
+	if (i == _rows.end() || i->second->deleted()) {
+		return;
+	} else if (!_chosen.remove(id)) {
+		_chosen.emplace(id);
+	}
+	_anchorId = id;
+	refreshSelection();
+}
+
+void ProxiesBox::clearChosen() {
+	cancelPress();
+	_chosen.clear();
+	refreshSelection();
+}
+
+void ProxiesBox::deleteChosen() {
+	cancelPress();
+	_controller->deleteItems(base::take(_chosen));
+	refreshSelection();
+}
+
+void ProxiesBox::shareChosen() {
+	cancelPress();
+	_controller->shareItems(base::take(_chosen));
+	refreshSelection();
 }
 
 ProxyBox::ProxyBox(
@@ -2240,6 +2627,12 @@ void ProxiesBoxController::deleteItems() {
 	}
 }
 
+void ProxiesBoxController::deleteItems(const base::flat_set<int> &ids) {
+	for (const auto id : ids) {
+		setDeleted(id, true);
+	}
+}
+
 void ProxiesBoxController::restoreItem(int id) {
 	setDeleted(id, false);
 }
@@ -2249,9 +2642,19 @@ void ProxiesBoxController::shareItem(int id, bool qr) {
 }
 
 void ProxiesBoxController::shareItems() {
+	auto ids = base::flat_set<int>();
+	for (const auto &item : _list) {
+		ids.emplace(item.id);
+	}
+	shareItems(ids);
+}
+
+void ProxiesBoxController::shareItems(const base::flat_set<int> &ids) {
 	auto result = QString();
 	for (const auto &item : _list) {
-		if (!item.deleted && ProxyDataIsShareable(item.data)) {
+		if (!ids.contains(item.id)) {
+			continue;
+		} else if (!item.deleted && ProxyDataIsShareable(item.data)) {
 			const auto link = ProxyDataToPublicLink(_account, item.data);
 			if (!link.isEmpty()) {
 				result += (result.isEmpty() ? QString() : u"\n\n"_q) + link;

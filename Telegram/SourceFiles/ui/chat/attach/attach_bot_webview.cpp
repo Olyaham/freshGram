@@ -181,6 +181,18 @@ void NavigateToExternalShellTop(not_null<Webview::Window*> window) {
 		&& normalizedA == normalizedB;
 }
 
+[[nodiscard]] QByteArray OriginCheckScript(const QString &origin) {
+	auto url = QUrl(origin);
+	if ((url.scheme() == u"https"_q && url.port() == 443)
+		|| (url.scheme() == u"http"_q && url.port() == 80)) {
+		url.setPort(-1);
+	}
+	const auto encoded = QJsonDocument(QJsonArray{
+		QString::fromLatin1(url.toEncoded()),
+	}).toJson(QJsonDocument::Compact);
+	return "this.location.origin === " + encoded + "[0]";
+}
+
 [[nodiscard]] RectPart ParsePosition(const QString &position) {
 	if (position == u"left"_q) {
 		return RectPart::Left;
@@ -1373,6 +1385,7 @@ Panel::Panel(Args &&args)
 }
 
 Panel::~Panel() {
+	closeExternalShellPopup();
 	base::take(_webview);
 	_progress = nullptr;
 	_externalLayer = nullptr;
@@ -1618,7 +1631,6 @@ bool Panel::showWebview(Args &&args, const Webview::ThemeParams &params) {
 	_externalUrl = args.url;
 	_sameOrigin = args.sameOrigin;
 	_initialOrigin = OriginFromUrl(args.url);
-	_currentOrigin = _initialOrigin;
 	if (_externalShell && !_webview) {
 		resetExternalShellIdentity();
 	}
@@ -2030,7 +2042,13 @@ void Panel::closeExternalShellLayer() {
 	if (_externalLayer) {
 		_externalLayer->hideLayers(anim::type::normal);
 	}
-	Webview::CloseBlockingPopup();
+	closeExternalShellPopup();
+}
+
+void Panel::closeExternalShellPopup() {
+	if (const auto close = base::take(_closeExternalShellPopup)) {
+		close();
+	}
 }
 
 void Panel::showExternalShellError(TextWithEntities text) {
@@ -2041,13 +2059,13 @@ void Panel::showExternalShellError(TextWithEntities text) {
 	base::take(_webview);
 	_externalWebviewParent = nullptr;
 	_webviewParent = nullptr;
-	Webview::CloseBlockingPopup();
+	closeExternalShellPopup();
 	if (!_externalLayer) {
 		showCriticalError(text);
 		return;
 	}
 	_externalLayer->setAnchor(
-		anchor.anchorGeometry,
+		std::nullopt,
 		anchor.outerSize,
 		anchor.transientParent);
 	const auto weak = base::make_weak(this);
@@ -2081,14 +2099,11 @@ Panel::ExternalShellAnchor Panel::externalShellAnchor() const {
 	}
 	auto popupAnchor = _webview->window.popupAnchor();
 	auto result = ExternalShellAnchor{
-		.anchorGeometry = std::move(popupAnchor.geometry),
 		.outerSize = std::move(popupAnchor.outerSize),
 		.transientParent = CompatibleForeignParent(
 			std::move(popupAnchor.transientParent)),
 	};
-	if (!result.transientParent
-		&& !result.anchorGeometry
-		&& !result.outerSize) {
+	if (!result.transientParent && !result.outerSize) {
 		return {};
 	}
 	return result;
@@ -2102,21 +2117,16 @@ QWidget *Panel::webviewWindowForPopup() const {
 void Panel::showPopup(
 		Webview::PopupArgs &&args,
 		Fn<void(Webview::PopupResult)> done) {
-	if (!_externalShell) {
-		// Never block here: a nested event loop started from inside a
-		// webview callback would run queued main thread work, including
-		// the deferred close of this very panel, and the whole object
-		// graph under the running callback would be destroyed.
-		Webview::ShowPopupAsync(std::move(args), std::move(done), true);
-		return;
+	if (_externalShell) {
+		const auto anchor = externalShellAnchor();
+		args.transientParent = anchor.transientParent;
+		args.parent = nullptr;
+		setExternalShellBlocked(true);
 	}
-	const auto anchor = externalShellAnchor();
-	args.anchorGeometry = anchor.anchorGeometry;
-	args.transientParent = anchor.transientParent;
-	args.parent = nullptr;
-	setExternalShellBlocked(true);
 	const auto weak = base::make_weak(this);
-	Webview::ShowPopupAsync(
+	// Avoid a nested event loop: closing the panel from a popup callback
+	// would otherwise destroy the webview below its active callback frame.
+	auto close = Webview::ShowPopupAsync(
 		std::move(args),
 		[=, done = std::move(done)](
 				Webview::PopupResult result) mutable {
@@ -2127,7 +2137,10 @@ void Panel::showPopup(
 				done(std::move(result));
 			}
 		},
-		false);
+		true);
+	if (_externalShell) {
+		_closeExternalShellPopup = std::move(close);
+	}
 }
 
 void Panel::createWebviewBottom() {
@@ -2495,15 +2508,16 @@ bool Panel::createWebview(const Webview::ThemeParams &params) {
 		}
 	});
 
-	raw->setNavigationStartHandler([=](const QString &uri, bool newWindow) {
+	raw->setNavigationPolicyHandler([=](const QString &uri, bool newWindow) {
 		if (_delegate->botHandleLocalUri(uri, false)) {
 			return false;
 		} else if (newWindow) {
 			return true;
 		}
-		_currentOrigin = OriginFromUrl(uri);
-		showWebviewProgress();
 		return true;
+	});
+	raw->setNavigationStartHandler([=] {
+		showWebviewProgress();
 	});
 	raw->setNavigationDoneHandler([=](bool success) {
 		hideWebviewProgress();
@@ -2527,7 +2541,6 @@ bool Panel::createWebview(const Webview::ThemeParams &params) {
 	if (_externalShell) {
 		raw->setDialogHandler([=](Webview::DialogArgs args) {
 			const auto anchor = externalShellAnchor();
-			args.anchorGeometry = anchor.anchorGeometry;
 			args.transientParent = anchor.transientParent;
 			args.parent = nullptr;
 			setExternalShellBlocked(true);
@@ -2543,12 +2556,11 @@ bool Panel::createWebview(const Webview::ThemeParams &params) {
 				Webview::DialogArgs args,
 				std::function<void(Webview::DialogResult)> done) {
 			const auto anchor = externalShellAnchor();
-			args.anchorGeometry = anchor.anchorGeometry;
 			args.transientParent = anchor.transientParent;
 			args.parent = nullptr;
 			setExternalShellBlocked(true);
 			const auto weak = base::make_weak(this);
-			Webview::DefaultDialogHandlerAsync(
+			_closeExternalShellPopup = Webview::DefaultDialogHandlerAsync(
 				std::move(args),
 				[=, done = std::move(done)](
 						Webview::DialogResult result) mutable {
@@ -2557,7 +2569,7 @@ bool Panel::createWebview(const Webview::ThemeParams &params) {
 					}
 					done(std::move(result));
 				},
-				false);
+				true);
 			return true;
 		});
 	} else {
@@ -3640,7 +3652,7 @@ void Panel::showBox(
 	if (_externalShell) {
 		const auto anchor = externalShellAnchor();
 		_externalLayer->setAnchor(
-			anchor.anchorGeometry,
+			std::nullopt,
 			anchor.outerSize,
 			anchor.transientParent);
 		_externalLayer->showBox(std::move(box), options, animated);
@@ -3839,16 +3851,15 @@ void Panel::postEvent(const QString &event, EventData data) {
 		}
 		return;
 	}
-	if (_sameOrigin && !OriginsMatch(_currentOrigin, _initialOrigin)) {
-		return;
-	}
+	const auto originCheck = _sameOrigin
+		? OriginCheckScript(_initialOrigin) + " && "
+		: QByteArray();
 	auto written = v::is<QString>(data)
 		? v::get<QString>(data).toUtf8()
 		: QJsonDocument(
 			v::get<QJsonObject>(data)).toJson(QJsonDocument::Compact);
-	_webview->window.eval(R"(
-if (window.TelegramGameProxy) {
-window.TelegramGameProxy.receiveEvent(
+	_webview->window.eval("if (" + originCheck + R"(this.TelegramGameProxy) {
+this.TelegramGameProxy.receiveEvent(
 		")"
 		+ event.toUtf8()
 		+ '"' + (written.isEmpty() ? QByteArray() : ", " + written)

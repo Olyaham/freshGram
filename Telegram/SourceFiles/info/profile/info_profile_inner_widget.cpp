@@ -62,6 +62,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/ui_utility.h"
 #include "ui/vertical_list.h"
 
+#include "info/info_controller.h"
+#include "info/info_memento.h"
+#include "info/info_wrap_widget.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/new_badges.h"
+
 #include "styles/style_info.h"
 
 #include "ayu/ayu_settings.h"

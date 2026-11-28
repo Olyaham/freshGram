@@ -23,6 +23,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/power_saving.h"
 #include "ui/rect.h"
 
+#include "core/ui_integration.h"
+#include "dialogs/ui/dialogs_layout.h"
+#include "dialogs/ui/dialogs_topics_view.h"
+#include "dialogs/dialogs_three_state_icon.h"
+#include "history/view/history_view_element.h"
+#include "history/view/history_view_item_preview.h"
+
 #include "styles/style_dialogs.h"
 
 namespace {

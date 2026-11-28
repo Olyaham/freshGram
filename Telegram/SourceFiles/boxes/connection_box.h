@@ -9,16 +9,21 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/object_ptr.h"
 #include "base/timer.h"
+#include "base/flat_set.h"
 #include "core/core_settings_proxy.h"
 #include "mtproto/connection_abstract.h"
 #include "mtproto/mtproto_proxy_data.h"
 #include "ui/effects/animations.h"
+#include "ui/effects/round_checkbox.h"
 #include "ui/text/text.h"
 #include "ui/widgets/buttons.h"
+
+class QContextMenuEvent;
 
 namespace Ui {
 class IconButton;
 class DropdownMenu;
+class PopupMenu;
 class InfiniteRadialAnimation;
 class Show;
 class BoxContent;
@@ -169,7 +174,10 @@ public:
 	~ProxyRow();
 
 	void updateFields(View &&view);
+	void setChosen(bool selecting, bool chosen, anim::type animated);
+	[[nodiscard]] bool deleted() const;
 
+	rpl::producer<> chooseClicks() const;
 	rpl::producer<> deleteClicks() const;
 	rpl::producer<> restoreClicks() const;
 	rpl::producer<> editClicks() const;
@@ -181,18 +189,29 @@ protected:
 	int resizeGetHeight(int newWidth) override;
 
 	void paintEvent(QPaintEvent *e) override;
+	void contextMenuEvent(QContextMenuEvent *e) override;
 
 private:
+	using AddAction = Fn<void(
+		const QString &text,
+		Fn<void()> callback,
+		const style::icon *icon)>;
+
 	void setupControls(View &&view);
 	int countAvailableWidth() const;
 	void radialAnimationCallback();
 	void paintCheck(Painter &p);
+	void paintRadio(Painter &p);
+	void paintChosen(Painter &p);
+	void paintMenuToggle(Painter &p);
 	void showMenu();
+	void fillMenu(const AddAction &addAction);
 
 	View _view;
 
 	Ui::Text::String _title;
 	object_ptr<Ui::IconButton> _menuToggle;
+	rpl::event_stream<> _chooseClicks;
 	rpl::event_stream<> _deleteClicks;
 	rpl::event_stream<> _restoreClicks;
 	rpl::event_stream<> _editClicks;
@@ -200,10 +219,14 @@ private:
 	rpl::event_stream<> _showQrClicks;
 	rpl::event_stream<> _openBrowserClicks;
 	base::unique_qptr<Ui::DropdownMenu> _menu;
+	base::unique_qptr<Ui::PopupMenu> _contextMenu;
 
 	bool _set = false;
 	Ui::Animations::Simple _toggled;
 	Ui::Animations::Simple _setAnimation;
+	bool _selecting = false;
+	Ui::Animations::Simple _selectingAnimation;
+	Ui::RoundCheckbox _check;
 	std::unique_ptr<Ui::InfiniteRadialAnimation> _progress;
 	std::unique_ptr<Ui::InfiniteRadialAnimation> _checking;
 

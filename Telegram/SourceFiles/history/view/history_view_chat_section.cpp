@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_chat_section.h"
 
+#include "styles/style_boxes.h"
+
 #include "ayu/features/plugins/plugins_ui.h"
 
 #include "history/admin_log/history_admin_log_section.h"
@@ -150,6 +152,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "iv/editor/iv_editor_session.h"
 #include "lang/lang_instance.h"
 #include "lang/lang_keys.h"
+#include "api/api_forward_reply.h"
+#include "base/event_filter.h"
+#include "data/data_compose_stash.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_info.h"

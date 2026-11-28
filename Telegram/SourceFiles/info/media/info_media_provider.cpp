@@ -29,6 +29,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/storage_facade.h"
 #include "storage/storage_shared_media.h"
 
+#include "data/data_channel.h"
+#include "data/data_chat.h"
+#include "data/data_document.h"
+#include "data/data_forum_topic.h"
+#include "data/data_peer_values.h"
+#include "data/data_saved_sublist.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+
 #include "styles/style_overview.h"
 
 #include "ayu/ayu_settings.h"
@@ -581,7 +590,7 @@ std::unique_ptr<BaseLayout> Provider::createLayout(
 				item,
 				file,
 				songSt,
-				globalSearch);
+				false);
 		}
 		return nullptr;
 	case Type::Link:

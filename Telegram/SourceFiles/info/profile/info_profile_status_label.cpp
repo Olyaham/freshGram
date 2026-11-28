@@ -22,6 +22,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/labels.h"
 #include "ui/basic_click_handlers.h"
 
+#include "base/unixtime.h"
+
 #include "styles/style_info.h"
 
 namespace Info::Profile {

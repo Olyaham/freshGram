@@ -39,6 +39,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_session_controller.h"
 #include "window/window_slide_animation.h"
 
+#include "api/api_text_entities.h"
+#include "base/platform/base_platform_info.h"
+#include "base/qt/qt_common_adapters.h"
+#include "countries/countries_instance.h"
+#include "data/components/promo_suggestions.h"
+#include "data/data_user.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "intro/intro_code.h"
+#include "intro/intro_password_check.h"
+#include "window/section_widget.h"
+
 #include "styles/style_intro.h"
 #include "styles/style_layers.h"
 

@@ -18,6 +18,7 @@ class SessionShow;
 namespace Storage {
 class Account;
 class PasscodeVerification;
+struct PasscodeKdf;
 } // namespace Storage
 
 namespace Ui {
@@ -195,9 +196,7 @@ void MintVerificationOnWorker(
 // Stale entries and an empty keyring do not keep a passcode dependency alive.
 [[nodiscard]] std::optional<VaultKind> LiveKeyProtection();
 
-// CommitFailed changed key_data but could not replace the keyring. All old
-// grants remain cleared; the old factor can still open the persisted ring.
-// Other failures leave both stores unchanged.
+// CommitFailed means a dependent disk store could not be restored.
 enum class LocalPasscodeChangeResult {
 	Done,
 	CommitFailed,
@@ -215,6 +214,12 @@ void ChangeLocalPasscode(
 	not_null<QObject*> guard,
 	const SecureBytes &current,
 	const QByteArray &updated,
+	Fn<void(LocalPasscodeChangeResult)> done);
+void ChangeLocalPasscode(
+	not_null<QObject*> guard,
+	const SecureBytes &current,
+	const QByteArray &updated,
+	const Storage::PasscodeKdf &kdf,
 	Fn<void(LocalPasscodeChangeResult)> done);
 
 } // namespace Wallet

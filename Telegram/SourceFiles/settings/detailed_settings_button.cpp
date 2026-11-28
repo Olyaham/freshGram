@@ -43,19 +43,21 @@ DetailedSettingsButton::DetailedSettingsButton(
 			kDefaultTextOptions);
 		refreshLayout();
 	}, lifetime());
-	addClickHandler([=] {
-		if (!_toggleLocked && !_toggleHidden) {
-			_toggle->setChecked(!_toggle->checked(), anim::type::normal);
-		}
-	});
-	std::move(
-		toggled
-	) | rpl::on_next([=](bool checked) {
-		_toggle->setChecked(checked, anim::type::normal);
-	}, lifetime());
-	_toggle->checkedChanges() | rpl::on_next([=] {
-		accessibilityStateChanged({ .checked = true });
-	}, lifetime());
+	if (_toggle) {
+		addClickHandler([=] {
+			if (!_toggleLocked && !_toggleHidden) {
+				_toggle->setChecked(!_toggle->checked(), anim::type::normal);
+			}
+		});
+		std::move(
+			*toggled
+		) | rpl::on_next([=](bool checked) {
+			_toggle->setChecked(checked, anim::type::normal);
+		}, lifetime());
+		_toggle->checkedChanges() | rpl::on_next([=] {
+			accessibilityStateChanged({ .checked = true });
+		}, lifetime());
+	}
 	widthValue() | rpl::on_next([=](int width) {
 		if (width > 0) {
 			refreshLayout();

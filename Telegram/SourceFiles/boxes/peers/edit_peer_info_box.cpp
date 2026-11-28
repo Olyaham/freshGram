@@ -921,13 +921,9 @@ void Controller::fillStickersButton() {
 		},
 		{ &st::menuIconStickers });
 
-	Ui::AddSkip(container, bottomSkip);
-
-	Ui::AddDividerText(
-		container,
-		tr::lng_group_stickers_description());
-
-	return result;
+	_blocks->addAbout({
+		.text = tr::lng_group_stickers_description(tr::marked),
+	});
 }
 
 bool Controller::canEditInformation() const {
@@ -1807,16 +1803,13 @@ void Controller::fillManageSection() {
 		fillCommunitySection();
 	}
 
-	if ((canEditStickers || canDeleteChannel) && !communityEligible) {
-		::AddSkip(_controls.buttonsLayout);
-	}
-
 	if (canEditStickers) {
 		startButtonsBlock();
 		fillStickersButton();
 	}
 
 	if (canDeleteChannel) {
+		startButtonsBlock();
 		AddButtonDelete(
 			_controls.buttonsLayout,
 			(_isGroup
@@ -1824,7 +1817,6 @@ void Controller::fillManageSection() {
 				: tr::lng_profile_delete_channel)(),
 			[=]{ deleteWithConfirmation(); }
 		);
-		::AddSkip(_controls.buttonsLayout);
 	}
 }
 

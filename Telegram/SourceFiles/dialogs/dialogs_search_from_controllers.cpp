@@ -18,6 +18,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "main/session/send_as_peers.h"
 #include "apiwrap.h"
+#include "data/data_peer_values.h"
+#include "lang/lang_keys.h"
+
 
 namespace Dialogs {
 

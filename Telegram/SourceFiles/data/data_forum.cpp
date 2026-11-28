@@ -33,6 +33,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_session_controller.h"
 #include "window/notifications_manager.h"
 #include "window/window_session_controller.h"
+#include "data/data_channel.h"
+#include "data/data_compose_stash.h"
+#include "tgw/tgw_storage.h"
+#include "ui/layers/generic_box.h"
+#include "ui/widgets/fields/input_field.h"
+
 
 namespace Data {
 namespace {
@@ -632,9 +638,13 @@ void Forum::discardCreatingId(MsgId rootId) {
 	const auto i = _topics.find(rootId);
 	if (i != end(_topics)) {
 		Assert(!i->second->inChatList());
+		const auto raw = i->second.get();
+		session().changes().topicRemoved(raw);
+		session().changes().entryRemoved(raw);
 		_topics.erase(i);
 	}
 	_creatingRootIds.remove(rootId);
+	owner().histories().discardCreatingTopic(_history, rootId);
 }
 
 bool Forum::creating(MsgId rootId) const {

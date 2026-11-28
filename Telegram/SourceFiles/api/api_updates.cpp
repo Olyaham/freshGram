@@ -66,6 +66,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/storage_account.h"
 #include "storage/storage_facade.h"
 #include "storage/storage_shared_media.h"
+#include "tgw/tgw_state.h"
+#include "wallet/wallet_session.h"
 #include "calls/calls_instance.h"
 #include "base/unixtime.h"
 #include "window/window_session_controller.h"
@@ -81,6 +83,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ayu/secret/secret_policy.h"
 #include "ayu/ayu_settings.h"
 #include "ayu/ayu_worker.h"
+#include "api/api_unread_things.h"
+#include "api/api_user_names.h"
+#include "api/api_user_privacy.h"
+#include "chat_helpers/emoji_interactions.h"
+#include "storage/storage_user_photos.h"
+#include "tgw/tgw_storage.h"
+#include "wallet/wallet_panel.h"
+#include "wallet/wallet_transfer_messages.h"
+
 
 
 namespace Api {
@@ -1602,6 +1613,11 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 		_session->data().updateEditedMessage(d.vmessage());
 	} break;
 
+	case mtpc_updateMessageWidgetData: {
+		const auto &d = update.c_updateMessageWidgetData();
+		Tgw::ApplyStateUpdate(_session, d);
+	} break;
+
 	case mtpc_updateChannelWebPage: {
 		const auto &d = update.c_updateChannelWebPage();
 		Q_UNUSED(d); // Web page was updated anyway.
@@ -1831,6 +1847,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 							&session(),
 							id,
 							newId);
+						owner.histories().checkReplyTargetSent(id, newId);
 						local->destroy();
 						history->requestChatListMessage();
 					} else {
@@ -1854,6 +1871,7 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 			} else {
 				owner.histories().checkTopicCreated(id, newId);
 			}
+			owner.histories().checkReplyTargetSent(id, newId);
 			session().data().unregisterMessageRandomId(randomId);
 		} else {
 			Core::App().calls().handleUpdate(&session(), update);
@@ -1898,6 +1916,11 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 	// Edited messages.
 	case mtpc_updateEditMessage: {
 		const auto &d = update.c_updateEditMessage();
+		updateAndApply(d.vpts().v, d.vpts_count().v, update);
+	} break;
+
+	case mtpc_updateMessageWidgetData: {
+		const auto &d = update.c_updateMessageWidgetData();
 		updateAndApply(d.vpts().v, d.vpts_count().v, update);
 	} break;
 
@@ -2807,6 +2830,27 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 		}
 	} break;
 
+	case mtpc_updateEditForumTopic: {
+		const auto &d = update.c_updateEditForumTopic();
+		const auto peerId = peerFromMTP(d.vpeer());
+		if (const auto peer = session().data().peerLoaded(peerId)) {
+			if (const auto topic = peer->forumTopicFor(d.vtopic_id().v)) {
+				if (const auto &title = d.vtitle()) {
+					topic->applyTitle(qs(*title));
+				}
+				if (const auto icon = d.vicon_emoji_id()) {
+					topic->applyIconId(icon->v);
+				}
+				if (const auto closed = d.vclosed()) {
+					topic->setClosed(mtpIsTrue(*closed));
+				}
+				if (const auto hidden = d.vhidden()) {
+					topic->setHidden(mtpIsTrue(*hidden));
+				}
+			}
+		}
+	} break;
+
 	case mtpc_updateChannelViewForumAsMessages: {
 		const auto &d = update.c_updateChannelViewForumAsMessages();
 		const auto id = ChannelId(d.vchannel_id());
@@ -3045,6 +3089,31 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 	case mtpc_updateStarsBalance: {
 		const auto &data = update.c_updateStarsBalance();
 		_session->credits().apply(data);
+	} break;
+
+	case mtpc_updateWalletState: {
+		const auto &data = update.c_updateWalletState();
+		_session->wallet().applyUpdate(data);
+	} break;
+
+	case mtpc_updateSentWalletTransaction: {
+		const auto &data = update.c_updateSentWalletTransaction();
+		_session->wallet().applyUpdate(data);
+	} break;
+
+	case mtpc_updateWalletGaslessInfo: {
+		const auto &data = update.c_updateWalletGaslessInfo();
+		_session->wallet().applyUpdate(data);
+	} break;
+
+	case mtpc_updateWalletTonConnectSession: {
+		const auto &data = update.c_updateWalletTonConnectSession();
+		_session->wallet().applyUpdate(data);
+	} break;
+
+	case mtpc_updateWalletTonConnectPendingDisconnect: {
+		const auto &data = update.c_updateWalletTonConnectPendingDisconnect();
+		_session->wallet().applyUpdate(data);
 	} break;
 
 	case mtpc_updatePaidReactionPrivacy: {

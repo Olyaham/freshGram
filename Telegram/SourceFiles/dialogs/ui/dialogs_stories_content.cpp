@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "dialogs/ui/dialogs_stories_content.h"
 
+#include "api/api_stories.h"
+#include "apiwrap.h"
 #include "lang_auto.h"
 #include "ayu/features/stories/story_entry.h"
 #include "base/unixtime.h"
@@ -75,20 +77,8 @@ Content State::next() {
 	const auto &sources = _data->sources(_list);
 	auto result = Content{ .total = int(sources.size()) };
 	result.elements.reserve(sources.size() + 1);
-	auto userpics = base::flat_map<
-		not_null<PeerData*>,
-		std::shared_ptr<Ui::DynamicImage>>();
+	auto userpics = Userpics();
 	userpics.reserve(sources.size() + 1);
-	const auto userpicFor = [&](not_null<PeerData*> peer) {
-		auto userpic = std::shared_ptr<Ui::DynamicImage>();
-		if (const auto i = _userpics.find(peer); i != end(_userpics)) {
-			userpic = i->second;
-		} else {
-			userpic = Ui::MakeUserpicThumbnail(peer, true);
-		}
-		userpics.emplace(peer, userpic);
-		return userpic;
-	};
 	// freshGram: my element with a plus, even without my stories.
 	const auto self = _data->session().user();
 	const auto canAdd = (_list == Data::StorySourcesList::NotHidden)
@@ -99,27 +89,35 @@ Content State::next() {
 		result.elements.push_back({
 			.id = uint64(self->id.value),
 			.name = self->shortName(),
-			.thumbnail = userpicFor(self),
+			.thumbnail = userpic(self, userpics),
 			.skipSmall = 1U,
-			.addButton = 1U,
+			.mine = 1U,
 		});
+		++result.total;
 	}
 	for (const auto &info : sources) {
 		const auto source = _data->source(info.id);
 		Assert(source != nullptr);
 
 		const auto peer = source->peer;
-		auto userpic = userpicFor(peer);
 		result.elements.push_back({
 			.id = uint64(peer->id.value),
 			.name = peer->shortName(),
-			.thumbnail = std::move(userpic),
+			.thumbnail = userpic(peer, userpics),
 			.count = info.count,
 			.unreadCount = info.unreadCount,
 			.hasVideoStream = info.hasVideoStream ? 1U : 0U,
 			.skipSmall = peer->isSelf() ? 1U : 0U,
-			.addButton = (canAdd && peer->isSelf()) ? 1U : 0U,
+			.mine = peer->isSelf() ? 1U : 0U,
+			.mineUnread = (peer->isSelf()
+				&& !source->ids.empty()
+				&& source->ids.back().id > _data->viewedSelfTill())
+				? 1U
+				: 0U,
 		});
+	}
+	if (_list == Data::StorySourcesList::NotHidden) {
+		applyUploads(result, userpics);
 	}
 	_userpics = std::move(userpics);
 	return result;

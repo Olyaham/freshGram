@@ -99,6 +99,6 @@ void Update(int id, QString name, Actions actions);
 void Remove(int id);
 void SetClearCacheOnLock(bool value);
 
-void RealPasscodeChanged(const QByteArray &passcode);
+[[nodiscard]] bool RealPasscodeChanged(const QByteArray &passcode);
 
 } // namespace FreshFakePasscode

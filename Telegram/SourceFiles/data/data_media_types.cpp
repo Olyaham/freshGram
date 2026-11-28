@@ -81,6 +81,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/emoji_config.h"
 #include "window/window_session_controller.h" // SessionController::uiShow.
 
+#include "api/api_sending.h"
+#include "api/api_transcribes.h"
+#include "apiwrap.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_dialogs.h"
 

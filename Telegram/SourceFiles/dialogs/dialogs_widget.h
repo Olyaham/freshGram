@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "api/api_peer_search.h"
+#include "api/api_single_message_search.h"
 #include "base/flat_set.h"
 #include "base/timer.h"
 #include "dialogs/dialogs_key.h"
@@ -227,6 +228,11 @@ private:
 	void setupShortcuts();
 	void setupStories();
 	void setupAddStory();
+	[[nodiscard]] bool updateStoriesDrag(not_null<QDragMoveEvent*> e);
+	[[nodiscard]] bool addStoryDragAccepted(
+		not_null<QDropEvent*> e) const;
+	[[nodiscard]] bool updateAddStoryDrag(not_null<QDragMoveEvent*> e);
+	void addStoryDragLeft();
 	void setupSwipeBack();
 	void setupTopBarSuggestions();
 #ifdef _DEBUG

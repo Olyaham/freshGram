@@ -23,6 +23,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/rect.h"
 #include "ui/unread_badge_paint.h"
 
+#include "main/main_session.h"
+
 #include "styles/style_dialogs.h"
 
 #include "ayu/ayu_settings.h"

@@ -293,6 +293,10 @@ bool WriteManager::writeHeader(const QString &basePath, QFileDevice &file) {
 			return false;
 		}
 	}
+	if (!file.setPermissions(
+			QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+		return false;
+	}
 	file.write(TdfMagic, TdfMagicLen);
 	const auto version = qint32(AppVersion);
 	file.write((const char*)&version, sizeof(version));

@@ -4,6 +4,7 @@
 #include "ayu/data/ayu_database.h"
 #include "ayu/data/fresh_vault.h"
 #include "ayu/libs/sqlite/sqlite3.h"
+#include "ayu/utils/file_perms.h"
 #include "base/timer.h"
 #include "logs.h"
 
@@ -270,7 +271,9 @@ bool create() {
 	}
 	const auto guard = gsl::finally([] { Running = false; });
 	const auto lock = std::lock_guard(BackupMutex);
-	QDir().mkpath(Directory());
+	if (!AyuUtils::EnsurePrivateDir(Directory())) {
+		return false;
+	}
 	const auto temporary = Directory() + "/export.tmp";
 	auto rows = qint64(0);
 	if (!AyuDatabase::exportCompressed(temporary, rows)) {
@@ -285,9 +288,10 @@ bool create() {
 		QFile::remove(temporary);
 		return false;
 	}
-	QFile::setPermissions(
-		name,
-		QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+	if (!AyuUtils::RestrictFile(name)) {
+		QFile::remove(name);
+		return false;
+	}
 	Rotate();
 	return true;
 }
@@ -300,6 +304,10 @@ bool restore(int &index) {
 		}
 		QFile::remove(RestorePath());
 		if (QFile::copy(list[i].path, RestorePath())) {
+			if (!AyuUtils::RestrictFile(RestorePath())) {
+				QFile::remove(RestorePath());
+				continue;
+			}
 			index = i + 1;
 			LOG(("[freshGram] Database restored from '%1'.").arg(list[i].path));
 			return true;

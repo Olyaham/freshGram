@@ -61,6 +61,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_separate_id.h"
 #include "window/window_session_controller.h"
 
+#include "apiwrap.h"
+#include "base/crc32hash.h"
+#include "base/options.h"
+
 #include "styles/style_dialogs.h" // ChildSkip().x() for new child windows.
 #include "styles/style_window.h"
 

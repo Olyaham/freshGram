@@ -21,11 +21,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "mtproto/mtproto_config.h"
 #include "mtproto/mtproto_dc_options.h"
+#include "logs.h"
 #include "storage/localstorage.h"
 #include "export/export_settings.h"
+#include "wallet/wallet_unlock.h"
 #include "wallet/wallet_vault.h"
 #include "window/notifications_manager.h"
 #include "window/window_controller.h"
+#include "storage/storage_account.h"
+#include "storage/storage_domain.h"
+
 
 namespace Main {
 
@@ -87,11 +92,53 @@ Storage::StartResult Domain::start(
 	const auto result = _local->start(passcode, precomputed);
 	if (result == Storage::StartResult::Success) {
 		activateAfterStarting();
+		Wallet::DropUnusedPasscode();
 		crl::on_main(&Core::App(), [=] { suggestExportIfNeeded(); });
 	} else {
 		Assert(!started());
 	}
 	return result;
+}
+
+Storage::StartResult Domain::startWith(
+		Storage::PasscodeDerivation derived) {
+	Expects(!started());
+
+	const auto result = _local->start(std::move(derived));
+	if (result == Storage::StartResult::Success) {
+		activateAfterStarting();
+		Wallet::DropUnusedPasscode();
+		crl::on_main(&Core::App(), [=] { suggestExportIfNeeded(); });
+	} else {
+		Assert(!started());
+	}
+	return result;
+}
+
+bool Domain::tryPasscode(
+		const QByteArray &passcode,
+		Fn<void(bool correct)> done) {
+	if (_passcodeDeriving) {
+		return false;
+	}
+	_passcodeDeriving = true;
+	const auto cold = !started();
+	Storage::DeriveOnWorker(
+		_local->prepareOpen(passcode),
+		crl::guard(this, [=](Storage::PasscodeDerivation &&derived) {
+			_passcodeDeriving = false;
+			if (Core::Quitting()) {
+				return;
+			}
+			const auto correct = (cold == started())
+				? false
+				: cold
+				? (startWith(std::move(derived))
+					== Storage::StartResult::Success)
+				: _local->checkPasscode(std::move(derived));
+			done(correct);
+		}));
+	return true;
 }
 
 void Domain::finish() {
@@ -136,6 +183,9 @@ int Domain::activeForStorage() const {
 }
 
 void Domain::resetWithForgottenPasscode() {
+	if (_walletKeyring) {
+		_walletKeyring->clear();
+	}
 	if (_accounts.empty()) {
 		_local->startFromScratch();
 		activateAfterStarting();
@@ -149,7 +199,11 @@ void Domain::resetWithForgottenPasscode() {
 void Domain::activateAfterStarting() {
 	Expects(started());
 
-	AyuDatabase::initialize();
+	if (_local->syncAndVerifyLocalKey()) {
+		AyuDatabase::initialize();
+	} else {
+		LOG(("[freshGram] Database disabled: local key persistence could not be verified."));
+	}
 
 	auto toActivate = _accounts.front().account.get();
 	for (const auto &[index, account] : _accounts) {
@@ -424,16 +478,52 @@ bool Domain::removePasscodeIfEmpty() {
 	if (Core::App().passcodeLocked()) {
 		Core::App().unlockPasscode();
 	}
-	if (!_local->hasLocalPasscode()) {
+	if (!_local->hasPasscode()) {
+		return false;
+	} else if (!clearPasscodeAfterLastLogout()) {
+		reportFailedPasscodeClear();
 		return false;
 	}
+	return true;
+}
+
+bool Domain::passcodeRemovalAuthorized() const {
+	return (_accounts.size() == 1)
+		&& _active.current()
+		&& !_active.current()->sessionExists()
+		&& _local->hasPasscode();
+}
+
+bool Domain::clearPasscodeAfterLastLogout() {
+	Expects(passcodeRemovalAuthorized());
+
 	_local->clearPasscodeAfterReset();
-	if (_local->hasLocalPasscode()) {
+	if (_local->hasPasscode()) {
 		return false;
 	}
 	Core::App().settings().setSystemUnlockEnabled(false);
 	Core::App().saveSettingsDelayed();
 	return true;
+}
+
+void Domain::reportFailedPasscodeClear() {
+	crl::on_main(this, [=] {
+		if (!passcodeRemovalAuthorized()) {
+			return;
+		}
+		if (const auto window = Core::App().activePrimaryWindow()) {
+			window->showPasscodeClearFailed(crl::guard(this, [=] {
+				return finishPasscodeClearAfterReset();
+			}));
+		}
+	});
+}
+
+bool Domain::finishPasscodeClearAfterReset() {
+	if (!passcodeRemovalAuthorized()) {
+		return false;
+	}
+	return clearPasscodeAfterLastLogout();
 }
 
 void Domain::removeRedundantAccounts() {
@@ -466,6 +556,9 @@ void Domain::removeRedundantAccounts() {
 	if (!removePasscodeIfEmpty() && _accounts.size() != was) {
 		scheduleWriteAccounts();
 		_accountsChanges.fire({});
+	}
+	if (!passcodeRemovalAuthorized()) {
+		Wallet::DropUnusedPasscode();
 	}
 }
 

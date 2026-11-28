@@ -25,6 +25,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "ui/toast/toast.h"
 
+#include "test/test_agent.h"
+
 #include <QtWidgets/QFileDialog>
 #include <QtWidgets/QApplication>
 #include <QtCore/QCoreApplication>

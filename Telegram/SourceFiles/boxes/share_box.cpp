@@ -78,6 +78,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "ayu/features/forward/ayu_forward.h"
 
+namespace {
+constexpr auto kStoryRepostLottieStartDelay = crl::time(450);
+} // namespace
+
 
 class ShareBox::Inner final : public Ui::RpWidget {
 public:

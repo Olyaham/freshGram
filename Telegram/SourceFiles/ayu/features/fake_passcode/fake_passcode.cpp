@@ -238,16 +238,22 @@ void WriteActions(QDataStream &stream, const Actions &actions) {
 	return true;
 }
 
-void RemoveFileNamed(const QString &name) {
+bool RemoveFileNamed(const QString &name) {
 	const auto base = BasePath() + name;
-	QFile::remove(base + 's');
-	QFile::remove(base + '0');
-	QFile::remove(base + '1');
+	auto result = true;
+	for (const auto postfix : { 's', '0', '1' }) {
+		const auto path = base + postfix;
+		if (QFile::exists(path) && !QFile::remove(path)) {
+			result = false;
+		}
+	}
+	return result;
 }
 
-void RemoveFile() {
-	RemoveFileNamed(FileName());
-	RemoveFileNamed(LegacyFileName());
+bool RemoveFile() {
+	const auto current = RemoveFileNamed(FileName());
+	const auto legacy = RemoveFileNamed(LegacyFileName());
+	return current && legacy;
 }
 
 void Load() {
@@ -264,7 +270,8 @@ void Load() {
 	state.kdf = Storage::PasscodeKdf();
 	state.blobs.clear();
 	state.data = Data();
-	RemoveFileNamed(LegacyFileName());
+	[[maybe_unused]] const auto legacyRemoved =
+		RemoveFileNamed(LegacyFileName());
 
 	auto encrypted = QByteArray();
 	if (!ReadPlain(state.salt, state.kdf, state.blobs, &encrypted)) {
@@ -379,8 +386,16 @@ void Load() {
 	auto &state = GetState();
 	if (task.remove) {
 		if (state.loaded) {
+			const auto previous = state;
 			state = State{ .loaded = true, .pendingId = state.pendingId };
-			RemoveFile();
+			if (!RemoveFile()) {
+				state = previous;
+				if (!WriteFile()) {
+					LOG(("App Error: could not restore fake passcodes after "
+						"failed removal."));
+				}
+				return false;
+			}
 		}
 		return true;
 	} else if (!task.needed || !task.ok) {
@@ -394,10 +409,19 @@ void Load() {
 		// The list changed while the blobs were made.
 		return Rebuild(task.realPasscode);
 	}
+	const auto previousSalt = state.salt;
+	const auto previousKdf = state.kdf;
+	const auto previousBlobs = state.blobs;
 	state.salt = task.salt;
 	state.kdf = task.kdf;
 	state.blobs = task.blobs;
-	return WriteFile();
+	if (WriteFile()) {
+		return true;
+	}
+	state.salt = previousSalt;
+	state.kdf = previousKdf;
+	state.blobs = previousBlobs;
+	return false;
 }
 
 [[nodiscard]] QString DefaultDownloadsDirectory() {
@@ -786,14 +810,16 @@ void SetClearCacheOnLock(bool value) {
 	[[maybe_unused]] const auto written = WriteFile();
 }
 
-void RealPasscodeChanged(const QByteArray &passcode) {
+bool RealPasscodeChanged(const QByteArray &passcode) {
 	auto task = PrepareRebuild(
 		passcode,
 		Core::App().domain().local().passcodeKdf());
 	ComputeRebuild(task);
 	if (!ApplyRebuildTask(task)) {
 		LOG(("App Error: could not rebuild fake passcodes after passcode change."));
+		return false;
 	}
+	return true;
 }
 
 RebuildTask PrepareRebuild(

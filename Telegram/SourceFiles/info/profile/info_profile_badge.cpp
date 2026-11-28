@@ -22,6 +22,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/painter.h"
 #include "ui/power_saving.h"
 
+#include "data/stickers/data_custom_emoji.h"
+
 #include "styles/style_info.h"
 
 

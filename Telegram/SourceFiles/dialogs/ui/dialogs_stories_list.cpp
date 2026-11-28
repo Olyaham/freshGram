@@ -153,7 +153,12 @@ void List::showContent(Content &&content) {
 			item.element.count = element.count;
 			item.element.unreadCount = element.unreadCount;
 			item.element.hasVideoStream = element.hasVideoStream;
-			item.element.addButton = element.addButton;
+			item.element.mine = element.mine;
+			item.element.mineUnread = element.mineUnread;
+			item.element.uploading = element.uploading;
+			item.element.uploadFailed = element.uploadFailed;
+			item.element.uploadProgress = element.uploadProgress;
+			item.element.uploadId = element.uploadId;
 		} else {
 			_data.items.emplace_back(Item{ .element = element });
 		}
@@ -213,6 +218,14 @@ void List::updateScrollMax() {
 
 rpl::producer<uint64> List::clicks() const {
 	return _clicks.events();
+}
+
+rpl::producer<uint64> List::addStoryClicks() const {
+	return _addStoryClicks.events();
+}
+
+rpl::producer<uint64> List::cancelUploadRequests() const {
+	return _cancelUploadRequests.events();
 }
 
 rpl::producer<QList<QUrl>> List::fileDrops() const {
@@ -883,37 +896,6 @@ void List::paint(
 					userpic,
 					itemFull->element.thumbnail->image(size));
 			}
-		}
-
-		if (itemFull && itemFull->element.addButton && expandRatio > 0.) {
-			// freshGram: a plus in the corner to post a story.
-			p.setOpacity(expandRatio);
-			const auto size = photo * 0.36;
-			const auto stroke = std::max(photo * 0.05, 1.);
-			const auto badge = QRectF(
-				userpic.x() + userpic.width() - size * 0.85,
-				userpic.y() + userpic.height() - size * 0.85,
-				size,
-				size);
-			auto hq = PainterHighQualityEnabler(p);
-			p.setPen(Qt::NoPen);
-			p.setBrush(st::windowBg);
-			p.drawEllipse(badge.marginsAdded(
-				{ stroke, stroke, stroke, stroke }));
-			p.setBrush(st::activeButtonBg);
-			p.drawEllipse(badge);
-			auto pen = st::activeButtonFg->p;
-			pen.setWidthF(size * 0.12);
-			pen.setCapStyle(Qt::RoundCap);
-			p.setPen(pen);
-			const auto center = badge.center();
-			const auto half = size * 0.22;
-			p.drawLine(
-				QPointF(center.x() - half, center.y()),
-				QPointF(center.x() + half, center.y()));
-			p.drawLine(
-				QPointF(center.x(), center.y() - half),
-				QPointF(center.x(), center.y() + half));
 		}
 
 		if (const auto full = single.itemFull) {

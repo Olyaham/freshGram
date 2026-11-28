@@ -24,13 +24,16 @@
 #include "styles/style_widgets.h"
 
 #include <QtCore/QPoint>
+#include <QtGui/QScreen>
 #include <QtGui/QWindow>
+#include <qpa/qplatformscreen.h>
 #include <QtWidgets/QStyleFactory>
 #include <QtWidgets/QApplication>
 #include <qpa/qplatformnativeinterface.h>
 #include <qpa/qwindowsysteminterface.h>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <qpa/qplatformwindow_p.h>
+#include <private/qhighdpiscaling_p.h>
 #endif // Qt >= 6.0.0
 
 #include <dwmapi.h>
@@ -236,6 +239,85 @@ QMargins WindowHelper::frameMargins() {
 	return _title->isHidden()
 		? BasicWindowHelper::nativeFrameMargins()
 		: QMargins{ 0, _title->height(), 0, 0 };
+}
+
+QRect WindowHelper::fitFrameInWorkArea(
+		QRect body,
+		QRect space,
+		not_null<const QScreen*> screen) const {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+	if (!_handle
+		|| (_title->isHidden()
+			? !::Platform::IsWindows11OrGreater()
+			: !nativeResize())) {
+		return body;
+	}
+	const auto platform = screen->handle();
+	const auto work = platform->availableGeometry();
+	const auto dpi = uint(qRound(platform->logicalDpi().first));
+	const auto border = int(
+		(dpi + USER_DEFAULT_SCREEN_DPI / 2) / USER_DEFAULT_SCREEN_DPI);
+	const auto title = titleHeight();
+	auto caption = 0;
+	if (_title->isHidden()) {
+		auto r = RECT();
+		const auto style = GetWindowLongPtr(_handle, GWL_STYLE);
+		const auto styleEx = GetWindowLongPtr(_handle, GWL_EXSTYLE);
+		if (!AdjustWindowRectExForDpiSupported()
+			|| !dpi
+			|| !AdjustWindowRectExForDpi(
+				&r,
+				style,
+				false,
+				styleEx,
+				dpi)) {
+			return body;
+		}
+		caption = -r.top;
+	}
+	const auto minimum = QSize(
+		window()->minimumWidth(),
+		window()->minimumHeight() - title
+	).expandedTo({ 1, 1 });
+	const auto frame = [&](QRect rect) {
+		return QHighDpi::toNativeGlobalPosition(
+			rect.marginsAdded({ 0, title, 0, 0 }),
+			screen.get()
+		).marginsAdded({ border, caption, border, border });
+	};
+	auto result = body;
+	while (frame(result).left() < work.left()) {
+		result.translate(1, 0);
+	}
+	while (result.right() > space.right()
+		|| frame(result).right() > work.right()) {
+		const auto moved = result.translated(-1, 0);
+		if (moved.left() >= space.left()
+			&& frame(moved).left() >= work.left()) {
+			result = moved;
+		} else if (result.width() > minimum.width()) {
+			result.setWidth(result.width() - 1);
+		} else {
+			result = QRect(body.x(), result.y(), body.width(), result.height());
+			break;
+		}
+	}
+	while (frame(result).bottom() > work.bottom()) {
+		const auto moved = result.translated(0, -1);
+		if (moved.top() >= space.top()
+			&& frame(moved).top() >= work.top()) {
+			result = moved;
+		} else if (result.height() > minimum.height()) {
+			result.setHeight(result.height() - 1);
+		} else {
+			result = QRect(result.x(), body.y(), result.width(), body.height());
+			break;
+		}
+	}
+	return result;
+#else // Qt >= 6.0.0
+	return body;
+#endif // Qt >= 6.0.0
 }
 
 int WindowHelper::additionalContentPadding() const {
