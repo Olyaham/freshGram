@@ -3395,7 +3395,11 @@ Element *Element::nextDisplayedInBlocks() const {
 	auto result = nextInBlocks();
 	if (result && !isMessageHidden(data())) {
 		while (result && (result->data()->isEmpty() || result->isHidden())) {
-			result = result->nextInBlocks();
+			const auto next = result->nextInBlocks();
+			if (next == result) {
+				break;
+			}
+			result = next;
 		}
 	}
 	return result == this ? nullptr : result;

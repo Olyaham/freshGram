@@ -55,6 +55,36 @@ bool DatabaseMoved = true;
 	return cWorkingDir() + u"tdata/"_q;
 }
 
+[[nodiscard]] bool IsFgvOrUnreadable(const QString &path) {
+	auto file = QFile(path);
+	if (!file.exists()) {
+		return false;
+	} else if (!file.open(QIODevice::ReadOnly)) {
+		return true;
+	}
+	const auto magic = file.read(4);
+	return magic.size() != 4
+		|| file.error() != QFileDevice::NoError
+		|| magic == "FGV1"
+		|| magic == "FGV2";
+}
+
+[[nodiscard]] bool HasUnsupportedPrimaryData() {
+	const auto root = Tdata();
+	for (const auto name : {
+			"ayudata.enc",
+			"ayudata_premigration_v4.enc",
+			"freshdata.enc",
+			"freshdata_premigration_v4.enc",
+			"ayu_accounts.enc",
+			"fresh_accounts.enc" }) {
+		if (IsFgvOrUnreadable(root + QString::fromLatin1(name))) {
+			return true;
+		}
+	}
+	return false;
+}
+
 [[nodiscard]] QString NewDataName(const QString &name) {
 	return QString::fromLatin1(kNewDataPrefix)
 		+ name.mid(int(qstrlen(kOldDataPrefix)));
@@ -92,6 +122,12 @@ void MoveDataCopies(const QString &directory, const QRegularExpression &mask) {
 		QDir::Files);
 	for (const auto &name : names) {
 		if (!mask.match(name).hasMatch()) {
+			continue;
+		}
+		const auto from = dir.filePath(name);
+		if (IsFgvOrUnreadable(from)) {
+			LOG(("freshGram: unsupported or unreadable legacy encrypted file %1 is left unchanged.")
+				.arg(name));
 			continue;
 		}
 		const auto to = dir.filePath(NewDataName(name));
@@ -139,7 +175,16 @@ void MigrateLegacyNames() {
 	if (std::exchange(Started, true)) {
 		return;
 	}
+	if (HasUnsupportedPrimaryData()) {
+		DatabaseMoved = false;
+		LOG(("freshGram: legacy encrypted profile format is unsupported; "
+			"data files are left unchanged and FreshGram storage stays closed."));
+		return;
+	}
 	MoveDatabase();
+	if (!DatabaseMoved) {
+		return;
+	}
 	static const auto copies = QRegularExpression(
 		u"^ayudata_(\\d+\\.(sqlite|enc)(-journal)?|import_failed_.+)$"_q);
 	MoveDataCopies(Tdata(), copies);

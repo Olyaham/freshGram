@@ -1007,28 +1007,6 @@ void importLegacyFile() {
 	FinishLegacyMigrationPending = true;
 }
 
-// An import that fails must not leave the database unusable in every session:
-// the old file is kept aside untouched and the new one starts empty. A damaged
-// file is still reported to the caller, which restores a backup.
-template <typename Import>
-void importOrKeepAside(Import &&import, const QString &path) {
-	try {
-		import();
-	} catch (const std::system_error &) {
-		throw;
-	} catch (const std::exception &ex) {
-		const auto aside = QString("./tdata/freshdata_import_failed_%1.%2")
-			.arg(base::unixtime::now())
-			.arg(QFileInfo(path).suffix());
-		LOG(("[freshGram] Database: failed to import %1, it is kept as %2: %3")
-			.arg(path, aside, QString::fromUtf8(ex.what())));
-		if (!QFile::rename(path, aside)) {
-			throw;
-		}
-		storage.insert(SchemaVersion{1, kLatestVersion});
-	}
-}
-
 void prepareStorage() {
 	registerEncryptedFiles();
 	if (!storage.is_opened()) {
@@ -1055,9 +1033,9 @@ void prepareStorage() {
 	}
 	if (fresh) {
 		if (QFile::exists(snapshotPath())) {
-			importOrKeepAside(importSnapshot, snapshotPath());
+			importSnapshot();
 		} else if (QFile::exists(legacyPath())) {
-			importOrKeepAside(importLegacyFile, legacyPath());
+			importLegacyFile();
 		} else {
 			storage.insert(SchemaVersion{1, kLatestVersion});
 		}

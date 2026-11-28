@@ -5191,6 +5191,10 @@ bool HistoryItem::isEmpty() const {
 		return true;
 	}
 
+	return isEmptyContent();
+}
+
+bool HistoryItem::isEmptyContent() const {
 	return _text.empty()
 		&& !_media
 		&& !Has<HistoryMessageRichPageSource>()

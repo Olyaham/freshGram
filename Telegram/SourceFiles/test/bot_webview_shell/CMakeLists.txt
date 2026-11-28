@@ -13,7 +13,7 @@ get_filename_component(
     ABSOLUTE
 )
 
-foreach(test_name contract page_behavior)
+foreach(test_name contract page_behavior page_sequence)
     add_test(
         NAME bot_webview_shell_${test_name}
         COMMAND "${NODE_EXECUTABLE}" --test

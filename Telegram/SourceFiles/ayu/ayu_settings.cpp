@@ -583,8 +583,10 @@ void AyuSettings::attachVault() {
 	if (!FreshVault::HasKey()) {
 		return;
 	}
+	if (!FreshStorage::DatabaseMigrated()) {
+		return;
+	}
 	auto &settings = getInstance();
-	AccountsAttached = true;
 	const auto path = getAccountsPath();
 	if (const auto bytes = FreshVault::ReadFile(path, true)) {
 		try {
@@ -614,9 +616,14 @@ void AyuSettings::attachVault() {
 			}
 		} catch (...) {
 			LOG(("freshGram settings: failed to parse the sealed accounts data"));
+			return;
 		}
+		AccountsAttached = true;
 	} else if (QFile::exists(path)) {
 		LOG(("freshGram settings: could not read the sealed accounts data"));
+		return;
+	} else {
+		AccountsAttached = true;
 	}
 	applyForcedGhost();
 	save();

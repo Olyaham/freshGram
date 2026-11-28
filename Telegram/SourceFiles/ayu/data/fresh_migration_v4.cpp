@@ -5,6 +5,8 @@
 #include "ayu/libs/sqlite/sqlite3.h"
 
 #include <chrono>
+#include <cstring>
+#include <cstdint>
 #include <set>
 #include <string>
 #include <vector>
@@ -15,7 +17,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 [[nodiscard]] std::string Quote(const std::string &name) {
-	return "\"" + name + "\"";
+	auto result = std::string("\"");
+	for (const auto ch : name) {
+		result += (ch == '"') ? "\"\"" : std::string(1, ch);
+	}
+	return result + '"';
 }
 
 class Statement
@@ -78,6 +84,113 @@ private:
 		db,
 		"SELECT count(*) FROM " + schema + ".sqlite_master WHERE type = 'table' AND name = '" + name + "'",
 		error) == 1;
+}
+
+[[nodiscard]] bool IsLegacyEnvelope(
+		const unsigned char *data,
+		int size,
+		int type) {
+	if (!data || size < 4) {
+		return false;
+	}
+	if (type == SQLITE_BLOB) {
+		return !std::memcmp(data, "FGV1", 4)
+			|| !std::memcmp(data, "FGV2", 4);
+	} else if (type != SQLITE_TEXT) {
+		return false;
+	}
+	const auto hasPrefix = (size >= 5)
+		&& (!std::memcmp(data, "ayu1:", 5)
+			|| !std::memcmp(data, "ayu2:", 5));
+	if (!hasPrefix || size < 11) {
+		return false;
+	}
+	// The legacy TEXT wrapper is "ayu[12]:" plus a base64-encoded
+	// FGV envelope. Decode its first four bytes without interpreting
+	// arbitrary user text that happens to start with "ayu1:". The
+	// marker is enough to reject even a truncated envelope.
+	const auto base64Value = [](unsigned char ch) {
+		if (ch >= 'A' && ch <= 'Z') {
+			return int(ch - 'A');
+		} else if (ch >= 'a' && ch <= 'z') {
+			return int(ch - 'a') + 26;
+		} else if (ch >= '0' && ch <= '9') {
+			return int(ch - '0') + 52;
+		} else if (ch == '+') {
+			return 62;
+		} else if (ch == '/') {
+			return 63;
+		}
+		return -1;
+	};
+	auto decoded = std::uint64_t(0);
+	for (auto i = 5; i != 11; ++i) {
+		const auto value = base64Value(data[i]);
+		if (value < 0) {
+			return false;
+		}
+		decoded = (decoded << 6) | std::uint64_t(value);
+	}
+	const auto magic = std::uint32_t(decoded >> 4);
+	return magic == 0x46475631U || magic == 0x46475632U;
+}
+
+[[nodiscard]] bool CheckNoLegacyEnvelopes(
+		sqlite3 *db,
+		const std::string &schema,
+		std::string &error) {
+	const auto tables = Statement(db,
+		"SELECT name FROM " + Quote(schema)
+		+ ".sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'");
+	if (!tables.ok()) {
+		error = tables.error();
+		return false;
+	}
+	auto code = SQLITE_OK;
+	while ((code = sqlite3_step(tables.get())) == SQLITE_ROW) {
+		const auto rawName = sqlite3_column_text(tables.get(), 0);
+		if (!rawName) {
+			continue;
+		}
+		const auto table = reinterpret_cast<const char*>(rawName);
+		const auto rows = Statement(db,
+			"SELECT * FROM " + Quote(schema) + "." + Quote(table));
+		if (!rows.ok()) {
+			error = rows.error();
+			return false;
+		}
+		auto rowCode = SQLITE_OK;
+		while ((rowCode = sqlite3_step(rows.get())) == SQLITE_ROW) {
+			for (auto column = 0; column != sqlite3_column_count(rows.get()); ++column) {
+				const auto type = sqlite3_column_type(rows.get(), column);
+				if (type != SQLITE_BLOB && type != SQLITE_TEXT) {
+					continue;
+				}
+				const auto size = sqlite3_column_bytes(rows.get(), column);
+				const auto data = (type == SQLITE_BLOB)
+					? static_cast<const unsigned char*>(
+						sqlite3_column_blob(rows.get(), column))
+					: sqlite3_column_text(rows.get(), column);
+				if (IsLegacyEnvelope(data, size, type)) {
+					const auto name = sqlite3_column_name(rows.get(), column);
+					error = "Unsupported legacy FGV row envelope in "
+						+ schema + "." + table + "."
+						+ (name ? name : "<unknown>")
+						+ "; refusing migration before copying data";
+					return false;
+				}
+			}
+		}
+		if (rowCode != SQLITE_DONE) {
+			error = sqlite3_errmsg(db);
+			return false;
+		}
+	}
+	if (code != SQLITE_DONE) {
+		error = sqlite3_errmsg(db);
+		return false;
+	}
+	return true;
 }
 
 class Columns
@@ -418,6 +531,9 @@ Result Run(sqlite3 *db, const char *schemaName) {
 	const auto started = Clock::now();
 	const auto schema = std::string(schemaName ? schemaName : "main");
 	auto result = Result();
+	if (!CheckNoLegacyEnvelopes(db, schema, result.error)) {
+		return result;
+	}
 	const auto hasDeleted = TableExists(db, schema, "DeletedMessage");
 	const auto hasEdited = TableExists(db, schema, "EditedMessage");
 	if (!hasDeleted && !hasEdited) {
