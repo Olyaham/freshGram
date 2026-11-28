@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "wallet/wallet_key_protection.h"
 
+#include "ayu/features/fake_passcode/fake_passcode.h"
 #include "base/openssl_help.h"
 #include "base/weak_ptr.h"
 #include "core/application.h"
@@ -55,6 +56,8 @@ namespace {
 struct LocalPasscodeChangeJob {
 	Storage::PasscodeDerivation proof;
 	Storage::PasscodeDerivation keyData;
+	FreshFakePasscode::RebuildTask fakePasscodes;
+	FreshFakePasscode::RebuildTask previousFakePasscodes;
 	std::optional<VaultWrap> wrap;
 	SecureBytes oldPasscode;
 	SecureBytes newPasscode;
@@ -67,6 +70,8 @@ struct LocalPasscodeChangeJob {
 void LocalPasscodeChangeJob::run() {
 	proof.run();
 	keyData.run();
+	FreshFakePasscode::ComputeRebuild(fakePasscodes);
+	FreshFakePasscode::ComputeRebuild(previousFakePasscodes);
 	if (!wrap) {
 		return;
 	}
@@ -96,6 +101,23 @@ void ChangeLocalPasscode(
 		const SecureBytes &current,
 		const QByteArray &updated,
 		Fn<void(LocalPasscodeChangeResult)> done) {
+	const auto &local = Core::App().domain().local();
+	const auto keyData = local.prepareNewWrap(updated);
+	const auto kdf = keyData.kdf();
+	ChangeLocalPasscode(
+		guard,
+		current,
+		updated,
+		kdf,
+		std::move(done));
+}
+
+void ChangeLocalPasscode(
+		not_null<QObject*> guard,
+		const SecureBytes &current,
+		const QByteArray &updated,
+		const Storage::PasscodeKdf &kdf,
+		Fn<void(LocalPasscodeChangeResult)> done) {
 	using Result = LocalPasscodeChangeResult;
 	const auto domain = base::make_weak(&Core::App().domain());
 	const auto &local = domain->local();
@@ -110,7 +132,11 @@ void ChangeLocalPasscode(
 	});
 	auto job = LocalPasscodeChangeJob{
 		.proof = local.prepareOpen(utf8),
-		.keyData = local.prepareNewWrap(updated),
+		.keyData = local.prepareNewWrap(updated, kdf),
+		.fakePasscodes = FreshFakePasscode::PrepareRebuild(updated, kdf),
+		.previousFakePasscodes = FreshFakePasscode::PrepareRebuild(
+			utf8,
+			local.passcodeKdf()),
 	};
 	if (reading.state == KeyringReading::State::Read
 		&& reading.keyring.wrap.kind == VaultKind::Passcode
@@ -125,10 +151,15 @@ void ChangeLocalPasscode(
 		crl::guard(guard.get(), [=](LocalPasscodeChangeJob &&job) {
 			if (!domain) {
 				return;
+			} else if (!job.fakePasscodes.ok
+				|| !job.previousFakePasscodes.ok) {
+				done(Result::PasscodeFailed);
+				return;
 			}
 			auto &local = domain->local();
 			auto latest = runtime->reading();
 			auto replacement = std::optional<DeviceKeyringRotation>();
+			auto previousKeyring = std::optional<DeviceKeyring>();
 			if (latest.state == KeyringReading::State::Read
 				&& latest.keyring.wrap.kind == VaultKind::Passcode
 				&& runtime->hasLiveEntries(latest.keyring)) {
@@ -138,6 +169,7 @@ void ChangeLocalPasscode(
 					done(Result::VaultFailed);
 					return;
 				}
+				previousKeyring = latest.keyring;
 				replacement = RotateDeviceKeyring(
 					runtime->liveKeyring(std::move(latest.keyring)),
 					*job.key,
@@ -153,28 +185,51 @@ void ChangeLocalPasscode(
 				return;
 			}
 			// The complete replacement owns its keys independently of the UI.
-			// key_data synchronously clears every old grant through its change
-			// signal; that expected clear must not abort this write pair or
-			// restore old authority. The application notification follows both
-			// writes because its auto-lock fan-out may destroy the chooser.
+			// WHY: key_data emits this signal synchronously, so dependent stores
+			// must commit before it clears existing grants. Notify the app only
+			// after the disk transaction completes.
 			cSetPasscodeBadTries(0);
+			auto dependentRollbackFailed = false;
+			const auto commitDependent = [&] {
+				if (!FreshFakePasscode::ApplyRebuild(job.fakePasscodes)) {
+					LOG(("App Error: could not persist rebuilt fake passcodes."));
+					return false;
+				}
+				if (!replacement || WriteDeviceKeyring(
+						local,
+						replacement->keyring)) {
+					return true;
+				}
+				LOG(("Wallet Error: could not persist the rotated device keyring."));
+				const auto ringRestored = previousKeyring
+					&& WriteDeviceKeyring(local, *previousKeyring);
+				const auto fakeRestored =
+					FreshFakePasscode::ApplyRebuild(
+						job.previousFakePasscodes);
+				dependentRollbackFailed = !ringRestored || !fakeRestored;
+				if (!ringRestored) {
+					LOG(("Wallet Error: could not restore the previous "
+						"device keyring."));
+				}
+				if (!fakeRestored) {
+					LOG(("App Error: could not restore fake passcodes after "
+						"the device keyring write failed."));
+				}
+				return false;
+			};
 			const auto written = local.setPasscode(
 				std::move(job.keyData),
-				*verification);
+				*verification,
+				commitDependent);
 			auto result = (written == Storage::SetPasscodeResult::NeedsVerification)
 				? Result::Stale
-				: Result::PasscodeFailed;
+				: (written == Storage::SetPasscodeResult::CommitFailed
+					|| dependentRollbackFailed
+					? Result::CommitFailed
+					: Result::PasscodeFailed);
 			if (written == Storage::SetPasscodeResult::Success) {
-				const auto committed = !replacement
-					|| (domain && WriteDeviceKeyring(
-						domain->local(),
-						replacement->keyring));
-				result = committed ? Result::Done : Result::CommitFailed;
+				result = Result::Done;
 				if (replacement) {
-					if (!committed) {
-						LOG(("Wallet Error: passcode changed but the device "
-							"keyring replacement failed."));
-					}
 					runtime->notifyProtectionChanged();
 				}
 				Core::App().localPasscodeChanged();

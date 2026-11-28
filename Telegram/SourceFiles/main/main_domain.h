@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Storage {
 class Domain;
+class PasscodeDerivation;
 enum class StartResult : uchar;
 struct PrecomputedPasscodeKey;
 } // namespace Storage
@@ -47,6 +48,9 @@ public:
 	[[nodiscard]] Storage::StartResult start(
 		const QByteArray &passcode,
 		const Storage::PrecomputedPasscodeKey &precomputed);
+	[[nodiscard]] bool tryPasscode(
+		const QByteArray &passcode,
+		Fn<void(bool correct)> done);
 	void resetWithForgottenPasscode();
 	void finish();
 
@@ -92,8 +96,14 @@ public:
 	[[nodiscard]] int activeForStorage() const;
 
 private:
+	[[nodiscard]] Storage::StartResult startWith(
+		Storage::PasscodeDerivation derived);
 	void activateAfterStarting();
 	void closeAccountWindows(not_null<Main::Account*> account);
+	[[nodiscard]] bool passcodeRemovalAuthorized() const;
+	[[nodiscard]] bool clearPasscodeAfterLastLogout();
+	void reportFailedPasscodeClear();
+	[[nodiscard]] bool finishPasscodeClearAfterReset();
 	bool removePasscodeIfEmpty();
 	void watchSession(not_null<Account*> account);
 	void scheduleWriteAccounts();
@@ -119,6 +129,7 @@ private:
 	int _unreadBadge = 0;
 	bool _unreadBadgeMuted = true;
 	bool _unreadBadgeUpdateScheduled = false;
+	bool _passcodeDeriving = false;
 
 	rpl::variable<int> _lastMaxAccounts;
 

@@ -39,6 +39,7 @@ public:
 
 	void run();
 	[[nodiscard]] bool empty() const;
+	[[nodiscard]] PasscodeKdf kdf() const;
 
 private:
 	friend class Domain;
@@ -84,6 +85,7 @@ enum class SetPasscodeResult : uchar {
 	Success,
 	NeedsVerification,
 	Failed,
+	CommitFailed,
 };
 
 class PasscodeVerification final {
@@ -111,6 +113,7 @@ public:
 		std::unique_ptr<MTP::Config> config);
 	void writeAccounts();
 	void startFromScratch();
+	[[nodiscard]] bool syncAndVerifyLocalKey() const;
 
 	[[nodiscard]] WalletEngineValue readWalletKeyring() const;
 	[[nodiscard]] bool writeWalletKeyring(const QByteArray &bytes) const;
@@ -120,6 +123,9 @@ public:
 		const QByteArray &passcode) const;
 	[[nodiscard]] PasscodeDerivation prepareNewWrap(
 		const QByteArray &passcode) const;
+	[[nodiscard]] PasscodeDerivation prepareNewWrap(
+		const QByteArray &passcode,
+		const PasscodeKdf &kdf) const;
 	[[nodiscard]] bool checkPasscode(PasscodeDerivation derived) const;
 	[[nodiscard]] std::optional<PasscodeVerification> verifyPasscode(
 		const QByteArray &passcode);
@@ -127,6 +133,13 @@ public:
 		PasscodeDerivation derived);
 	[[nodiscard]] SetPasscodeResult setPasscode(
 		PasscodeDerivation derived,
+		PasscodeVerification verification);
+	[[nodiscard]] SetPasscodeResult setPasscode(
+		PasscodeDerivation derived,
+		PasscodeVerification verification,
+		Fn<bool()> commitDependent);
+	[[nodiscard]] SetPasscodeResult setPasscode(
+		const QByteArray &passcode,
 		PasscodeVerification verification);
 	[[nodiscard]] SetPasscodeResult createPasscodeWithoutAppLock(
 		PasscodeDerivation derived);
@@ -196,7 +209,9 @@ private:
 	[[nodiscard]] bool accepts(PasscodeVerification verification) const;
 	[[nodiscard]] SetPasscodeResult installPasscode(
 		PasscodeDerivation &derived,
-		bool keepOpenWrap);
+		bool keepOpenWrap,
+		Fn<bool()> commitDependent = nullptr);
+	[[nodiscard]] bool clearPasscodeWrap();
 	[[nodiscard]] bool writeKeyData(bool sync);
 	[[nodiscard]] bool writeKeyDataChecked();
 	[[nodiscard]] bool wrapOnDiskOpensLocalKey(

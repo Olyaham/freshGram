@@ -13,6 +13,7 @@
 #include "ayu/data/fresh_legacy_copy.h"
 #include "ayu/data/fresh_migration_v4.h"
 #include "ayu/data/fresh_vault.h"
+#include "ayu/utils/file_perms.h"
 #include "ayu/utils/fresh_storage_migration.h"
 #include "ayu/data/entities.h"
 #include "ayu/data/message_rows.h"
@@ -608,17 +609,26 @@ void renameDatabaseFiles(const QString &suffix, bool withMainFile) {
 	for (const auto &extension : {QString(), QString("-shm"), QString("-wal")}) {
 		const auto from = legacyPath() + extension;
 		if (QFile::exists(from)) {
-			QFile::rename(from, QString("./tdata/ayudata_%1.db%2").arg(suffix, extension));
+			const auto to = QString("./tdata/ayudata_%1.db%2").arg(suffix, extension);
+			if (QFile::rename(from, to)) {
+				AyuUtils::RestrictFile(to);
+			}
 		}
 	}
 	if (QFile::exists(snapshotPath())) {
-		QFile::rename(snapshotPath(), QString("./tdata/freshdata_%1.enc").arg(suffix));
+		const auto to = QString("./tdata/freshdata_%1.enc").arg(suffix);
+		if (QFile::rename(snapshotPath(), to)) {
+			AyuUtils::RestrictFile(to);
+		}
 	}
 	if (withMainFile) {
 		for (const auto &extension : {QString(), QString("-journal")}) {
 			const auto from = sqlitePath() + extension;
 			if (QFile::exists(from)) {
-				QFile::rename(from, QString("./tdata/freshdata_%1.sqlite%2").arg(suffix, extension));
+				const auto to = QString("./tdata/freshdata_%1.sqlite%2").arg(suffix, extension);
+				if (QFile::rename(from, to)) {
+					AyuUtils::RestrictFile(to);
+				}
 			}
 		}
 		QFile::remove(dirtyPath());
@@ -628,7 +638,10 @@ void renameDatabaseFiles(const QString &suffix, bool withMainFile) {
 
 void copyDatabaseFiles(const QString &suffix) {
 	if (QFile::exists(snapshotPath())) {
-		QFile::copy(snapshotPath(), QString("./tdata/freshdata_%1.enc").arg(suffix));
+		const auto to = QString("./tdata/freshdata_%1.enc").arg(suffix);
+		if (QFile::copy(snapshotPath(), to)) {
+			AyuUtils::RestrictFile(to);
+		}
 	}
 }
 
@@ -1059,6 +1072,7 @@ void touchDirtyMarker(bool dirty) {
 		auto file = QFile(dirtyPath());
 		if (file.open(QIODevice::WriteOnly)) {
 			file.close();
+			AyuUtils::RestrictFile(dirtyPath());
 		}
 	} else {
 		QFile::remove(dirtyPath());
@@ -1091,6 +1105,13 @@ void initialize() {
 	while (true) {
 		try {
 			prepareStorage();
+			for (const auto &extension : {
+					QString(),
+					QString("-journal"),
+					QString("-shm"),
+					QString("-wal") }) {
+				AyuUtils::RestrictFile(sqlitePath() + extension);
+			}
 			DatabaseReady = true;
 			touchDirtyMarker(true);
 			if (FinishLegacyMigrationPending) {
@@ -1131,6 +1152,7 @@ void initialize() {
 					auto marker = QFile(brokenPath());
 					if (marker.open(QIODevice::WriteOnly)) {
 						marker.close();
+						AyuUtils::RestrictFile(brokenPath());
 					}
 					break;
 				}
@@ -1677,8 +1699,18 @@ void saveSizeReport(std::function<void(bool)> done) {
 	crl::async([=] {
 		const auto text = sizeReport();
 		auto file = QFile("./tdata/fresh_db_report.txt");
-		const auto ok = file.open(QIODevice::WriteOnly | QIODevice::Truncate)
-			&& file.write(text.data(), qint64(text.size())) == qint64(text.size());
+		auto ok = file.open(QIODevice::WriteOnly | QIODevice::Truncate);
+		if (ok) {
+			ok = file.setPermissions(
+				QFileDevice::ReadOwner | QFileDevice::WriteOwner)
+				&& (file.write(text.data(), qint64(text.size()))
+					== qint64(text.size()));
+			file.close();
+			if (ok) {
+				ok = AyuUtils::RestrictFile(
+					"./tdata/fresh_db_report.txt");
+			}
+		}
 		crl::on_main([=] {
 			done(ok);
 		});

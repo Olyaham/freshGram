@@ -19,14 +19,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_document.h"
 #include "data/data_media_types.h"
 #include "data/data_session.h"
-#include "main/main_session.h"
-#include "main/main_account.h"
+#include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_helpers.h"
-#include "history/history.h"
-#include "core/application.h"
-#include "storage/storage_shared_media.h"
+#include "info/media/info_media_list_section.h"
+#include "info/media/info_media_provider.h"
+#include "info/media/info_media_widget.h"
+#include "info/info_controller.h"
+#include "lang/lang_keys.h"
 #include "layout/layout_selection.h"
+#include "core/application.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
+#include "storage/storage_shared_media.h"
+
 #include "styles/style_overview.h"
 
 namespace Info::GlobalMedia {
@@ -705,7 +711,12 @@ std::unique_ptr<Media::BaseLayout> Provider::createLayout(
 		return nullptr;
 	case Type::RoundVoiceFile:
 		if (const auto file = getFile()) {
-			return std::make_unique<Voice>(delegate, item, file, songSt);
+			return std::make_unique<Voice>(
+				delegate,
+				item,
+				file,
+				songSt,
+				true);
 		}
 		return nullptr;
 	case Type::Link:

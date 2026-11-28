@@ -23,6 +23,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "crl/crl_on_main.h"
 #include "tgw/tgw_storage.h"
 
+#include "base/openssl_help.h"
+
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
@@ -285,6 +287,10 @@ void PasscodeDerivation::run() {
 
 bool PasscodeDerivation::empty() const {
 	return _passcode.isEmpty();
+}
+
+Storage::PasscodeKdf PasscodeDerivation::kdf() const {
+	return _wrap ? _wrap->kdf : Storage::PasscodeKdf();
 }
 
 MTP::AuthKeyPtr PasscodeDerivation::keyFor(const PasscodeWrap &wrap) {
@@ -664,6 +670,66 @@ void Domain::startFromScratch() {
 		std::make_unique<Main::Account>(_owner, _dataName, 0));
 }
 
+bool Domain::syncAndVerifyLocalKey() const {
+	if (!_localKey || !_passcodeKey) {
+		return false;
+	}
+	Sync();
+	auto disk = FileReadDescriptor();
+	if (!ReadFile(disk, ComputeKeyName(_dataName), BaseGlobalPath())) {
+		return false;
+	}
+	auto file = KeyFile();
+	if (ReadKeyFile(disk.stream, file) != ReadKeyFileResult::Success) {
+		return false;
+	}
+	const auto wrap = WrapToOpen(file, _hasLocalPasscode);
+	if (!wrap || wrap->salt != _passcodeKeySalt) {
+		return false;
+	}
+	EncryptedDescriptor inner;
+	if (!DecryptLocal(inner, wrap->keyEncrypted, _passcodeKey)) {
+		return false;
+	}
+	const auto data = Serialize::read<MTP::AuthKey::Data>(inner.stream);
+	if (!CheckStreamStatus(inner.stream) || !inner.stream.atEnd()) {
+		return false;
+	}
+	const auto persisted = MTP::AuthKey(data);
+	if (!persisted.equals(_localKey)) {
+		return false;
+	}
+	EncryptedDescriptor info;
+	if (!DecryptLocal(info, file.infoEncrypted, _localKey)) {
+		return false;
+	}
+	auto count = qint32();
+	info.stream >> count;
+	if (count <= 0 || count > Main::Domain::kPremiumMaxAccounts) {
+		return false;
+	}
+	auto foundAccount = false;
+	for (auto i = 0; i != count; ++i) {
+		auto index = qint32();
+		info.stream >> index;
+		if (index < 0 || index >= Main::Domain::kPremiumMaxAccounts) {
+			return false;
+		}
+		for (const auto &account : _owner->accounts()) {
+			if (account.index == index) {
+				foundAccount = true;
+			}
+		}
+	}
+	if (!info.stream.atEnd()) {
+		auto active = qint32();
+		info.stream >> active;
+	}
+	return foundAccount
+		&& CheckStreamStatus(info.stream)
+		&& info.stream.atEnd();
+}
+
 WalletEngineValue Domain::readWalletKeyring() const {
 	using State = WalletEngineValue::State;
 	const auto name = ComputeWalletKeyringName(_dataName);
@@ -750,9 +816,15 @@ PasscodeDerivation Domain::prepareOpen(const QByteArray &passcode) const {
 }
 
 PasscodeDerivation Domain::prepareNewWrap(const QByteArray &passcode) const {
+	return prepareNewWrap(passcode, CurrentDefaultPasscodeKdf());
+}
+
+PasscodeDerivation Domain::prepareNewWrap(
+		const QByteArray &passcode,
+		const Storage::PasscodeKdf &kdf) const {
 	return PasscodeDerivation(
 		PasscodeWrap{
-			CurrentDefaultPasscodeKdf(),
+			passcode.isEmpty() ? Storage::PasscodeKdf() : kdf,
 			RandomSalt(),
 			QByteArray()
 		},
@@ -822,7 +894,8 @@ bool Domain::wrapOnDiskOpensLocalKey(
 
 SetPasscodeResult Domain::installPasscode(
 		PasscodeDerivation &derived,
-		bool keepOpenWrap) {
+		bool keepOpenWrap,
+		Fn<bool()> commitDependent) {
 	if (!_localKey || !derived._wrap || derived.empty()) {
 		return SetPasscodeResult::Failed;
 	}
@@ -884,6 +957,16 @@ SetPasscodeResult Domain::installPasscode(
 		committed = true;
 		if (!writeKeyDataChecked()) {
 			LOG(("App Error: could not restore the previous passcode wrap."));
+			return SetPasscodeResult::CommitFailed;
+		}
+		return SetPasscodeResult::Failed;
+	}
+	if (commitDependent && !commitDependent()) {
+		restore();
+		committed = true;
+		if (!writeKeyDataChecked()) {
+			LOG(("App Error: could not restore the previous passcode wrap."));
+			return SetPasscodeResult::CommitFailed;
 		}
 		return SetPasscodeResult::Failed;
 	}
@@ -896,6 +979,16 @@ SetPasscodeResult Domain::installPasscode(
 SetPasscodeResult Domain::setPasscode(
 		PasscodeDerivation derived,
 		PasscodeVerification verification) {
+	return setPasscode(
+		std::move(derived),
+		verification,
+		nullptr);
+}
+
+SetPasscodeResult Domain::setPasscode(
+		PasscodeDerivation derived,
+		PasscodeVerification verification,
+		Fn<bool()> commitDependent) {
 	const auto hasPasscode = this->hasPasscode();
 	const auto singleUse = gsl::finally([&] { _verificationNonce = 0; });
 	if (hasPasscode && !accepts(verification)) {
@@ -903,7 +996,25 @@ SetPasscodeResult Domain::setPasscode(
 	}
 	return installPasscode(
 		derived,
-		!_hasLocalPasscode && _keptWrap.has_value());
+		!_hasLocalPasscode && _keptWrap.has_value(),
+		std::move(commitDependent));
+}
+
+SetPasscodeResult Domain::setPasscode(
+		const QByteArray &passcode,
+		PasscodeVerification verification) {
+	if (!passcode.isEmpty()) {
+		return setPasscode(prepareNewWrap(passcode), verification);
+	}
+	const auto singleUse = gsl::finally([&] { _verificationNonce = 0; });
+	if (!hasPasscode()) {
+		return SetPasscodeResult::Success;
+	} else if (!accepts(verification)) {
+		return SetPasscodeResult::NeedsVerification;
+	}
+	return clearPasscodeWrap()
+		? SetPasscodeResult::Success
+		: SetPasscodeResult::Failed;
 }
 
 SetPasscodeResult Domain::createPasscodeWithoutAppLock(
@@ -940,11 +1051,7 @@ SetPasscodeResult Domain::setAppLockEnabled(
 	const auto oldHasLocalPasscode = _hasLocalPasscode;
 	const auto oldOpenKeyVerified = _openKeyVerified;
 	const auto oldKeyFileOutdated = _keyFileOutdated;
-	auto committed = false;
-	const auto rollback = gsl::finally([&] {
-		if (committed) {
-			return;
-		}
+	const auto restore = [&] {
 		_passcodeKey = oldPasscodeKey;
 		_passcodeKeySalt = oldPasscodeKeySalt;
 		_passcodeKeyEncrypted = oldPasscodeKeyEncrypted;
@@ -954,6 +1061,13 @@ SetPasscodeResult Domain::setAppLockEnabled(
 		_hasLocalPasscode = oldHasLocalPasscode;
 		_openKeyVerified = oldOpenKeyVerified;
 		_keyFileOutdated = oldKeyFileOutdated;
+	};
+	auto committed = false;
+	const auto rollback = gsl::finally([&] {
+		if (committed) {
+			return;
+		}
+		restore();
 	});
 	if (enabled) {
 		_passcodeKey = nullptr;
@@ -991,9 +1105,9 @@ SetPasscodeResult Domain::setAppLockEnabled(
 	return SetPasscodeResult::Success;
 }
 
-void Domain::clearPasscodeAfterReset() {
+bool Domain::clearPasscodeWrap() {
 	if (!_localKey) {
-		return;
+		return false;
 	}
 	const auto oldPasscodeKey = _passcodeKey;
 	const auto oldPasscodeKeySalt = _passcodeKeySalt;
@@ -1004,11 +1118,7 @@ void Domain::clearPasscodeAfterReset() {
 	const auto oldHasLocalPasscode = _hasLocalPasscode;
 	const auto oldOpenKeyVerified = _openKeyVerified;
 	const auto oldKeyFileOutdated = _keyFileOutdated;
-	auto committed = false;
-	const auto rollback = gsl::finally([&] {
-		if (committed) {
-			return;
-		}
+	const auto restore = [&] {
 		_passcodeKey = oldPasscodeKey;
 		_passcodeKeySalt = oldPasscodeKeySalt;
 		_passcodeKeyEncrypted = oldPasscodeKeyEncrypted;
@@ -1018,6 +1128,13 @@ void Domain::clearPasscodeAfterReset() {
 		_hasLocalPasscode = oldHasLocalPasscode;
 		_openKeyVerified = oldOpenKeyVerified;
 		_keyFileOutdated = oldKeyFileOutdated;
+	};
+	auto committed = false;
+	const auto rollback = gsl::finally([&] {
+		if (committed) {
+			return;
+		}
+		restore();
 	});
 	_passcodeKeySalt = RandomSalt();
 	_passcodeKdf = Storage::PasscodeKdf();
@@ -1026,7 +1143,7 @@ void Domain::clearPasscodeAfterReset() {
 		_passcodeKeySalt,
 		_passcodeKdf);
 	if (!_passcodeKey) {
-		return;
+		return false;
 	}
 	_passcodeKeyEncrypted = WrapLocalKey(_localKey, _passcodeKey);
 	_keptWrap = std::nullopt;
@@ -1034,12 +1151,24 @@ void Domain::clearPasscodeAfterReset() {
 	_openKeyVerified = true;
 	++_keyGeneration;
 	if (_passcodeKeyEncrypted.isEmpty() || !writeKeyDataChecked()) {
-		return;
+		return false;
+	}
+	if (!FreshFakePasscode::RealPasscodeChanged(QByteArray())) {
+		restore();
+		committed = true;
+		if (!writeKeyDataChecked()) {
+			LOG(("App Error: could not restore the previous passcode wrap."));
+		}
+		return false;
 	}
 	committed = true;
 	_verificationNonce = 0;
-	FreshFakePasscode::RealPasscodeChanged(QByteArray());
 	finishPasscodeChange();
+	return true;
+}
+
+void Domain::clearPasscodeAfterReset() {
+	[[maybe_unused]] const auto cleared = clearPasscodeWrap();
 }
 
 bool Domain::checkPasscode(const QByteArray &passcode) const {
@@ -1077,11 +1206,53 @@ bool Domain::setPasscode(const QByteArray &passcode) {
 	Expects(!_passcodeKeySalt.isEmpty());
 	Expects(_localKey != nullptr);
 
-	if (!encryptLocalKey(passcode)) {
+	const auto oldPasscodeKey = _passcodeKey;
+	const auto oldPasscodeKeySalt = _passcodeKeySalt;
+	const auto oldPasscodeKeyEncrypted = _passcodeKeyEncrypted;
+	const auto oldPasscodeKdf = _passcodeKdf;
+	const auto oldGeneration = _keyGeneration;
+	const auto oldKeptWrap = _keptWrap;
+	const auto oldHasLocalPasscode = _hasLocalPasscode;
+	const auto oldOpenKeyVerified = _openKeyVerified;
+	const auto oldKeyFileOutdated = _keyFileOutdated;
+	const auto restore = [&] {
+		_passcodeKey = oldPasscodeKey;
+		_passcodeKeySalt = oldPasscodeKeySalt;
+		_passcodeKeyEncrypted = oldPasscodeKeyEncrypted;
+		_passcodeKdf = oldPasscodeKdf;
+		_keyGeneration = oldGeneration;
+		_keptWrap = oldKeptWrap;
+		_hasLocalPasscode = oldHasLocalPasscode;
+		_openKeyVerified = oldOpenKeyVerified;
+		_keyFileOutdated = oldKeyFileOutdated;
+	};
+	auto committed = false;
+	const auto rollback = gsl::finally([&] {
+		if (!committed) {
+			restore();
+		}
+	});
+	if (!encryptLocalKey(passcode) || !writeKeyDataChecked()) {
 		return false;
 	}
-	writeAccounts();
-	FreshFakePasscode::RealPasscodeChanged(passcode);
+	const auto wrap = wrapToOpen();
+	if (!wrap || !wrapOnDiskOpensLocalKey(*wrap, _passcodeKey)) {
+		restore();
+		committed = true;
+		if (!writeKeyDataChecked()) {
+			LOG(("App Error: could not restore the previous passcode wrap."));
+		}
+		return false;
+	}
+	if (!FreshFakePasscode::RealPasscodeChanged(passcode)) {
+		restore();
+		committed = true;
+		if (!writeKeyDataChecked()) {
+			LOG(("App Error: could not restore the previous passcode wrap."));
+		}
+		return false;
+	}
+	committed = true;
 	finishPasscodeChange();
 	return true;
 }
@@ -1113,10 +1284,50 @@ void Domain::setPasscodeAsync(
 				done(false);
 				return;
 			}
+			const auto oldPasscodeKey = strong->_passcodeKey;
+			const auto oldPasscodeKeySalt = strong->_passcodeKeySalt;
+			const auto oldPasscodeKeyEncrypted = strong->_passcodeKeyEncrypted;
+			const auto oldPasscodeKdf = strong->_passcodeKdf;
+			const auto oldGeneration = strong->_keyGeneration;
+			const auto oldKeptWrap = strong->_keptWrap;
+			const auto oldHasLocalPasscode = strong->_hasLocalPasscode;
+			const auto oldOpenKeyVerified = strong->_openKeyVerified;
+			const auto oldKeyFileOutdated = strong->_keyFileOutdated;
+			const auto restore = [&] {
+				strong->_passcodeKey = oldPasscodeKey;
+				strong->_passcodeKeySalt = oldPasscodeKeySalt;
+				strong->_passcodeKeyEncrypted = oldPasscodeKeyEncrypted;
+				strong->_passcodeKdf = oldPasscodeKdf;
+				strong->_keyGeneration = oldGeneration;
+				strong->_keptWrap = oldKeptWrap;
+				strong->_hasLocalPasscode = oldHasLocalPasscode;
+				strong->_openKeyVerified = oldOpenKeyVerified;
+				strong->_keyFileOutdated = oldKeyFileOutdated;
+			};
 			strong->applyPasscodeKey(passcode, salt, useKdf, std::move(key));
-			strong->writeAccounts();
+			if (!strong->writeKeyDataChecked()) {
+				restore();
+				done(false);
+				return;
+			}
+			const auto wrap = strong->wrapToOpen();
+			if (!wrap
+				|| !strong->wrapOnDiskOpensLocalKey(*wrap, strong->_passcodeKey)) {
+				restore();
+				if (!strong->writeKeyDataChecked()) {
+					LOG(("App Error: could not restore the previous passcode wrap."));
+				}
+				done(false);
+				return;
+			}
 			if (!FreshFakePasscode::ApplyRebuild(*fake)) {
 				LOG(("App Error: could not persist rebuilt fake passcodes."));
+				restore();
+				if (!strong->writeKeyDataChecked()) {
+					LOG(("App Error: could not restore the previous passcode wrap."));
+				}
+				done(false);
+				return;
 			}
 			strong->finishPasscodeChange();
 			done(true);

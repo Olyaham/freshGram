@@ -8,6 +8,7 @@
 #include "ayu/utils/crash_trace.h"
 #include "ayu/utils/debug_logging.h"
 #include "ayu/utils/fresh_storage_migration.h"
+#include "ayu/utils/file_perms.h"
 #include "ayu/utils/network_privacy.h"
 #include "ayu/ayu_settings.h"
 
@@ -39,6 +40,7 @@
 #include <fstream>
 #include <QApplication>
 #include <QFile>
+#include <QtCore/QFileInfo>
 #include <QSaveFile>
 
 using json = nlohmann::json;
@@ -649,10 +651,22 @@ void AyuSettings::save() {
 
 	const auto bytes = QByteArray::fromStdString(p.dump(4));
 	auto file = QSaveFile(getSettingsFile());
-	if (!file.open(QIODevice::WriteOnly)
-		|| file.write(bytes) != bytes.size()
-		|| !file.commit()) {
+	if (!file.open(QIODevice::WriteOnly)) {
 		LOG(("AyuGramSettings: failed to write the settings file"));
+		return;
+	}
+	if (!file.setPermissions(
+			QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+		LOG(("AyuGramSettings: failed to restrict settings file permissions"));
+		return;
+	}
+	if (file.write(bytes) != bytes.size() || !file.commit()) {
+		LOG(("AyuGramSettings: failed to write the settings file"));
+		return;
+	}
+	if (!AyuUtils::RestrictFile(getSettingsFile())) {
+		QFile::remove(getSettingsFile());
+		LOG(("AyuGramSettings: failed to restrict settings file permissions"));
 	}
 }
 

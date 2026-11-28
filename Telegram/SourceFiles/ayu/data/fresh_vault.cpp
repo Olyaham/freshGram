@@ -1,6 +1,7 @@
 // This file is part of freshGram.
 #include "ayu/data/fresh_vault.h"
 
+#include "ayu/utils/file_perms.h"
 #include "mtproto/mtproto_auth_key.h"
 #include "storage/details/storage_file_utilities.h"
 
@@ -120,7 +121,14 @@ bool WriteFile(const QString &path, const QByteArray &plain) {
 	if (!file.open(QIODevice::WriteOnly)) {
 		return false;
 	}
-	return (file.write(bytes) == bytes.size()) && file.commit();
+	if (!file.setPermissions(
+			QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+		return false;
+	}
+	if (file.write(bytes) != bytes.size() || !file.commit()) {
+		return false;
+	}
+	return AyuUtils::RestrictFile(path);
 }
 
 bool WipeFile(const QString &path) {
@@ -214,6 +222,10 @@ bool WriteCompressedFile(const QString &path, const unsigned char *data, qint64 
 		|| file.write(kCompressedMagic, kMagicSize) != kMagicSize) {
 		return false;
 	}
+	if (!file.setPermissions(
+			QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+		return false;
+	}
 	for (auto offset = qint64(0); offset < size; offset += kBlockSize) {
 		const auto length = std::min(kBlockSize, size - offset);
 		const auto sealed = Seal(qCompress(data + offset, int(length), 3));
@@ -229,7 +241,10 @@ bool WriteCompressedFile(const QString &path, const unsigned char *data, qint64 
 	auto tail = QByteArray();
 	WriteNumber(tail, 0, 4);
 	WriteNumber(tail, quint64(size), 8);
-	return file.write(tail) == tail.size() && file.commit();
+	if (file.write(tail) != tail.size() || !file.commit()) {
+		return false;
+	}
+	return AyuUtils::RestrictFile(path);
 }
 
 std::optional<QByteArray> ReadFile(const QString &path, bool requireSealed) {

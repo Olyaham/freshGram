@@ -16,6 +16,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 class PeerListContent;
 
+namespace Api {
+struct GlobalMediaResult;
+class PeerSearch;
+} // namespace Api
+
 namespace Data {
 class Thread;
 } // namespace Data
@@ -185,6 +190,7 @@ private:
 		Info::WrapWidget *wrap = nullptr;
 		rpl::variable<int> count;
 	};
+	struct SearchList;
 
 	[[nodiscard]] static std::vector<Key> TabKeysFor(
 		not_null<Window::SessionController*> controller);
@@ -226,6 +232,7 @@ private:
 
 	[[nodiscard]] std::unique_ptr<ObjectList> setupMyChannels();
 	[[nodiscard]] std::unique_ptr<ObjectList> setupRecommendations();
+	[[nodiscard]] std::unique_ptr<SearchList> setupChannelsPosts();
 	[[nodiscard]] auto setupEmptyChannels()
 		-> object_ptr<Ui::SlideWrap<Ui::RpWidget>>;
 
@@ -250,14 +257,15 @@ private:
 
 	[[nodiscard]] object_ptr<Ui::SlideWrap<Ui::RpWidget>> setupEmpty(
 		not_null<QWidget*> parent,
+		not_null<Ui::ElasticScroll*> scroll,
 		SearchEmptyIcon icon,
-		rpl::producer<QString> text);
+		rpl::producer<TextWithEntities> text);
 
 	bool setTabSearchQuery(const QString &query);
 	void resetTabSearchQuery(Key key);
 	void switchTab(Key key);
 	void startShownAnimation(bool shown, Fn<void()> finish);
-	void startSlideAnimation(Key was, Key now);
+	void startSlideAnimation(Key was, Key now, bool swipe);
 	void ensureContent(Key key);
 	void finishShow();
 
@@ -271,6 +279,22 @@ private:
 	void setupPostsIntro(const PostsSearchIntroState &intro);
 	void updatePostsSearchVisibleRange();
 	void showSearchResult(const ChosenRow &row, const QString &query);
+
+	[[nodiscard]] std::unique_ptr<SearchList> setupSearchList(Key key);
+	void setupSearchListContent(not_null<SearchList*> search);
+	[[nodiscard]] SearchList *shownSearchList(Key key) const;
+	void setSearchListQuery(Key key, const QString &query);
+	void resetSearchList(not_null<SearchList*> search, const QString &query);
+	void setChannelsSearchQuery(const QString &query);
+	void requestChannelsSearch();
+	void setAppsSearchQuery(const QString &query);
+	void requestAppsSearch();
+	void requestSearchList(not_null<SearchList*> search);
+	void searchListReceived(
+		not_null<SearchList*> search,
+		const Api::GlobalMediaResult &result);
+	void updateChannelsPostsVisibleRange();
+	void updateSearchListVisibleRange(not_null<SearchList*> search);
 
 	const not_null<Window::SessionController*> _controller;
 
@@ -300,10 +324,13 @@ private:
 	rpl::variable<std::vector<not_null<PeerData*>>> _globalChannelsResults;
 	rpl::variable<bool> _channelsLoading = false;
 	rpl::variable<bool> _channelsHasPosts = false;
+	bool _channelsPostsKeyJump = false;
+	std::unique_ptr<Api::PeerSearch> _channelsPeerSearch;
 
 	const std::unique_ptr<ObjectList> _myChannels;
 	const std::unique_ptr<ObjectList> _recommendations;
 	const std::unique_ptr<ObjectList> _globalChannels;
+	const std::unique_ptr<SearchList> _channelsPosts;
 
 	const not_null<Ui::SlideWrap<Ui::RpWidget>*> _emptyChannels;
 
@@ -320,6 +347,7 @@ private:
 	rpl::variable<std::vector<not_null<PeerData*>>> _usedAppsResults;
 	rpl::variable<std::vector<not_null<PeerData*>>> _globalAppsResults;
 	rpl::variable<bool> _appsLoading = false;
+	std::unique_ptr<Api::PeerSearch> _appsPeerSearch;
 	rpl::producer<> _recentAppsRefreshed;
 	Fn<bool(not_null<PeerData*>)> _recentAppsShows;
 	const std::unique_ptr<ObjectList> _recentApps;
@@ -327,6 +355,7 @@ private:
 	const std::unique_ptr<ObjectList> _globalApps;
 
 	base::flat_map<Key, MediaList> _mediaLists;
+	base::flat_map<Key, std::unique_ptr<SearchList>> _searchLists;
 	rpl::event_stream<> _clearSearchQueryRequests;
 	rpl::lifetime _persistLifetime;
 	rpl::event_stream<> _persistReleased;
@@ -342,12 +371,11 @@ private:
 	bool _persist = false;
 	bool _tabsOnly = false;
 	QPixmap _cache;
+	QRect _cachedTopPeers;
+	QRect _cachedRecent;
+	QRegion _dirtyChatRows;
 
-	Ui::Animations::Simple _slideAnimation;
-	QPixmap _slideLeft;
-	QPixmap _slideRight;
-	int _slideLeftTop = 0;
-	int _slideRightTop = 0;
+	std::unique_ptr<Ui::SlideAnimation> _slideAnimation;
 
 	Ui::Controls::SwipeBackResult _swipeBackData;
 	rpl::lifetime _swipeLifetime;

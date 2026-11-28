@@ -32,6 +32,8 @@
 #include "window/window_controller.h"
 #include "window/window_lock_widgets.h"
 #include "window/window_session_controller.h"
+#include "wallet/wallet_key_protection.h"
+#include "wallet/wallet_vault.h"
 #include "styles/style_boxes.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
@@ -304,24 +306,40 @@ void PasscodeKdfBox(
 		error->setText(tr::fresh_PasscodeKdfApplying(tr::now));
 		error->show();
 		const auto apply = [=] {
-			Core::App().domain().local().setPasscodeAsync(
+			Wallet::ChangeLocalPasscode(
+				box,
+				Wallet::SecureBytes(passcode),
 				passcode,
 				Storage::PasscodeKdfFor(level),
-				[=](bool ok) {
-					if (ok) {
-						Core::App().localPasscodeChanged();
-					}
+				[=](Wallet::LocalPasscodeChangeResult result) {
 					if (!weak) {
 						return;
-					} else if (!ok) {
+					}
+					switch (result) {
+					case Wallet::LocalPasscodeChangeResult::VaultFailed:
+						fail(tr::lng_wallet_protection_error(tr::now));
+						return;
+					case Wallet::LocalPasscodeChangeResult::Stale:
+						fail(tr::lng_passcode_wrong(tr::now));
+						return;
+					case Wallet::LocalPasscodeChangeResult::PasscodeFailed:
 						fail(tr::fresh_PasscodeKdfFailed(tr::now));
 						return;
+					case Wallet::LocalPasscodeChangeResult::CommitFailed:
+						box->showToast(
+							tr::lng_wallet_protection_passcode_changed_error(
+								tr::now));
+						[[fallthrough]];
+					case Wallet::LocalPasscodeChangeResult::Done:
+						FreshPasscodeGuard::RegisterSuccess();
+						box->showToast(
+							tr::fresh_PasscodeKdfChanged(tr::now));
+						if (changed) {
+							changed();
+						}
+						box->closeBox();
+						return;
 					}
-					box->showToast(tr::fresh_PasscodeKdfChanged(tr::now));
-					if (changed) {
-						changed();
-					}
-					box->closeBox();
 				});
 		};
 		CheckPasscodeAsync(passcode, crl::guard(box, [=](

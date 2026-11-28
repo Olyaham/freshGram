@@ -7,11 +7,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/details/storage_file_utilities.h"
 
-#include "core/version.h"
-#include "mtproto/mtproto_auth_key.h"
 #include "base/platform/base_platform_file_utilities.h"
 #include "base/openssl_help.h"
 #include "base/random.h"
+#include "core/version.h"
+#include "mtproto/mtproto_auth_key.h"
 
 #include <crl/crl_object_on_thread.h>
 #include <openssl/core_names.h>
@@ -292,6 +292,10 @@ bool WriteManager::writeHeader(const QString &basePath, QFileDevice &file) {
 		} else if (!file.open(QIODevice::WriteOnly)) {
 			return false;
 		}
+	}
+	if (!file.setPermissions(
+			QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+		return false;
 	}
 	file.write(TdfMagic, TdfMagicLen);
 	const auto version = qint32(AppVersion);

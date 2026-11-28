@@ -13,9 +13,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ayu/ui/status_marquee.h"
 #include "base/timer.h"
 #include "base/object_ptr.h"
+#include "base/timer.h"
 #include "base/weak_qptr.h"
 #include "data/data_report.h"
 #include "dialogs/dialogs_key.h"
+#include "ui/effects/animations.h"
+#include "ui/rp_widget.h"
+#include "ui/unread_badge.h"
 
 namespace style {
 struct UserpicButton;

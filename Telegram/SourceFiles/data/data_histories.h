@@ -227,6 +227,12 @@ private:
 		MsgId rootId) const;
 	void sendCreateTopicRequest(not_null<History*> history, MsgId rootId);
 	void cancelDelayedByTopicRequest(int id);
+	void cancelDelayedByReplyRequest(int id);
+	void discardDelayedMessage(uint64 randomId);
+	void failCreatingTopic(
+		FullMsgId rootId,
+		const MTP::Error &error,
+		const MTP::Response &response);
 
 	const not_null<Session*> _owner;
 	rpl::event_stream<ShownRead> _shownReads;
@@ -259,6 +265,7 @@ private:
 		FullMsgId,
 		std::vector<DelayedByTopicMessage>> _delayedByReplyTarget;
 	base::flat_set<mtpRequestId> _creatingTopicRequests;
+	base::flat_set<int> _delayedByReplyRequests;
 
 	base::flat_map<
 		not_null<PeerData*>,
