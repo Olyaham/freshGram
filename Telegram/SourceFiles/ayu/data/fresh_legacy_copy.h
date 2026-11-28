@@ -1,6 +1,8 @@
 // This is the source code of freshGram.
 #pragma once
 
+#include "ayu/data/fresh_migration_v4.h"
+
 #include <string>
 
 struct sqlite3;
@@ -16,8 +18,11 @@ struct Result {
 	std::string error;
 };
 
-// Copies the data of an attached old database into the tables of the main one.
-// The tables of the main schema must exist, the caller owns the transaction.
-[[nodiscard]] Result Run(sqlite3 *db, const char *schema);
+// Copies an attached old database into main. The caller owns the transaction;
+// FGV envelopes are authenticated before any table is copied.
+[[nodiscard]] Result Run(
+	sqlite3 *db,
+	const char *schema,
+	FreshMigrationV4::OpenEnvelope openEnvelope = nullptr);
 
 } // namespace FreshLegacyCopy

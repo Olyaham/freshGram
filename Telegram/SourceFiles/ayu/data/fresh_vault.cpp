@@ -1,10 +1,13 @@
 // This file is part of freshGram.
 #include "ayu/data/fresh_vault.h"
 
+#include "ayu/secret/secret_vault.h"
 #include "ayu/utils/file_perms.h"
+#include "logs.h"
 #include "mtproto/mtproto_auth_key.h"
 #include "storage/details/storage_file_utilities.h"
 
+#include <QtCore/QByteArray>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QSaveFile>
@@ -16,6 +19,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <string>
 
 namespace FreshVault {
 namespace {
@@ -211,6 +215,52 @@ void WriteNumber(QByteArray &to, quint64 value, int size) {
 		&& qint64(expected) == plain.size();
 }
 
+[[nodiscard]] bool HasFgvMagic(const QByteArray &bytes) {
+	return bytes.size() >= 4
+		&& (!memcmp(bytes.constData(), "FGV1", 4)
+			|| !memcmp(bytes.constData(), "FGV2", 4));
+}
+
+[[nodiscard]] std::string LegacyMediaContext(const QString &path) {
+	auto normalized = path;
+	normalized.replace('\\', '/');
+	const auto marker = QStringLiteral("tdata/fresh_media/");
+	const auto legacyMarker = QStringLiteral("tdata/ayu_media/");
+	auto position = normalized.lastIndexOf(marker);
+	auto length = marker.size();
+	if (position < 0) {
+		position = normalized.lastIndexOf(legacyMarker);
+		length = legacyMarker.size();
+	}
+	if (position < 0) {
+		return {};
+	}
+	const auto relative = normalized.mid(position + length);
+	return "ayu-media-v1:./tdata/ayu_media/" + relative.toStdString();
+}
+
+[[nodiscard]] bool OpenLegacyMedia(
+		const QString &path,
+		const QByteArray &sealed,
+		QByteArray &plain) {
+	const auto context = LegacyMediaContext(path);
+	if (context.empty()) {
+		return false;
+	}
+	const auto bytes = FreshSecret::Bytes(sealed.begin(), sealed.end());
+	if (!FreshSecret::Vault::IsSealed(bytes)) {
+		return false;
+	}
+	auto opened = FreshSecret::Bytes();
+	if (!FreshSecret::Vault::Open(bytes, opened, context)) {
+		return false;
+	}
+	plain = QByteArray(
+		reinterpret_cast<const char*>(opened.data()),
+		qsizetype(opened.size()));
+	return true;
+}
+
 } // namespace
 
 bool WriteCompressedFile(const QString &path, const unsigned char *data, qint64 size) {
@@ -253,8 +303,20 @@ std::optional<QByteArray> ReadFile(const QString &path, bool requireSealed) {
 		return std::nullopt;
 	}
 	const auto bytes = file.readAll();
+	file.close();
 	auto plain = QByteArray();
-	if (IsCompressed(bytes)) {
+	if (HasFgvMagic(bytes)) {
+		if (!OpenLegacyMedia(path, bytes, plain)) {
+			return std::nullopt;
+		}
+		// Rewrite only after authentication. A failed atomic write leaves the
+		// original FGV file intact, while this read can still use plaintext.
+		if (!WriteFile(path, plain)) {
+			LOG(("freshGram: authenticated legacy FGV media could not be "
+				"rewritten; the original file was retained."));
+		}
+		return plain;
+	} else if (IsCompressed(bytes)) {
 		if (!HasKey() || !ReadCompressed(bytes, plain)) {
 			return std::nullopt;
 		}
@@ -279,6 +341,13 @@ void SealFilesIn(const QString &directory) {
 				continue;
 			}
 			head = file.read(kMagicSize + 1);
+		}
+		if (HasFgvMagic(head)) {
+			if (!ReadFile(info.absoluteFilePath())) {
+				LOG(("freshGram: legacy FGV media could not be authenticated; "
+					"the file was left unchanged."));
+			}
+			continue;
 		}
 		if (IsSealed(head)) {
 			continue;

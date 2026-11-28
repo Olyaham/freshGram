@@ -24,6 +24,14 @@ void Require(bool condition, const char *message) {
 	}
 }
 
+bool RejectEnvelope(
+		const unsigned char*,
+		std::size_t,
+		const std::string &,
+		std::vector<unsigned char> &) {
+	return false;
+}
+
 void Exec(sqlite3 *db, const char *sql) {
 	char *error = nullptr;
 	if (sqlite3_exec(db, sql, nullptr, nullptr, &error) != SQLITE_OK) {
@@ -82,13 +90,16 @@ void RunCase(
 		Exec(db, create.c_str());
 		Insert(db, table, column, value, size, isBlob);
 
-		const auto result = FreshMigrationV4::Run(db);
+		const auto result = FreshMigrationV4::Run(
+			db,
+			"main",
+			RejectEnvelope);
 		if (expectRejected) {
 			Require(!result.ok, "legacy FGV envelope unexpectedly passed migration");
 			Require(
-				result.error.find("Unsupported legacy FGV row envelope")
+				result.error.find("Cannot authenticate legacy FGV envelope")
 					!= std::string::npos,
-				"migration did not explain why the legacy data was rejected");
+				"migration did not explain the FGV authentication failure");
 		} else {
 			Require(
 				result.ok,
@@ -153,11 +164,14 @@ int main(int argc, char **argv) {
 				sqlite3_open_v2(argv[1], &db, SQLITE_OPEN_READONLY, nullptr)
 					== SQLITE_OK,
 				"could not open the supplied synthetic profile");
-			const auto result = FreshMigrationV4::Run(db);
+			const auto result = FreshMigrationV4::Run(
+				db,
+				"main",
+				RejectEnvelope);
 			sqlite3_close(db);
 			Require(!result.ok, "the synthetic legacy profile was not rejected");
 			Require(
-				result.error.find("Unsupported legacy FGV row envelope")
+				result.error.find("Cannot authenticate legacy FGV envelope")
 					!= std::string::npos,
 				"the synthetic profile failed for an unexpected reason");
 			std::cout << "PASS MIG-04 reject synthetic profile before copying\n";
@@ -168,11 +182,11 @@ int main(int argc, char **argv) {
 
 		auto fgv = QByteArray(32, '\0');
 		std::memcpy(fgv.data(), "FGV2", 4);
-		const auto fgvText = std::string("ayu2:")
+		const auto fgvText = std::string("ayu1:")
 			+ fgv.toBase64().toStdString();
 		RunCase(
-			"MIG-01 reject FGV text in a known encrypted field",
-			"RegexFilter",
+			"MIG-01 reject FGV text in a historically sealed field",
+			"DeletedMessage",
 			"text",
 			fgvText.data(),
 			int(fgvText.size()),
@@ -187,7 +201,7 @@ int main(int argc, char **argv) {
 			true,
 			true);
 		RunCase(
-			"MIG-03 preserve literal FGV-like user text",
+			"MIG-03 do not inspect unrelated regex filter text",
 			"RegexFilter",
 			"text",
 			"ayu1:RkdWMQ",
@@ -212,7 +226,7 @@ int main(int argc, char **argv) {
 			true,
 			false);
 		RunCase(
-			"MIG-04 preserve plaintext in known encrypted fields",
+			"MIG-04 preserve ordinary plaintext without a database migration",
 			"RegexFilter",
 			"text",
 			"legacy plaintext",

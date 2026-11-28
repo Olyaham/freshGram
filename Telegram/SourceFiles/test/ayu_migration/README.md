@@ -9,11 +9,12 @@ cmake --build /tmp/fg-ayu-tests -j2
 ctest --test-dir /tmp/fg-ayu-tests --output-on-failure
 ```
 
-- `legacy_envelope_test.cpp` covers MIG-01..05: known encrypted columns,
-  ordinary prefix-like text, unrelated columns, source-row preservation, and
-  FGV-shaped migration failures.
+- `legacy_envelope_test.cpp` covers fail-closed detection of FGV-shaped
+  values in historically sealed columns, unrelated/plaintext preservation,
+  and source-row preservation.
 - `state_contract_test.cpp` covers CFG-01/02 staged account loading with
   injected parse failure; HIST-01/02 restore-content and block-index
   invariants; and MIG-05 fail-closed/schema-ready gates.
-- The migration executable also accepts one generated synthetic SQLite profile
-  path to verify rejection before copying. Do not point it at a real profile.
+- `crypto_migrations` adds end-to-end in-memory FGV1/FGV2 migration fixtures
+  using the production vault, including wrong-key/context and secret-chat
+  import checks. Never point either executable at a real profile.

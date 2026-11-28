@@ -20,6 +20,7 @@
 #include "ayu/data/message_rows.h"
 #include "ayu/data/message_schema.h"
 #include "ayu/data/messages_storage.h"
+#include "ayu/secret/secret_vault.h"
 #include "ayu/libs/sqlite/sqlite3.h"
 #include "ayu/libs/sqlite/sqlite_orm.h"
 #include "ayu/utils/id_search.h"
@@ -44,6 +45,23 @@
 namespace {
 
 sqlite3 *MemoryHandle = nullptr;
+
+[[nodiscard]] bool OpenLegacyEnvelope(
+		const unsigned char *sealed,
+		std::size_t size,
+		const std::string &context,
+		std::vector<unsigned char> &plain) {
+	if (!sealed || !size) {
+		return false;
+	}
+	const auto stored = FreshSecret::Bytes(sealed, sealed + size);
+	auto opened = FreshSecret::Bytes();
+	if (!FreshSecret::Vault::Open(stored, opened, context)) {
+		return false;
+	}
+	plain.assign(opened.begin(), opened.end());
+	return true;
+}
 
 } // namespace
 
@@ -739,7 +757,10 @@ void migrateToV3(decltype(storage) &storage) {
 
 void migrateToV4(decltype(storage) &) {
 	// The compact tables are created and filled when the database file is made.
-	const auto result = FreshMigrationV4::Run(MemoryHandle);
+	const auto result = FreshMigrationV4::Run(
+		MemoryHandle,
+		"main",
+		OpenLegacyEnvelope);
 	if (!result.ok) {
 		LOG(("Migration to V4 failed: %1").arg(QString::fromStdString(result.error)));
 		throw std::runtime_error(result.error);
@@ -906,7 +927,10 @@ void execOrThrow(sqlite3 *db, const char *sql) {
 // for writing, and the read-only old snapshot refuses that.
 void copyAttached(sqlite3 *db) {
 	execOrThrow(db, "BEGIN");
-	const auto result = FreshLegacyCopy::Run(db, "legacy");
+	const auto result = FreshLegacyCopy::Run(
+		db,
+		"legacy",
+		OpenLegacyEnvelope);
 	if (!result.ok) {
 		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
 		throw std::runtime_error(result.error);

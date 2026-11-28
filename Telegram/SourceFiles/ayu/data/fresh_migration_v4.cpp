@@ -4,6 +4,7 @@
 #include "ayu/data/message_rows.h"
 #include "ayu/libs/sqlite/sqlite3.h"
 
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <cstdint>
@@ -87,150 +88,203 @@ private:
 		error) == 1;
 }
 
-[[nodiscard]] bool IsLegacyEnvelope(
+struct Envelope {
+	std::vector<unsigned char> bytes;
+	bool present = false;
+	bool supported = true;
+};
+
+constexpr auto kFgvHeaderSize = size_t(4 + 12 + 16);
+
+[[nodiscard]] bool HasFgvMagic(
 		const unsigned char *data,
-		int size,
-		int type) {
-	constexpr auto kFgvHeaderSize = 4 + 12 + 16;
-	if (!data || size < 4) {
-		return false;
-	}
-	if (type == SQLITE_BLOB) {
-		return !std::memcmp(data, "FGV1", 4)
-			|| !std::memcmp(data, "FGV2", 4);
-	} else if (type != SQLITE_TEXT) {
-		return false;
-	}
-	const auto hasPrefix = (size >= 5)
-		&& (!std::memcmp(data, "ayu1:", 5)
-			|| !std::memcmp(data, "ayu2:", 5));
-	if (!hasPrefix || size < 11) {
-		return false;
-	}
-	// The legacy TEXT wrapper is "ayu[12]:" plus a base64-encoded FGV
-	// envelope. Require a complete, canonical base64 payload and the full
-	// FGV header. A user message that is literally "ayu1:RkdWMQ" is text,
-	// not evidence of an encrypted row.
-	const auto base64Value = [](unsigned char ch) {
-		if (ch >= 'A' && ch <= 'Z') {
-			return int(ch - 'A');
-		} else if (ch >= 'a' && ch <= 'z') {
-			return int(ch - 'a') + 26;
-		} else if (ch >= '0' && ch <= '9') {
-			return int(ch - '0') + 52;
-		} else if (ch == '+') {
-			return 62;
-		} else if (ch == '/') {
-			return 63;
-		}
-		return -1;
-	};
-	const auto encodedSize = size - 5;
-	if (encodedSize % 4 != 0) {
-		return false;
-	}
-	auto padding = 0;
-	if (encodedSize && data[size - 1] == '=') {
-		++padding;
-	}
-	if (encodedSize > 1 && data[size - 2] == '=') {
-		++padding;
-	}
-	for (auto i = 0; i != encodedSize; ++i) {
-		const auto ch = data[5 + i];
-		if (ch == '=') {
-			if (i < encodedSize - padding) {
-				return false;
-			}
-		} else if (base64Value(ch) < 0) {
-			return false;
-		}
-	}
-	const auto decodedSize = (encodedSize / 4) * 3 - padding;
-	if (decodedSize < kFgvHeaderSize) {
-		return false;
-	}
-	auto decoded = std::uint64_t(0);
-	for (auto i = 5; i != 11; ++i) {
-		const auto value = base64Value(data[i]);
-		if (value < 0) {
-			return false;
-		}
-		decoded = (decoded << 6) | std::uint64_t(value);
-	}
-	const auto magic = std::uint32_t(decoded >> 4);
-	return magic == 0x46475631U || magic == 0x46475632U;
+		std::size_t size) {
+	return data
+		&& size >= 4
+		&& (!std::memcmp(data, "FGV1", 4)
+			|| !std::memcmp(data, "FGV2", 4));
 }
 
-[[nodiscard]] bool CheckNoLegacyEnvelopes(
-		sqlite3 *db,
-		const std::string &schema,
-		std::string &error) {
-	// Only these columns have documented FGV wrappers in the legacy schema.
-	// Scanning arbitrary user text, serialized metadata, or application-added
-	// columns makes ordinary values look like unsupported encrypted rows.
-	static const auto encryptedColumns =
-		std::vector<std::pair<std::string, std::vector<std::string>>>{
-			{ "DeletedMessage", {
-				"text", "textEntities", "mediaPath", "documentSerialized",
-				"postAuthor", "fwdName", "fwdPostAuthor", "hqThumbPath",
-				"mimeType", "replySerialized", "replyMarkupSerialized",
-				"thumbsSerialized", "documentAttributesSerialized" } },
-			{ "EditedMessage", {
-				"text", "textEntities", "mediaPath", "documentSerialized",
-				"postAuthor", "fwdName", "fwdPostAuthor", "hqThumbPath",
-				"mimeType", "replySerialized", "replyMarkupSerialized",
-				"thumbsSerialized", "documentAttributesSerialized" } },
-			{ "DeletedExtra", { "reactions", "repliers" } },
-			{ "DeletedMarkup", { "markup" } },
-			{ "KeptDialog", { "title", "username" } },
-			{ "KeptTopic", { "title" } },
-			{ "KnownUser", { "firstName", "lastName", "username" } },
-			{ "RegexFilter", { "text" } },
-			{ "SecretChat", { "keyData" } },
-			{ "SecretMessage", { "payload" } },
-		};
-	for (const auto &[table, columns] : encryptedColumns) {
-		if (!TableExists(db, schema, table)) {
-			continue;
+[[nodiscard]] int Base64Value(unsigned char ch) {
+	if (ch >= 'A' && ch <= 'Z') {
+		return int(ch - 'A');
+	} else if (ch >= 'a' && ch <= 'z') {
+		return int(ch - 'a') + 26;
+	} else if (ch >= '0' && ch <= '9') {
+		return int(ch - '0') + 52;
+	} else if (ch == '+') {
+		return 62;
+	} else if (ch == '/') {
+		return 63;
+	}
+	return -1;
+}
+
+[[nodiscard]] bool HasBase64FgvMagic(
+		const unsigned char *data,
+		std::size_t size) {
+	if (!data || size < 6) {
+		return false;
+	}
+	auto decoded = std::array<unsigned char, 4>();
+	auto values = std::array<int, 6>();
+	for (auto i = size_t(); i != values.size(); ++i) {
+		values[i] = Base64Value(data[i]);
+		if (values[i] < 0) {
+			return false;
 		}
-		for (const auto &column : columns) {
-			const auto rows = Statement(db,
-				"SELECT " + Quote(column) + " FROM " + Quote(schema)
-				+ "." + Quote(table));
-			if (!rows.ok()) {
-				// Old versions may not have every optional encrypted column.
-				if (std::string(rows.error()).find("no such column") != std::string::npos) {
-					continue;
-				}
-				error = rows.error();
+	}
+	decoded[0] = static_cast<unsigned char>(
+		(values[0] << 2) | (values[1] >> 4));
+	decoded[1] = static_cast<unsigned char>(
+		(values[1] << 4) | (values[2] >> 2));
+	decoded[2] = static_cast<unsigned char>(
+		(values[2] << 6) | values[3]);
+	decoded[3] = static_cast<unsigned char>(
+		(values[4] << 2) | (values[5] >> 4));
+	return HasFgvMagic(decoded.data(), decoded.size());
+}
+
+[[nodiscard]] bool DecodeBase64(
+		const unsigned char *data,
+		std::size_t size,
+		std::vector<unsigned char> &decoded) {
+	if (!data || size % 4) {
+		return false;
+	}
+	decoded.clear();
+	decoded.reserve((size / 4) * 3);
+	for (auto offset = size_t(); offset < size; offset += 4) {
+		const auto last = (offset + 4 == size);
+		const auto first = Base64Value(data[offset]);
+		const auto second = Base64Value(data[offset + 1]);
+		const auto third = (data[offset + 2] == '=')
+			? -1
+			: Base64Value(data[offset + 2]);
+		const auto fourth = (data[offset + 3] == '=')
+			? -1
+			: Base64Value(data[offset + 3]);
+		if (first < 0 || second < 0) {
+			return false;
+		} else if (third < 0) {
+			if (!last
+				|| data[offset + 2] != '='
+				|| data[offset + 3] != '='
+				|| (second & 15)) {
 				return false;
 			}
-			auto code = SQLITE_OK;
-			while ((code = sqlite3_step(rows.get())) == SQLITE_ROW) {
-				const auto type = sqlite3_column_type(rows.get(), 0);
-				if (type != SQLITE_BLOB && type != SQLITE_TEXT) {
-					continue;
-				}
-				const auto size = sqlite3_column_bytes(rows.get(), 0);
-				const auto data = (type == SQLITE_BLOB)
-					? static_cast<const unsigned char*>(
-						sqlite3_column_blob(rows.get(), 0))
-					: sqlite3_column_text(rows.get(), 0);
-				if (IsLegacyEnvelope(data, size, type)) {
-					error = "Unsupported legacy FGV row envelope in "
-						+ schema + "." + table + "." + column
-						+ "; refusing migration before copying data";
-					return false;
-				}
-			}
-			if (code != SQLITE_DONE) {
-				error = sqlite3_errmsg(db);
+			decoded.push_back(static_cast<unsigned char>(
+				(first << 2) | (second >> 4)));
+		} else if (fourth < 0) {
+			if (!last
+				|| data[offset + 3] != '='
+				|| (third & 3)) {
 				return false;
 			}
+			decoded.push_back(static_cast<unsigned char>(
+				(first << 2) | (second >> 4)));
+			decoded.push_back(static_cast<unsigned char>(
+				(second << 4) | (third >> 2)));
+		} else {
+			decoded.push_back(static_cast<unsigned char>(
+				(first << 2) | (second >> 4)));
+			decoded.push_back(static_cast<unsigned char>(
+				(second << 4) | (third >> 2)));
+			decoded.push_back(static_cast<unsigned char>(
+				(third << 6) | fourth));
 		}
 	}
 	return true;
+}
+
+[[nodiscard]] Envelope ReadEnvelope(
+		const unsigned char *data,
+		std::size_t size,
+		bool text) {
+	auto result = Envelope();
+	if (!data) {
+		return result;
+	}
+	if (!text) {
+		if (HasFgvMagic(data, size)) {
+			result.bytes.assign(data, data + size);
+			result.present = true;
+		}
+		return result;
+	}
+	// The historical TEXT writer used ayu1: around Base64(FGV), including
+	// for FGV2. ayu2: has no confirmed writer/context and must fail closed.
+	const auto hasFgv1Prefix = (size >= 5)
+		&& !std::memcmp(data, "ayu1:", 5);
+	const auto hasUnknownPrefix = (size >= 5)
+		&& !std::memcmp(data, "ayu2:", 5);
+	if ((!hasFgv1Prefix && !hasUnknownPrefix)
+		|| size < 11
+		|| !HasBase64FgvMagic(data + 5, size - 5)) {
+		return result;
+	}
+	// Short prefix-like strings are ambiguous user text. A historical FGV
+	// envelope is at least 32 bytes, so a full-size FGV marker that fails
+	// strict decoding is corruption, not plaintext to copy.
+	const auto fullEnvelopeSize = size >= 5 + 44;
+	if (fullEnvelopeSize) {
+		result.present = true;
+		result.supported = hasFgv1Prefix;
+	}
+	auto decoded = std::vector<unsigned char>();
+	if (!DecodeBase64(data + 5, size - 5, decoded)
+		|| decoded.size() < kFgvHeaderSize
+		|| !HasFgvMagic(decoded.data(), decoded.size())) {
+		return result;
+	}
+	result.bytes = std::move(decoded);
+	result.present = true;
+	result.supported = hasFgv1Prefix;
+	return result;
+}
+
+[[nodiscard]] bool TryOpenEnvelope(
+		const Envelope &envelope,
+		const std::string &context,
+		FreshMigrationV4::OpenEnvelope openEnvelope,
+		std::vector<unsigned char> &plain) {
+	return envelope.present
+		&& envelope.supported
+		&& openEnvelope
+		&& openEnvelope(
+			envelope.bytes.data(),
+			envelope.bytes.size(),
+			context,
+			plain);
+}
+
+[[nodiscard]] std::string MessageContext(
+		const std::string &table,
+		sqlite3_int64 userId,
+		sqlite3_int64 dialogId,
+		sqlite3_int64 messageId,
+		const std::string &field) {
+	return "ayu-row-v1:" + table
+		+ ":" + std::to_string(userId)
+		+ ":" + std::to_string(dialogId)
+		+ ":" + std::to_string(messageId)
+		+ ":" + field;
+}
+
+[[nodiscard]] std::string SecretChatContext(
+		sqlite3_int64 userId,
+		sqlite3_int64 chatId) {
+	return "chat:" + std::to_string(userId)
+		+ ":" + std::to_string(chatId);
+}
+
+[[nodiscard]] std::string SecretMessageContext(
+		sqlite3_int64 userId,
+		sqlite3_int64 chatId,
+		sqlite3_int64 randomId) {
+	return "msg:" + std::to_string(userId)
+		+ ":" + std::to_string(chatId)
+		+ ":" + std::to_string(randomId);
 }
 
 class Columns
@@ -261,14 +315,398 @@ public:
 	[[nodiscard]] std::string blob(const std::string &name) const {
 		return has(name) ? "COALESCE(" + _prefix + Quote(name) + ", X'')" : "X''";
 	}
+	[[nodiscard]] std::string openText(
+			const std::string &table,
+			const std::string &field) const {
+		return has(field)
+			? "fresh_open_text('" + table + "', "
+				+ number("userId") + ", "
+				+ number("dialogId") + ", "
+				+ number("messageId") + ", '"
+				+ field + "', " + text(field) + ")"
+			: "''";
+	}
+	[[nodiscard]] std::string openBlob(
+			const std::string &table,
+			const std::string &field) const {
+		return has(field)
+			? "fresh_open_blob('" + table + "', "
+				+ number("userId") + ", "
+				+ number("dialogId") + ", "
+				+ number("messageId") + ", '"
+				+ field + "', " + blob(field) + ")"
+			: "X''";
+	}
 
 private:
 	std::string _prefix;
 	std::set<std::string> _names;
 };
 
+[[nodiscard]] bool CheckMessageEnvelopes(
+		sqlite3 *db,
+	const std::string &schema,
+		const std::string &table,
+		FreshMigrationV4::OpenEnvelope openEnvelope,
+		std::string &error) {
+	const auto c = Columns(db, schema, table, "r.");
+	auto fields = std::vector<std::pair<std::string, bool>>();
+	// This is the exact field set from the historical message SealRow writer.
+	for (const auto &field : {
+			std::pair("text", true),
+			std::pair("mediaPath", true),
+			std::pair("postAuthor", true),
+			std::pair("fwdName", true),
+			std::pair("fwdPostAuthor", true),
+			std::pair("mimeType", true),
+			std::pair("textEntities", false),
+			std::pair("documentSerialized", false),
+			std::pair("replySerialized", false),
+			std::pair("replyMarkupSerialized", false),
+			std::pair("thumbsSerialized", false),
+			std::pair("documentAttributesSerialized", false),
+		}) {
+		if (c.has(field.first)) {
+			fields.emplace_back(field.first, field.second);
+		}
+	}
+	if (fields.empty()) {
+		return true;
+	}
+	auto select = "SELECT " + c.number("userId")
+		+ ", " + c.number("dialogId")
+		+ ", " + c.number("messageId");
+	for (const auto &[column, text] : fields) {
+		select += ", r." + Quote(column);
+	}
+	select += " FROM " + schema + "." + Quote(table) + " r";
+	const auto query = Statement(db, select);
+	if (!query.ok()) {
+		error = query.error();
+		return false;
+	}
+	auto code = SQLITE_OK;
+	while ((code = sqlite3_step(query.get())) == SQLITE_ROW) {
+		for (auto i = size_t(); i != fields.size(); ++i) {
+			const auto &[column, text] = fields[i];
+			const auto index = int(i) + 3;
+			const auto type = sqlite3_column_type(query.get(), index);
+			if (type != (text ? SQLITE_TEXT : SQLITE_BLOB)) {
+				if (type == SQLITE_TEXT || type == SQLITE_BLOB) {
+					const auto size = sqlite3_column_bytes(query.get(), index);
+					const auto data = (type == SQLITE_TEXT)
+						? sqlite3_column_text(query.get(), index)
+						: static_cast<const unsigned char*>(
+							sqlite3_column_blob(query.get(), index));
+					auto envelope = ReadEnvelope(
+						data,
+						size_t(size),
+						type == SQLITE_TEXT);
+					if (!envelope.present) {
+						envelope = ReadEnvelope(
+							data,
+							size_t(size),
+							type != SQLITE_TEXT);
+					}
+					if (envelope.present) {
+						error = "Legacy FGV envelope has an unexpected storage type in "
+							+ schema + "." + table + "." + column
+							+ "; refusing migration before copying data";
+						return false;
+					}
+				}
+				continue;
+			}
+			const auto size = sqlite3_column_bytes(query.get(), index);
+			const auto data = text
+				? sqlite3_column_text(query.get(), index)
+				: static_cast<const unsigned char*>(
+					sqlite3_column_blob(query.get(), index));
+			const auto envelope = ReadEnvelope(data, size_t(size), text);
+			if (!envelope.present) {
+				continue;
+			}
+			const auto context = MessageContext(
+				table,
+				sqlite3_column_int64(query.get(), 0),
+				sqlite3_column_int64(query.get(), 1),
+				sqlite3_column_int64(query.get(), 2),
+				column);
+			auto plain = std::vector<unsigned char>();
+			if (!TryOpenEnvelope(envelope, context, openEnvelope, plain)) {
+				error = "Cannot authenticate legacy FGV envelope in "
+					+ schema + "." + table + "." + column
+					+ "; refusing migration before copying data";
+				return false;
+			}
+		}
+	}
+	if (code != SQLITE_DONE) {
+		error = sqlite3_errmsg(db);
+		return false;
+	}
+	return true;
+}
+
+struct EnvelopeFunctions {
+	FreshMigrationV4::OpenEnvelope open = nullptr;
+};
+
+void OpenSqliteValue(
+		sqlite3_context *context,
+		int count,
+		sqlite3_value **values,
+		bool text) {
+	if (count != 6) {
+		sqlite3_result_error(context, "invalid FGV migration function call", -1);
+		return;
+	}
+	const auto type = sqlite3_value_type(values[5]);
+	if (type != (text ? SQLITE_TEXT : SQLITE_BLOB)) {
+		sqlite3_result_value(context, values[5]);
+		return;
+	}
+	const auto size = sqlite3_value_bytes(values[5]);
+	const auto data = text
+		? sqlite3_value_text(values[5])
+		: static_cast<const unsigned char*>(
+			sqlite3_value_blob(values[5]));
+	const auto envelope = ReadEnvelope(data, size_t(size), text);
+	if (!envelope.present) {
+		sqlite3_result_value(context, values[5]);
+		return;
+	}
+	const auto table = reinterpret_cast<const char*>(
+		sqlite3_value_text(values[0]));
+	const auto field = reinterpret_cast<const char*>(
+		sqlite3_value_text(values[4]));
+	const auto rowContext = MessageContext(
+		table ? table : "",
+		sqlite3_value_int64(values[1]),
+		sqlite3_value_int64(values[2]),
+		sqlite3_value_int64(values[3]),
+		field ? field : "");
+	const auto state = static_cast<EnvelopeFunctions*>(
+		sqlite3_user_data(context));
+	auto plain = std::vector<unsigned char>();
+	if (!state || !TryOpenEnvelope(envelope, rowContext, state->open, plain)) {
+		sqlite3_result_error(
+			context,
+			"cannot authenticate legacy FGV message envelope",
+			-1);
+		return;
+	}
+	if (text) {
+		const auto bytes = plain.empty()
+			? ""
+			: reinterpret_cast<const char*>(plain.data());
+		sqlite3_result_text(context, bytes, int(plain.size()), SQLITE_TRANSIENT);
+	} else if (plain.empty()) {
+		sqlite3_result_zeroblob(context, 0);
+	} else {
+		sqlite3_result_blob(
+			context,
+			plain.data(),
+			int(plain.size()),
+			SQLITE_TRANSIENT);
+	}
+}
+
+void OpenSqliteText(
+		sqlite3_context *context,
+		int count,
+		sqlite3_value **values) {
+	OpenSqliteValue(context, count, values, true);
+}
+
+void OpenSqliteBlob(
+		sqlite3_context *context,
+		int count,
+		sqlite3_value **values) {
+	OpenSqliteValue(context, count, values, false);
+}
+
+class EnvelopeFunctionsRegistration
+{
+public:
+	EnvelopeFunctionsRegistration(
+			sqlite3 *db,
+			EnvelopeFunctions &functions)
+	: _db(db) {
+		_code = sqlite3_create_function_v2(
+			_db,
+			"fresh_open_text",
+			6,
+			SQLITE_UTF8,
+			&functions,
+			OpenSqliteText,
+			nullptr,
+			nullptr,
+			nullptr);
+		if (_code == SQLITE_OK) {
+			_code = sqlite3_create_function_v2(
+				_db,
+				"fresh_open_blob",
+				6,
+				SQLITE_UTF8,
+				&functions,
+				OpenSqliteBlob,
+				nullptr,
+				nullptr,
+				nullptr);
+			_textRegistered = true;
+		}
+	}
+	~EnvelopeFunctionsRegistration() {
+		if (_code == SQLITE_OK) {
+			sqlite3_create_function_v2(
+				_db,
+				"fresh_open_blob",
+				6,
+				SQLITE_UTF8,
+				nullptr,
+				nullptr,
+				nullptr,
+				nullptr,
+				nullptr);
+		}
+		if (_textRegistered) {
+			sqlite3_create_function_v2(
+				_db,
+				"fresh_open_text",
+				6,
+				SQLITE_UTF8,
+				nullptr,
+				nullptr,
+				nullptr,
+				nullptr,
+				nullptr);
+		}
+	}
+	[[nodiscard]] bool ok() const {
+		return _code == SQLITE_OK;
+	}
+
+private:
+	sqlite3 *_db = nullptr;
+	int _code = SQLITE_OK;
+	bool _textRegistered = false;
+};
+
+[[nodiscard]] bool CheckSecretEnvelopeColumn(
+		sqlite3 *db,
+		const std::string &schema,
+		const std::string &table,
+		const std::string &column,
+		FreshMigrationV4::OpenEnvelope openEnvelope,
+		std::string &error) {
+	const auto c = Columns(db, schema, table, "r.");
+	if (!c.has(column)) {
+		return true;
+	}
+	const auto isChat = (table == "SecretChat");
+	const auto query = Statement(
+		db,
+		"SELECT " + c.number("userId")
+			+ ", " + c.number("chatId")
+			+ (isChat ? "" : ", " + c.number("randomId"))
+			+ ", r." + Quote(column)
+			+ " FROM " + schema + "." + Quote(table) + " r");
+	if (!query.ok()) {
+		error = query.error();
+		return false;
+	}
+	auto code = SQLITE_OK;
+	while ((code = sqlite3_step(query.get())) == SQLITE_ROW) {
+		const auto index = isChat ? 2 : 3;
+		const auto type = sqlite3_column_type(query.get(), index);
+		if (type != SQLITE_BLOB) {
+			if (type == SQLITE_TEXT) {
+				const auto size = sqlite3_column_bytes(query.get(), index);
+				const auto data = sqlite3_column_text(query.get(), index);
+				auto envelope = ReadEnvelope(data, size_t(size), true);
+				if (!envelope.present) {
+					envelope = ReadEnvelope(data, size_t(size), false);
+				}
+				if (envelope.present) {
+					error = "Legacy FGV envelope has an unexpected storage type in "
+						+ schema + "." + table + "." + column
+						+ "; refusing migration before copying data";
+					return false;
+				}
+			}
+			continue;
+		}
+		const auto size = sqlite3_column_bytes(query.get(), index);
+		const auto data = static_cast<const unsigned char*>(
+			sqlite3_column_blob(query.get(), index));
+		const auto envelope = ReadEnvelope(data, size_t(size), false);
+		if (!envelope.present) {
+			continue;
+		}
+		const auto userId = sqlite3_column_int64(query.get(), 0);
+		const auto chatId = sqlite3_column_int64(query.get(), 1);
+		const auto context = isChat
+			? SecretChatContext(userId, chatId)
+			: SecretMessageContext(
+				userId,
+				chatId,
+				sqlite3_column_int64(query.get(), 2));
+		auto plain = std::vector<unsigned char>();
+		if (!TryOpenEnvelope(envelope, context, openEnvelope, plain)) {
+			error = "Cannot authenticate legacy FGV envelope in "
+				+ schema + "." + table + "." + column
+				+ "; refusing migration before copying data";
+			return false;
+		}
+	}
+	if (code != SQLITE_DONE) {
+		error = sqlite3_errmsg(db);
+		return false;
+	}
+	return true;
+}
+
+[[nodiscard]] bool ValidateLegacyEnvelopes(
+		sqlite3 *db,
+		const std::string &schema,
+		FreshMigrationV4::OpenEnvelope openEnvelope,
+		std::string &error) {
+	for (const auto &table : { std::string("DeletedMessage"), std::string("EditedMessage") }) {
+		if (!TableExists(db, schema, table)) {
+			continue;
+		}
+		if (!CheckMessageEnvelopes(db, schema, table, openEnvelope, error)) {
+			return false;
+		}
+	}
+	if (TableExists(db, schema, "SecretChat")
+		&& !CheckSecretEnvelopeColumn(
+			db,
+			schema,
+			"SecretChat",
+			"keyData",
+			openEnvelope,
+			error)) {
+		return false;
+	}
+	if (TableExists(db, schema, "SecretMessage")
+		&& !CheckSecretEnvelopeColumn(
+			db,
+			schema,
+			"SecretMessage",
+			"payload",
+			openEnvelope,
+			error)) {
+		return false;
+	}
+	return true;
+}
+
 // The columns that stay in the compact row, in the order of the target.
-[[nodiscard]] std::string CommonSelect(const Columns &c) {
+[[nodiscard]] std::string CommonSelect(
+		const Columns &c,
+		const std::string &table) {
 	return c.number("topicId")
 		+ ", " + c.number("fromId")
 		+ ", " + c.number("groupedId")
@@ -281,12 +719,12 @@ private:
 		+ ", " + c.number("replyTopId")
 		+ ", " + c.number("replyForumTopic")
 		+ ", " + c.number("entityCreateDate")
-		+ ", " + c.text("text")
-		+ ", " + c.blob("textEntities")
-		+ ", " + c.text("mediaPath")
+		+ ", " + c.openText(table, "text")
+		+ ", " + c.openBlob(table, "textEntities")
+		+ ", " + c.openText(table, "mediaPath")
 		+ ", " + c.number("documentType")
-		+ ", " + c.blob("documentSerialized")
-		+ ", " + c.text("postAuthor")
+		+ ", " + c.openBlob(table, "documentSerialized")
+		+ ", " + c.openText(table, "postAuthor")
 		+ ", X''";
 }
 
@@ -297,21 +735,23 @@ constexpr auto kCommonTarget =
 	"postAuthor, extra";
 
 // The columns that the application leaves empty, the row needs extra if any is set.
-[[nodiscard]] std::string RareSelect(const Columns &c) {
+[[nodiscard]] std::string RareSelect(
+		const Columns &c,
+		const std::string &table) {
 	return (c.has("peerId") ? c.number("peerId") : "abs(" + c.number("dialogId") + ")")
 		+ ", " + c.number("fwdFlags")
 		+ ", " + c.number("fwdFromId")
-		+ ", " + c.text("fwdName")
+		+ ", " + c.openText(table, "fwdName")
 		+ ", " + c.number("fwdDate")
-		+ ", " + c.text("fwdPostAuthor")
+		+ ", " + c.openText(table, "fwdPostAuthor")
 		+ ", " + c.number("replyFlags")
 		+ ", " + c.number("replyPeerId")
-		+ ", " + c.blob("replySerialized")
-		+ ", " + c.blob("replyMarkupSerialized")
+		+ ", " + c.openBlob(table, "replySerialized")
+		+ ", " + c.openBlob(table, "replyMarkupSerialized")
 		+ ", " + c.text("hqThumbPath")
-		+ ", " + c.blob("thumbsSerialized")
-		+ ", " + c.blob("documentAttributesSerialized")
-		+ ", " + c.text("mimeType");
+		+ ", " + c.openBlob(table, "thumbsSerialized")
+		+ ", " + c.openBlob(table, "documentAttributesSerialized")
+		+ ", " + c.openText(table, "mimeType");
 }
 
 [[nodiscard]] std::string RareCondition(const Columns &c) {
@@ -400,7 +840,8 @@ constexpr auto kCommonTarget =
 		error = write.error();
 		return false;
 	}
-	while (sqlite3_step(read.get()) == SQLITE_ROW) {
+	auto code = SQLITE_OK;
+	while ((code = sqlite3_step(read.get())) == SQLITE_ROW) {
 		const auto userId = sqlite3_column_int64(read.get(), 0);
 		const auto dialogId = sqlite3_column_int64(read.get(), 1);
 		const auto messageId = sqlite3_column_int64(read.get(), 2);
@@ -422,6 +863,10 @@ constexpr auto kCommonTarget =
 			error = sqlite3_errmsg(db);
 			return false;
 		}
+	}
+	if (code != SQLITE_DONE) {
+		error = sqlite3_errmsg(db);
+		return false;
 	}
 	return true;
 }
@@ -457,7 +902,7 @@ constexpr auto kCommonTarget =
 		std::string("INSERT INTO main.DeletedMessageV2 (userId, dialogId, messageId, ")
 			+ kCommonTarget + ") SELECT "
 			+ c.number("userId") + ", " + c.number("dialogId") + ", " + c.number("messageId")
-			+ ", " + CommonSelect(c)
+			+ ", " + CommonSelect(c, "DeletedMessage")
 			+ " FROM temp.fresh_keep_deleted k JOIN " + source + " d ON d.fakeId = k.fid"
 			+ " ORDER BY k.userId, k.dialogId, k.messageId",
 		error)) {
@@ -466,7 +911,7 @@ constexpr auto kCommonTarget =
 	const auto condition = RareCondition(c);
 	if (condition != "0") {
 		const auto select = "SELECT d.userId, d.dialogId, d.messageId, 0, "
-			+ RareSelect(c)
+			+ RareSelect(c, "DeletedMessage")
 			+ " FROM " + source + " d WHERE " + condition
 			+ " AND d.fakeId IN (SELECT fid FROM temp.fresh_keep_deleted)";
 		if (!WriteExtras(
@@ -517,7 +962,7 @@ constexpr auto kCommonTarget =
 		std::string("INSERT INTO main.EditedMessageV2 (userId, dialogId, messageId, ")
 			+ kCommonTarget + ") SELECT "
 			+ d.number("userId") + ", " + d.number("dialogId") + ", " + d.number("messageId")
-			+ ", " + CommonSelect(d)
+			+ ", " + CommonSelect(d, "EditedMessage")
 			+ " FROM temp.fresh_keep_edited k JOIN " + source + " d ON d.fakeId = k.fid"
 			+ " ORDER BY k.userId, k.dialogId, k.messageId, k.fid",
 		error)) {
@@ -535,13 +980,19 @@ constexpr auto kCommonTarget =
 			+ c.number("messageId") + " AS messageId, " + revision + " AS revision, "
 			+ (c.has("peerId") ? c.number("peerId") : "abs(" + c.number("dialogId") + ")") + " AS peerId, "
 			+ c.number("fwdFlags") + " AS fwdFlags, " + c.number("fwdFromId") + " AS fwdFromId, "
-			+ c.text("fwdName") + " AS fwdName, " + c.number("fwdDate") + " AS fwdDate, "
-			+ c.text("fwdPostAuthor") + " AS fwdPostAuthor, " + c.number("replyFlags") + " AS replyFlags, "
-			+ c.number("replyPeerId") + " AS replyPeerId, " + c.blob("replySerialized") + " AS replySerialized, "
-			+ c.blob("replyMarkupSerialized") + " AS replyMarkupSerialized, "
-			+ c.text("hqThumbPath") + " AS hqThumbPath, " + c.blob("thumbsSerialized") + " AS thumbsSerialized, "
-			+ c.blob("documentAttributesSerialized") + " AS documentAttributesSerialized, "
-			+ c.text("mimeType") + " AS mimeType, " + condition + " AS rare FROM " + source + ") WHERE rare = 1";
+			+ c.openText("EditedMessage", "fwdName") + " AS fwdName, "
+			+ c.number("fwdDate") + " AS fwdDate, "
+			+ c.openText("EditedMessage", "fwdPostAuthor") + " AS fwdPostAuthor, "
+			+ c.number("replyFlags") + " AS replyFlags, "
+			+ c.number("replyPeerId") + " AS replyPeerId, "
+			+ c.openBlob("EditedMessage", "replySerialized") + " AS replySerialized, "
+			+ c.openBlob("EditedMessage", "replyMarkupSerialized") + " AS replyMarkupSerialized, "
+			+ c.text("hqThumbPath") + " AS hqThumbPath, "
+			+ c.openBlob("EditedMessage", "thumbsSerialized") + " AS thumbsSerialized, "
+			+ c.openBlob("EditedMessage", "documentAttributesSerialized")
+			+ " AS documentAttributesSerialized, "
+			+ c.openText("EditedMessage", "mimeType")
+			+ " AS mimeType, " + condition + " AS rare FROM " + source + ") WHERE rare = 1";
 		if (!WriteExtras(
 			db,
 			select,
@@ -567,17 +1018,27 @@ constexpr auto kCommonTarget =
 
 } // namespace
 
-Result Run(sqlite3 *db, const char *schemaName) {
+Result Run(
+		sqlite3 *db,
+		const char *schemaName,
+		OpenEnvelope openEnvelope) {
 	const auto started = Clock::now();
 	const auto schema = std::string(schemaName ? schemaName : "main");
 	auto result = Result();
-	if (!CheckNoLegacyEnvelopes(db, schema, result.error)) {
+	if (!ValidateLegacyEnvelopes(db, schema, openEnvelope, result.error)) {
 		return result;
 	}
 	const auto hasDeleted = TableExists(db, schema, "DeletedMessage");
 	const auto hasEdited = TableExists(db, schema, "EditedMessage");
 	if (!hasDeleted && !hasEdited) {
 		result.ok = true;
+		return result;
+	}
+	auto functions = EnvelopeFunctions{ openEnvelope };
+	const auto registered = EnvelopeFunctionsRegistration(db, functions);
+	if (!registered.ok()) {
+		result.error = "Could not register legacy FGV migration functions: "
+			+ std::string(sqlite3_errmsg(db));
 		return result;
 	}
 	if (hasDeleted && !MigrateDeleted(db, schema, result.deleted, result.error)) {

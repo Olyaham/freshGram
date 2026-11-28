@@ -4,6 +4,7 @@ project(freshgram_crypto_migrations LANGUAGES CXX)
 enable_testing()
 find_package(Qt6 REQUIRED COMPONENTS Core)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+find_package(SQLite3 REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -22,9 +23,13 @@ execute_process(
 
 add_executable(crypto_migration_tests
     migration_tests.cpp
+    database_migration_tests.cpp
     "${src_loc}/ayu/secret/secret_crypto.cpp"
     "${src_loc}/ayu/secret/secret_vault.cpp"
     "${src_loc}/ayu/data/fresh_vault.cpp"
+    "${src_loc}/ayu/data/fresh_migration_v4.cpp"
+    "${src_loc}/ayu/data/fresh_legacy_copy.cpp"
+    "${src_loc}/ayu/data/message_rows.cpp"
     "${src_loc}/ayu/features/recognition/transcription_secrets.cpp"
     stubs/storage_file_utilities.cpp
     "${ayv1_decoder}"
@@ -38,6 +43,12 @@ target_precompile_headers(crypto_migration_tests PRIVATE
     <QtCore/QByteArray>
     <QtCore/QString>
 )
-target_link_libraries(crypto_migration_tests PRIVATE Qt6::Core OpenSSL::Crypto)
+target_link_libraries(
+    crypto_migration_tests
+    PRIVATE
+        Qt6::Core
+        OpenSSL::Crypto
+        SQLite3::SQLite3
+)
 
 add_test(NAME crypto_migration_formats COMMAND crypto_migration_tests)

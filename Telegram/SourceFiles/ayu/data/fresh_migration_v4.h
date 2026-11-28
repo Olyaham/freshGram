@@ -1,11 +1,19 @@
 // This is the source code of freshGram.
 #pragma once
 
+#include <cstddef>
 #include <string>
+#include <vector>
 
 struct sqlite3;
 
 namespace FreshMigrationV4 {
+
+using OpenEnvelope = bool (*)(
+	const unsigned char *sealed,
+	std::size_t size,
+	const std::string &context,
+	std::vector<unsigned char> &plain);
 
 struct Result {
 	bool ok = false;
@@ -16,10 +24,16 @@ struct Result {
 	std::string error;
 };
 
-// Copies the wide message tables of the schema into the compact ones of the
-// main database. The tables of the main schema are dropped after the copy,
-// the other ones (an attached old database) are left as they are.
+// Copies the wide message tables into the compact tables in main. Historical
+// row envelopes are authenticated and decrypted before they are copied.
+// Secret-chat envelopes are authenticated but left sealed for SecretManager.
+// An envelope opener backed by the matching local vault key is required when
+// the source contains FGV data. Main source tables are dropped after a
+// successful copy; attached source tables are never modified.
 // The compact tables must exist already, the caller owns the transaction.
-[[nodiscard]] Result Run(sqlite3 *db, const char *schema = "main");
+[[nodiscard]] Result Run(
+	sqlite3 *db,
+	const char *schema = "main",
+	OpenEnvelope openEnvelope = nullptr);
 
 } // namespace FreshMigrationV4

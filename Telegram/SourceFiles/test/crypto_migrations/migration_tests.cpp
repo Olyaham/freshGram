@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <iostream>
 
+void RunDatabaseMigrationTests();
+
 namespace {
 
 using FreshSecret::Bytes;
@@ -89,5 +91,6 @@ void Ayv1TranscriptionSecretMigratesToFgv2() {
 int main() {
 	Fgv1MigratesToFgv2();
 	Ayv1TranscriptionSecretMigratesToFgv2();
+	RunDatabaseMigrationTests();
 	return 0;
 }

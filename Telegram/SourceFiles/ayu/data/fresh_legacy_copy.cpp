@@ -83,11 +83,17 @@ struct Column {
 
 } // namespace
 
-Result Run(sqlite3 *db, const char *schemaName) {
+Result Run(
+		sqlite3 *db,
+		const char *schemaName,
+		FreshMigrationV4::OpenEnvelope openEnvelope) {
 	const auto started = Clock::now();
 	const auto schema = std::string(schemaName);
 	auto result = Result();
-	const auto messages = FreshMigrationV4::Run(db, schemaName);
+	const auto messages = FreshMigrationV4::Run(
+		db,
+		schemaName,
+		openEnvelope);
 	if (!messages.ok) {
 		result.error = messages.error;
 		return result;
