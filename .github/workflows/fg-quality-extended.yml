@@ -4,21 +4,32 @@ on:
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA to validate
+        required: false
+        default: review/fg-747-remediation
 
 permissions:
   contents: read
 
 jobs:
   extended-gates:
-    name: TSan, libFuzzer and Mull
+    name: ${{ matrix.gate }} (${{ inputs.ref || github.ref_name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [tsan, fuzz, mull]
     container:
       image: ubuntu:24.04@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
     env:
       CXX: clang++-18
       MULL_PLUGIN: /usr/lib/mull-ir-frontend-18
-      FG_QUALITY_OUT: ${{ runner.temp }}/fg-quality
+      FG_GATE: ${{ matrix.gate }}
+      FG_REQUESTED_REF: ${{ inputs.ref || github.sha }}
+      FG_QUALITY_OUT: ${{ github.workspace }}/.fg-quality
       FG_EXPECT_CLANG_VERSION: 18.1.3
       FG_EXPECT_CMAKE_VERSION: 3.28.3
       FG_EXPECT_NINJA_VERSION: 1.11.1
@@ -45,7 +56,6 @@ jobs:
             ca-certificates \
             clang-18=1:18.1.3-1 \
             cmake=3.28.3-1build7 \
-            curl \
             git \
             libclang-rt-18-dev=1:18.1.3-1 \
             libsqlite3-dev=3.45.1-1ubuntu2.8 \
@@ -65,7 +75,9 @@ jobs:
             llvm-18 llvm-18-tools ninja-build python3 qt6-base-dev \
             > "$FG_QUALITY_OUT/packages.txt"
       - name: Install checksum-pinned Mull 0.36.0
+        if: matrix.gate == 'mull'
         run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl
           curl --fail --location --silent --show-error \
             https://github.com/mull-project/mull/releases/download/0.36.0/Mull-0.36.0-ubuntu-amd64-24.04.deb \
             --output /tmp/Mull-0.36.0-ubuntu-amd64-24.04.deb
@@ -84,45 +96,56 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 26.13.1
-      - name: Check out exact source revision
+      - name: Check out requested source revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - name: Record source and tool provenance
         run: |
           {
-            printf 'Source SHA: %s\n' "$GITHUB_SHA"
+            printf 'Requested ref: %s\n' "$FG_REQUESTED_REF"
+            printf 'Source SHA: %s\n' "$(git rev-parse HEAD)"
             printf 'Image: ubuntu:24.04@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a\n'
             printf 'Ubuntu package snapshot: 20261128T000000Z\n'
             cat "$FG_QUALITY_OUT/packages.txt"
             printf 'Node: %s\n' "$(node --version)"
-            mull-runner --version
+            if [[ "$FG_GATE" == mull ]]; then
+              mull-runner --version
+            fi
           } > "$FG_QUALITY_OUT/extended-provenance.txt"
-      - name: Run concurrent TSan workload
+      - name: Verify event revision
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          tools/fg-quality.sh tsan
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          fi
+      - name: Run TSan workload
+        if: matrix.gate == 'tsan'
+        run: tools/fg-quality.sh tsan
       - name: Run production-linked libFuzzer campaign
+        if: matrix.gate == 'fuzz'
         run: tools/fg-quality.sh fuzz
       - name: Run Mull production mutation gate
+        if: matrix.gate == 'mull'
         run: tools/fg-quality.sh mull
       - name: Upload extended quality evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: freshgram-extended-quality-${{ github.sha }}
+          name: freshgram-extended-quality-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.gate }}
           path: |
-            ${{ runner.temp }}/fg-quality/extended-provenance.txt
-            ${{ runner.temp }}/fg-quality/packages.txt
-            ${{ runner.temp }}/fg-quality/run.*/run.log
-            ${{ runner.temp }}/fg-quality/run.*/environment.txt
-            ${{ runner.temp }}/fg-quality/run.*/logs/**
-            ${{ runner.temp }}/fg-quality/run.*/**/compile_commands.json
-            ${{ runner.temp }}/fg-quality/run.*/**/ninja-commands.txt
-            ${{ runner.temp }}/fg-quality/run.*/**/results.xml
-            ${{ runner.temp }}/fg-quality/run.*/**/coverage.txt
-            ${{ runner.temp }}/fg-quality/run.*/fuzz-corpus/**
-            ${{ runner.temp }}/fg-quality/run.*/fuzz-artifacts/**
-            ${{ runner.temp }}/fg-quality/run.*/fuzz-summary.txt
-            ${{ runner.temp }}/fg-quality/run.*/mull.yml
-            ${{ runner.temp }}/fg-quality/run.*/mull-report/**
-            ${{ runner.temp }}/fg-quality/run.*/mull-summary.txt
+            ${{ github.workspace }}/.fg-quality/extended-provenance.txt
+            ${{ github.workspace }}/.fg-quality/packages.txt
+            ${{ github.workspace }}/.fg-quality/run.*/run.log
+            ${{ github.workspace }}/.fg-quality/run.*/environment.txt
+            ${{ github.workspace }}/.fg-quality/run.*/logs/**
+            ${{ github.workspace }}/.fg-quality/run.*/**/compile_commands.json
+            ${{ github.workspace }}/.fg-quality/run.*/**/ninja-commands.txt
+            ${{ github.workspace }}/.fg-quality/run.*/**/results.xml
+            ${{ github.workspace }}/.fg-quality/run.*/**/coverage.txt
+            ${{ github.workspace }}/.fg-quality/run.*/fuzz-corpus/**
+            ${{ github.workspace }}/.fg-quality/run.*/fuzz-artifacts/**
+            ${{ github.workspace }}/.fg-quality/run.*/fuzz-summary.txt
+            ${{ github.workspace }}/.fg-quality/run.*/mull.yml
+            ${{ github.workspace }}/.fg-quality/run.*/mull-report/**
+            ${{ github.workspace }}/.fg-quality/run.*/mull-summary.txt
           if-no-files-found: warn

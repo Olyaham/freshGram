@@ -2542,6 +2542,8 @@ PRIVATE
     test/test_capture.cpp
     test/test_capture.h
     test/test_chat_menu.cpp
+    test/test_fresh_startup_fixture.cpp
+    test/test_fresh_history_session.cpp
     test/test_chat_menu.h
     test/test_chat_show.cpp
     test/test_chat_show.h
@@ -2642,6 +2644,8 @@ PRIVATE
     test/test_secrecy_scan.h
     test/test_session_gate.cpp
     test/test_session_gate.h
+    test/test_mtproto_loopback.cpp
+    test/test_sparse_ids_regression.cpp
     test/test_style.cpp
     test/test_style.h
     test/test_text_drop.cpp

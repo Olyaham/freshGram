@@ -152,12 +152,65 @@ void TestMigrationGates() {
 		FreshDatabaseState::MayCreateEmptyDatabase(false, false),
 		"MIG-05 a genuinely new profile may create its initial database");
 	Require(
+		FreshDatabaseState::MayResumePendingRestore(true, true)
+			&& !FreshDatabaseState::MayResumePendingRestore(true, false)
+			&& !FreshDatabaseState::MayResumePendingRestore(false, true),
+		"MIG-06 only a durably pending, verified restore may be resumed");
+	Require(
 		FreshDatabaseState::MayPublishReady(4, 4, false)
 			&& !FreshDatabaseState::MayPublishReady(3, 4, false)
 			&& !FreshDatabaseState::MayPublishReady(5, 4, false)
 			&& !FreshDatabaseState::MayPublishReady(4, 4, true),
 		"MIG-05 Ready requires the exact supported version and no recovery marker");
 	std::cout << "PASS MIG-05 schema readiness and fail-closed recovery gates\n";
+}
+
+void TestRecoveryAttemptProgressFormat() {
+	const auto prefix = std::string(
+		"recovery required\nnext_backup_index=");
+	Require(
+		FreshDatabaseState::ParseRecoveryIndex("recovery required\n") == 0,
+		"MIG-06 legacy recovery marker did not start at the newest backup");
+	Require(
+		FreshDatabaseState::ParseRecoveryIndex(prefix + "3\n") == 3
+			&& FreshDatabaseState::ParseRecoveryIndex(prefix + "4") == 4,
+		"MIG-06 recovery candidate progress did not parse");
+	Require(
+		!FreshDatabaseState::ParseRecoveryIndex("malformed marker")
+			&& !FreshDatabaseState::ParseRecoveryIndex(prefix)
+			&& !FreshDatabaseState::ParseRecoveryIndex(prefix + "x")
+			&& !FreshDatabaseState::ParseRecoveryIndex(prefix + "-1\n")
+			&& !FreshDatabaseState::ParseRecoveryIndex(
+				prefix + "999999999999999999999999\n"),
+		"MIG-06 malformed or out-of-range recovery progress was accepted");
+	Require(
+		FreshDatabaseState::FormatRecoveryIndex(7)
+			== prefix + "7\n"
+			&& FreshDatabaseState::FormatRecoveryIndex(-1).empty(),
+		"MIG-06 recovery progress was not written canonically");
+	const auto pending = FreshDatabaseState::FormatRecoveryState(7, true, 6);
+	const auto parsedPending = FreshDatabaseState::ParseRecoveryState(pending);
+	Require(
+		pending == prefix + "7\npending_restore=1\npending_backup_index=6\n"
+			&& parsedPending
+			&& parsedPending->nextBackupIndex == 7
+			&& parsedPending->pendingRestore
+			&& parsedPending->pendingBackupIndex == 6
+			&& FreshDatabaseState::RecoveryIndexForRetry(
+				*parsedPending,
+				false) == 6
+			&& FreshDatabaseState::RecoveryIndexForRetry(
+				*parsedPending,
+				true) == 7
+			&& FreshDatabaseState::FormatRecoveryState(7, false)
+				== FreshDatabaseState::FormatRecoveryIndex(7)
+			&& !FreshDatabaseState::ParseRecoveryState(
+				prefix + "7\npending_restore=0\n")
+			&& !FreshDatabaseState::ParseRecoveryState(
+				prefix + "7\npending_restore=1\n")
+			&& FreshDatabaseState::FormatRecoveryState(7, true, 7).empty(),
+		"MIG-06 pending restore state did not round-trip strictly");
+	std::cout << "PASS MIG-06 recovery candidate progress is strict and restartable\n";
 }
 
 } // namespace
@@ -167,6 +220,7 @@ int main() {
 		TestSettingsAttach();
 		TestHistoryRestore();
 		TestMigrationGates();
+		TestRecoveryAttemptProgressFormat();
 	} catch (const std::exception &error) {
 		std::cerr << "FAIL " << error.what() << '\n';
 		return 1;

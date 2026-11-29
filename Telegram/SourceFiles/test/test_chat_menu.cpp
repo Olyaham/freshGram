@@ -32,6 +32,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mainwindow.h"
 #include "storage/storage_shared_media.h"
 #include "test/test_capture.h"
+#include "test/test_chat_show.h"
 #include "test/test_log.h"
 #include "test/test_marking_read.h"
 #include "test/test_widgets.h"
@@ -1449,21 +1450,24 @@ void OpenSavedMessages(SelfTestState &state, bool modern) {
 
 // The HistoryInner of the legacy HistoryWidget showing Saved Messages,
 // found by RTTI under the main window's session content and accepted only
-// when it owns the history's last view: HistoryInner::itemTop answers -2
-// for a view of another history and -1 for one it does not show.
+// when it owns the history's last view. An intentionally empty history has
+// no last view, so accept its visible inner only when it owns a chat-list
+// scroll and its parent HistoryWidget reports that same history.
 [[nodiscard]] HistoryInner *ResolveLegacyInner(const SelfTestState &state) {
 	const auto content = ContentOf(state);
 	const auto history = state.history.get();
 	const auto last = history ? LastView(history) : nullptr;
-	if (!content || !last) {
+	if (!content || !history) {
 		return nullptr;
 	}
 	for (const auto widget : FindAll<HistoryWidget>(content)) {
-		if (widget->history() != history) {
+		if ((widget->history() != history) || widget->isHidden()) {
 			continue;
 		}
 		for (const auto inner : FindAll<HistoryInner>(widget)) {
-			if (inner->itemTop(last) >= 0) {
+			if (ChatListShowOwningScroll(inner)
+				&& inner->isVisible()
+				&& (!last || (inner->itemTop(last) >= 0))) {
 				return inner;
 			}
 		}

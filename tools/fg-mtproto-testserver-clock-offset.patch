@@ -1,0 +1,48 @@
+diff --git a/crates/mtproto-testserver/src/bin/mtproto-testserver.rs b/crates/mtproto-testserver/src/bin/mtproto-testserver.rs
+index 6abc6f2..a7a6684 100644
+--- a/crates/mtproto-testserver/src/bin/mtproto-testserver.rs
++++ b/crates/mtproto-testserver/src/bin/mtproto-testserver.rs
+@@ -32,13 +32,14 @@ fn summary(stats: &Stats) -> String {
+         .map(|(dc, temporary)| format!("{{\"dc\":{dc},\"temporary\":{temporary}}}"))
+         .collect();
+     format!(
+-        "{{\"connections\":{},\"invoke_after\":{},\"handshakes\":{},\"binds\":{},\"handshake_dcs\":[{}],\"executions\":{},\"init_connections\":{},\"state_requests\":{},\"pings\":{},\"closed_by_client\":{},\"duplicate_msg_ids\":{},\"redelivered_answers\":{},\"obfuscation_dc_ids\":[{}],\"tags\":{{{}}},\"bind_failures\":[{}],\"http_requests\":{},\"help_tests\":{},\"hidden_key_rejections\":{}}}",
++        "{{\"connections\":{},\"invoke_after\":{},\"handshakes\":{},\"binds\":{},\"handshake_dcs\":[{}],\"executions\":{},\"help_get_nearest_dc_calls\":{},\"init_connections\":{},\"state_requests\":{},\"pings\":{},\"closed_by_client\":{},\"duplicate_msg_ids\":{},\"redelivered_answers\":{},\"obfuscation_dc_ids\":[{}],\"tags\":{{{}}},\"bind_failures\":[{}],\"http_requests\":{},\"help_tests\":{},\"hidden_key_rejections\":{}}}",
+         stats.connections,
+         stats.invoke_after,
+         stats.handshakes,
+         stats.binds,
+         handshake_dcs.join(","),
+         executions,
++        stats.help_get_nearest_dc_calls,
+         stats.init_connections,
+         stats.state_requests,
+         stats.pings,
+@@ -69,6 +70,7 @@ fn main() {
+             "--import-fails-once" => world_options.import_fails_once = Some((400, "AUTH_BYTES_INVALID")),
+             "--import-fails-once-500" => world_options.import_fails_once = Some((500, "INTERDC_4_CALL_ERROR")),
+             "--key-hex" => key = AuthKey::from_slice(&unhex(&args.next().expect("value"))),
++            "--clock-offset-seconds" => options.clock_offset = args.next().expect("value").parse().expect("seconds"),
+             "--secret" => options.secret = Some(unhex(&args.next().expect("value"))),
+             "--socks5" => options.socks5 = true,
+             other => panic!("unknown argument {other}"),
+diff --git a/crates/mtproto-testserver/src/lib.rs b/crates/mtproto-testserver/src/lib.rs
+index c5686c6..243b32e 100644
+--- a/crates/mtproto-testserver/src/lib.rs
++++ b/crates/mtproto-testserver/src/lib.rs
+@@ -143,6 +143,7 @@ pub struct Stats {
+     pub connections: usize,
+     pub obfuscation_dc_ids: Vec<i16>,
+     pub executions: HashMap<u32, usize>,
++    pub help_get_nearest_dc_calls: usize,
+     pub init_connections: usize,
+     pub without_updates: usize,
+     pub invoke_after: usize,
+@@ -1321,6 +1322,7 @@ fn process_packet(
+                         let (tag, payload) = match call {
+                             Some(Inner::Call(tag, payload)) => (tag, payload),
+                             Some(Inner::Api(constructor, body)) => {
++                                stats.help_get_nearest_dc_calls += usize::from(constructor == api::HELP_GET_NEAREST_DC);
+                                 let permanent = shared_ref
+                                     .temp_keys
+                                     .get(&auth_key_id)

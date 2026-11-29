@@ -18,6 +18,20 @@ void setKeepRichest(bool keep);
 
 // The statements run on every copy a few seconds later, put together.
 void purgeLater(const QStringList &statements);
+
+// Records candidate progress and whether a selected restore still needs
+// production initialization/verification before recovery can be completed.
+using RestoreAttemptRecorder = bool (*)(
+	int nextIndex,
+	bool pendingRestore,
+	int pendingBackupIndex,
+	void *context);
+[[nodiscard]] bool restore(
+	int &index,
+	RestoreAttemptRecorder recordIndex,
+	void *context);
+// Verifies the retained restore candidate after a process restart.
+[[nodiscard]] bool verifyRestored();
 [[nodiscard]] QStringList OfMessage(
 	long long userId,
 	long long dialogId,

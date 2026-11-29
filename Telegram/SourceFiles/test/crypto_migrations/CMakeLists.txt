@@ -51,10 +51,48 @@ target_link_libraries(
     PRIVATE
         Qt6::Core
         OpenSSL::Crypto
-        SQLite3::SQLite3
+        SQLite::SQLite3
 )
 
 add_test(NAME crypto_migration_formats COMMAND crypto_migration_tests)
+
+add_executable(freshgram_backup_restore_test
+    backup_restore_test.cpp
+    "${src_loc}/ayu/data/fresh_database_backup.cpp"
+    "${src_loc}/ayu/data/fresh_vault.cpp"
+    "${src_loc}/ayu/secret/secret_crypto.cpp"
+    "${src_loc}/ayu/secret/secret_vault.cpp"
+    stubs/storage_file_utilities.cpp
+)
+target_include_directories(freshgram_backup_restore_test PRIVATE
+    stubs
+    "${src_loc}"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+)
+target_precompile_headers(freshgram_backup_restore_test PRIVATE
+    <QtCore/QByteArray>
+    <QtCore/QString>
+    <gsl/gsl>
+    <base/basic_types.h>
+)
+target_compile_options(freshgram_backup_restore_test PRIVATE
+    -ffunction-sections
+    -fdata-sections
+)
+target_link_options(freshgram_backup_restore_test PRIVATE
+    -Wl,--gc-sections
+)
+target_link_libraries(
+    freshgram_backup_restore_test
+    PRIVATE
+        Qt6::Core
+        OpenSSL::Crypto
+        SQLite::SQLite3
+)
+add_test(
+    NAME freshgram_backup_restore_progress
+    COMMAND freshgram_backup_restore_test
+)
 
 add_executable(freshgram_vfs_concurrency_test
     vfs_concurrency_test.cpp
@@ -70,7 +108,7 @@ target_link_libraries(
     PRIVATE
         Qt6::Core
         OpenSSL::Crypto
-        SQLite3::SQLite3
+        SQLite::SQLite3
 )
 add_test(
     NAME freshgram_encrypted_vfs_concurrency
@@ -96,7 +134,7 @@ if(FG_BUILD_FUZZER)
         PRIVATE
             Qt6::Core
             OpenSSL::Crypto
-            SQLite3::SQLite3
+            SQLite::SQLite3
     )
     target_compile_options(freshgram_migration_fuzz PRIVATE
         -fsanitize=fuzzer-no-link,address,undefined

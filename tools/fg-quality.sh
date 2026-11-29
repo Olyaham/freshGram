@@ -176,6 +176,7 @@ targets = {
     ),
     "crypto_migrations": (
         "crypto_migration_tests",
+        "freshgram_backup_restore_test",
         "freshgram_vfs_concurrency_test",
     ),
 }[suite]
@@ -513,9 +514,10 @@ run_cpp_suite() {
 		crypto_migrations)
 			local -a bins=(
 				"$build/crypto_migration_tests"
+				"$build/freshgram_backup_restore_test"
 				"$build/freshgram_vfs_concurrency_test"
 			)
-			local expected=2
+			local expected=3
 			;;
 	esac
 	for bin in "${bins[@]}"; do
@@ -669,6 +671,7 @@ import sys
 from pathlib import Path
 Path(sys.argv[1]).write_bytes(b"\x00")
 PY
+	cp -a -- "$test_root/crypto_migrations/corpus/." "$corpus/"
 	run_logged fuzz.configure "$CMAKE" \
 		-S "$test_root/crypto_migrations" \
 		-B "$build" \
@@ -720,10 +723,13 @@ run_mull() {
 	fi
 	local version
 	version=$("$runner" --version)
-	if ! grep -Fq "$plugin" <<< "$version"; then
+	if [[ -z "${MULL_PLUGIN:-}" ]] && ! grep -Fq "$plugin" <<< "$version"; then
 		echo "Mull runner does not report the selected plugin $plugin; gate not run." >&2
 		printf '%s\n' "$version" >&2
 		return 2
+	fi
+	if [[ -n "${MULL_PLUGIN:-}" ]]; then
+		printf 'Using explicit Mull plugin path: %s\n' "$plugin"
 	fi
 	local build="$out/mull-build"
 	local flags="-g -O1 -fno-omit-frame-pointer -grecord-command-line -fpass-plugin=$plugin"

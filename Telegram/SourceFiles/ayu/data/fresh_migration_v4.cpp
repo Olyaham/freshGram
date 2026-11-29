@@ -229,23 +229,26 @@ constexpr auto kFgvHeaderSize = size_t(4 + 12 + 16);
 		}
 		return result;
 	}
-	// Both historical TEXT prefixes wrap the same context-bound FGV envelope.
+	// The audited historical message writer uses ayu1: + Base64(FGV). There is
+	// no matching writer for ayu2: in the repository history; keep such values
+	// fail-closed instead of guessing their format or AAD.
 	const auto hasAyu1Prefix = (size >= 5)
 		&& !std::memcmp(data, "ayu1:", 5);
 	const auto hasAyu2Prefix = (size >= 5)
 		&& !std::memcmp(data, "ayu2:", 5);
-	if ((!hasAyu1Prefix && !hasAyu2Prefix)
-		|| size < 11
-		|| !HasBase64FgvMagic(data + 5, size - 5)) {
+	if (!hasAyu1Prefix && !hasAyu2Prefix) {
 		return result;
 	}
-	// Short prefix-like strings are ambiguous user text. A historical FGV
-	// envelope is at least 32 bytes, so a full-size FGV marker that fails
-	// strict decoding is corruption, not plaintext to copy.
-	const auto fullEnvelopeSize = size >= 5 + 44;
-	if (fullEnvelopeSize) {
-		result.present = true;
-		result.supported = true;
+	// Short prefix-like strings are ambiguous user text. The historical
+	// envelope has a 32-byte header and therefore at least 44 base64 bytes.
+	// For a full-size marker, malformed base64 is corruption, not plaintext.
+	if (size < 5 + 44) {
+		return result;
+	}
+	result.present = true;
+	result.supported = hasAyu1Prefix;
+	if (!HasBase64FgvMagic(data + 5, size - 5)) {
+		return result;
 	}
 	auto decoded = std::vector<unsigned char>();
 	if (!DecodeBase64(data + 5, size - 5, decoded)
@@ -254,8 +257,6 @@ constexpr auto kFgvHeaderSize = size_t(4 + 12 + 16);
 		return result;
 	}
 	result.bytes = std::move(decoded);
-	result.present = true;
-	result.supported = true;
 	return result;
 }
 
@@ -460,6 +461,12 @@ private:
 			const auto envelope = ReadEnvelope(data, size_t(size), text);
 			if (!envelope.present) {
 				continue;
+			}
+			if (!envelope.supported) {
+				error = "Unsupported legacy FGV text prefix in "
+					+ schema + "." + table + "." + column
+					+ "; refusing migration before copying data";
+				return false;
 			}
 			const auto context = MessageContext(
 				table,
@@ -682,6 +689,12 @@ private:
 		const auto envelope = ReadEnvelope(data, size_t(size), false);
 		if (!envelope.present) {
 			continue;
+		}
+		if (!envelope.supported) {
+			error = "Unsupported legacy FGV format in "
+				+ schema + "." + table + "." + column
+				+ "; refusing migration before copying data";
+			return false;
 		}
 		const auto userId = sqlite3_column_int64(query.get(), 0);
 		const auto chatId = sqlite3_column_int64(query.get(), 1);

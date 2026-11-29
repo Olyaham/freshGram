@@ -3,6 +3,7 @@
 
 #include "ayu/data/fresh_sqlite_metadata.h"
 
+#include <algorithm>
 #include <string>
 
 namespace FreshDatabaseSchema {
@@ -19,11 +20,14 @@ struct Result {
 	std::string error;
 };
 
-[[nodiscard]] inline Result Inspect(sqlite3 *db, int latestVersion) {
+[[nodiscard]] inline Result Inspect(
+		sqlite3 *db,
+		const std::string &schema,
+		int latestVersion) {
 	auto result = Result();
 	const auto schemaVersion = FreshSqliteMetadata::TableExists(
 		db,
-		"main",
+		schema,
 		"SchemaVersion");
 	if (!schemaVersion.ok()) {
 		result.error = schemaVersion.error;
@@ -32,10 +36,17 @@ struct Result {
 	if (!schemaVersion.value) {
 		auto statement = static_cast<sqlite3_stmt *>(nullptr);
 		const auto sql =
-			"SELECT count(*) FROM main.sqlite_master "
+			"SELECT count(*) FROM "
+			+ FreshSqliteMetadata::QuoteIdentifier(schema)
+			+ ".sqlite_master "
 			"WHERE name NOT LIKE 'sqlite_%' "
 			"AND type IN ('table', 'index', 'view', 'trigger')";
-		auto code = sqlite3_prepare_v2(db, sql, -1, &statement, nullptr);
+		auto code = sqlite3_prepare_v2(
+			db,
+			sql.c_str(),
+			-1,
+			&statement,
+			nullptr);
 		if (code != SQLITE_OK) {
 			result.error = FreshSqliteMetadata::Error(
 				db,
@@ -79,10 +90,35 @@ struct Result {
 		return result;
 	}
 
+	const auto columns = FreshSqliteMetadata::ColumnsOf(
+		db,
+		schema,
+		"SchemaVersion");
+	if (!columns.ok()) {
+		result.error = columns.error;
+		return result;
+	}
+	if (!columns.value
+		|| columns.value->size() != 2
+		|| !std::any_of(
+			columns.value->begin(),
+			columns.value->end(),
+			[](const auto &column) { return column.name == "id"; })
+		|| !std::any_of(
+			columns.value->begin(),
+			columns.value->end(),
+			[](const auto &column) { return column.name == "version"; })) {
+		result.error = "SchemaVersion has an unsupported column layout.";
+		return result;
+	}
+
 	auto statement = static_cast<sqlite3_stmt *>(nullptr);
+	const auto versionSql = "SELECT id, version FROM "
+		+ FreshSqliteMetadata::QuoteIdentifier(schema)
+		+ ".SchemaVersion";
 	auto code = sqlite3_prepare_v2(
 		db,
-		"SELECT version FROM main.SchemaVersion WHERE id = 1",
+		versionSql.c_str(),
 		-1,
 		&statement,
 		nullptr);
@@ -93,39 +129,40 @@ struct Result {
 			code);
 		return result;
 	}
-	code = sqlite3_step(statement);
-	if (code == SQLITE_DONE) {
-		result.error = "SchemaVersion has no version row.";
-		sqlite3_finalize(statement);
-		return result;
-	} else if (code != SQLITE_ROW) {
+	auto rowCount = 0;
+	auto version = sqlite3_int64();
+	while ((code = sqlite3_step(statement)) == SQLITE_ROW) {
+		++rowCount;
+		if (rowCount > 1) {
+			result.error = "SchemaVersion has multiple version rows.";
+			break;
+		} else if (sqlite3_column_type(statement, 0) != SQLITE_INTEGER
+			|| sqlite3_column_int64(statement, 0) != 1) {
+			result.error = "SchemaVersion has an invalid row id.";
+			break;
+		} else if (sqlite3_column_type(statement, 1) != SQLITE_INTEGER) {
+			result.error = "SchemaVersion is not an integer.";
+			break;
+		}
+		version = sqlite3_column_int64(statement, 1);
+	}
+	if (result.error.empty() && code != SQLITE_DONE) {
 		result.error = FreshSqliteMetadata::Error(
 			db,
 			"Could not read schema version",
 			code);
-		sqlite3_finalize(statement);
-		return result;
-	} else if (sqlite3_column_type(statement, 0) != SQLITE_INTEGER) {
-		result.error = "SchemaVersion is not an integer.";
-		sqlite3_finalize(statement);
-		return result;
-	}
-	const auto version = sqlite3_column_int64(statement, 0);
-	code = sqlite3_step(statement);
-	if (code != SQLITE_DONE) {
-		result.error = FreshSqliteMetadata::Error(
-			db,
-			"Could not finish schema version query",
-			code);
-		sqlite3_finalize(statement);
-		return result;
 	}
 	code = sqlite3_finalize(statement);
-	if (code != SQLITE_OK) {
+	if (result.error.empty() && code != SQLITE_OK) {
 		result.error = FreshSqliteMetadata::Error(
 			db,
 			"Could not finalize schema version query",
 			code);
+	}
+	if (!result.error.empty()) {
+		return result;
+	} else if (!rowCount) {
+		result.error = "SchemaVersion has no version row.";
 		return result;
 	}
 	if (version < 0 || version > latestVersion) {
@@ -136,6 +173,10 @@ struct Result {
 	result.kind = Kind::Versioned;
 	result.version = int(version);
 	return result;
+}
+
+[[nodiscard]] inline Result Inspect(sqlite3 *db, int latestVersion) {
+	return Inspect(db, "main", latestVersion);
 }
 
 } // namespace FreshDatabaseSchema

@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "mtproto/details/mtproto_abstract_socket.h"
 #include "mtproto/details/mtproto_web_proxy_socket.h"
+#include "mtproto/mtp_instance.h"
 #include "base/bytes.h"
 #include "base/openssl_help.h"
 #include "base/random.h"
@@ -412,6 +413,22 @@ mtpBuffer TcpConnection::parsePacket(bytes::const_span bytes) {
 
 void TcpConnection::socketConnected() {
 	Expects(_status == Status::Waiting);
+
+#if defined _DEBUG
+	if (_instance->environment() == Environment::Test
+		&& _address == u"127.0.0.1"_q
+		&& _proxy.type == ProxyData::Type::None
+		&& qEnvironmentVariable("TDESKTOP_TEST_MTP_SKIP_TCP_PROBE")
+			== u"1"_q) {
+		// WHY: the pinned server accepts req_pq_multi, not Desktop's legacy
+		// preflight; the real obfuscated key-creation handshake still runs.
+		_status = Status::Ready;
+		_connectedLifetime.destroy();
+		_pingTime = 0;
+		connected();
+		return;
+	}
+#endif
 
 	auto buffer = preparePQFake(_checkNonce);
 

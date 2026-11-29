@@ -3,6 +3,7 @@
 #include "ayu/ayu_settings.h"
 #include "ayu/data/ayu_database.h"
 #include "ayu/data/fresh_vault.h"
+#include "ayu/data/fresh_database_schema.h"
 #include "ayu/libs/sqlite/sqlite3.h"
 #include "ayu/utils/file_perms.h"
 #include "base/timer.h"
@@ -147,6 +148,11 @@ struct Handle {
 	}
 	auto handle = Handle();
 	if (!OpenMemory(handle, *plain) || !QuickCheckOk(handle.db)) {
+		return false;
+	}
+	const auto schema = FreshDatabaseSchema::Inspect(handle.db, 4);
+	if (schema.kind != FreshDatabaseSchema::Kind::Versioned
+		|| schema.version > 4) {
 		return false;
 	}
 	auto total = qint64(0);
@@ -297,9 +303,35 @@ bool create() {
 }
 
 bool restore(int &index) {
+	return restore(index, nullptr, nullptr);
+}
+
+bool restore(
+		int &index,
+		RestoreAttemptRecorder recordIndex,
+		void *context) {
 	const auto list = List();
+	const auto record = [&](
+			int nextIndex,
+			bool pendingRestore,
+			int pendingBackupIndex) {
+		index = nextIndex;
+		return !recordIndex
+			|| recordIndex(
+				nextIndex,
+				pendingRestore,
+				pendingBackupIndex,
+				context);
+	};
+	index = std::clamp(index, 0, int(list.size()));
 	for (auto i = index; i < int(list.size()); ++i) {
+		if (!record(i, false, -1)) {
+			return false;
+		}
 		if (!Verify(list[i].path)) {
+			if (!record(i + 1, false, -1)) {
+				return false;
+			}
 			continue;
 		}
 		const auto stamp = QDateTime::currentDateTimeUtc()
@@ -316,6 +348,9 @@ bool restore(int &index) {
 		if (!QFile::copy(list[i].path, temporary)
 			|| !AyuUtils::RestrictFile(temporary)) {
 			QFile::remove(temporary);
+			if (!record(i + 1, false, -1)) {
+				return false;
+			}
 			continue;
 		}
 
@@ -332,11 +367,17 @@ bool restore(int &index) {
 			}
 			if (!QFile::rename(RestorePath(), preserved)) {
 				QFile::remove(temporary);
+				if (!record(i + 1, false, -1)) {
+					return false;
+				}
 				continue;
 			}
 			if (!AyuUtils::RestrictFile(preserved)) {
 				QFile::rename(preserved, RestorePath());
 				QFile::remove(temporary);
+				if (!record(i + 1, false, -1)) {
+					return false;
+				}
 				continue;
 			}
 		}
@@ -345,6 +386,9 @@ bool restore(int &index) {
 				QFile::rename(preserved, RestorePath());
 			}
 			QFile::remove(temporary);
+			if (!record(i + 1, false, -1)) {
+				return false;
+			}
 			continue;
 		}
 		if (!AyuUtils::RestrictFile(RestorePath())) {
@@ -352,14 +396,25 @@ bool restore(int &index) {
 			if (!preserved.isEmpty()) {
 				QFile::rename(preserved, RestorePath());
 			}
+			if (!record(i + 1, false, -1)) {
+				return false;
+			}
 			continue;
 		}
-		index = i + 1;
+		if (!record(i + 1, true, i)) {
+			return false;
+		}
 		LOG(("[freshGram] Database restored from '%1'.").arg(list[i].path));
 		return true;
 	}
-	index = int(list.size());
+	if (!record(int(list.size()), false, -1)) {
+		return false;
+	}
 	return false;
+}
+
+bool verifyRestored() {
+	return QFile::exists(RestorePath()) && Verify(RestorePath());
 }
 
 void removeAll() {

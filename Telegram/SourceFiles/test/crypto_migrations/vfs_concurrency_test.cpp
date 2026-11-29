@@ -17,6 +17,7 @@ namespace {
 
 constexpr auto kWorkers = 4;
 constexpr auto kWritesPerWorker = 48;
+constexpr auto kBusyTimeoutMs = 30000;
 
 void Require(bool condition, const std::string &message) {
 	if (!condition) {
@@ -26,9 +27,11 @@ void Require(bool condition, const std::string &message) {
 
 void Exec(sqlite3 *db, const char *sql) {
 	char *error = nullptr;
-	if (sqlite3_exec(db, sql, nullptr, nullptr, &error) != SQLITE_OK) {
+	const auto code = sqlite3_exec(db, sql, nullptr, nullptr, &error);
+	if (code != SQLITE_OK) {
 		const auto message = error ? error : sqlite3_errmsg(db);
-		const auto copy = std::string(message);
+		const auto copy = std::string(sql) + " failed (SQLite "
+			+ std::to_string(code) + "): " + message;
 		sqlite3_free(error);
 		throw std::runtime_error(copy);
 	}
@@ -47,7 +50,7 @@ void Exec(sqlite3 *db, const char *sql) {
 		sqlite3_close(db);
 		throw std::runtime_error(copy);
 	}
-	sqlite3_busy_timeout(db, 5000);
+	sqlite3_busy_timeout(db, kBusyTimeoutMs);
 	return db;
 }
 
@@ -101,38 +104,17 @@ void Insert(sqlite3 *db, int worker, int sequence) {
 		code = finalize;
 	}
 	if (code != SQLITE_OK) {
+		const auto message = std::string(sqlite3_errmsg(db));
 		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
 		throw std::runtime_error(
-			std::string("concurrent VFS insert failed: ")
-			+ sqlite3_errmsg(db));
+			std::string("concurrent VFS insert failed (SQLite ")
+			+ std::to_string(code) + "): " + message);
 	}
 	Exec(db, "COMMIT");
 }
 
 void Read(sqlite3 *db) {
-	auto statement = static_cast<sqlite3_stmt *>(nullptr);
-	auto code = sqlite3_prepare_v2(
-		db,
-		"SELECT count(*) FROM Writes",
-		-1,
-		&statement,
-		nullptr);
-	if (code == SQLITE_OK) {
-		code = sqlite3_step(statement);
-	}
-	if (code == SQLITE_ROW) {
-		code = sqlite3_step(statement);
-		if (code == SQLITE_DONE) {
-			code = SQLITE_OK;
-		}
-	}
-	const auto finalize = sqlite3_finalize(statement);
-	if (code == SQLITE_OK && finalize != SQLITE_OK) {
-		code = finalize;
-	}
-	Require(
-		code == SQLITE_OK,
-		std::string("concurrent VFS read failed: ") + sqlite3_errmsg(db));
+	Exec(db, "SELECT count(*) FROM Writes");
 }
 
 [[nodiscard]] int Count(sqlite3 *db) {
@@ -157,6 +139,44 @@ void Read(sqlite3 *db) {
 		code == SQLITE_DONE && finalize == SQLITE_OK,
 		"could not finish final concurrent row count");
 	return count;
+}
+
+void Verify(sqlite3 *db) {
+	auto statement = static_cast<sqlite3_stmt *>(nullptr);
+	Require(sqlite3_prepare_v2(
+		db,
+		"SELECT worker, sequence, payload FROM Writes ORDER BY worker, sequence",
+		-1,
+		&statement,
+		nullptr) == SQLITE_OK, "could not prepare exact VFS row verification");
+	auto code = SQLITE_ROW;
+	auto rows = 0;
+	auto valid = true;
+	while ((code = sqlite3_step(statement)) == SQLITE_ROW) {
+		const auto worker = rows / kWritesPerWorker;
+		const auto sequence = rows % kWritesPerWorker;
+		const auto text = sqlite3_column_text(statement, 2);
+		const auto expected = "synthetic:" + std::to_string(worker)
+			+ ":" + std::to_string(sequence);
+		valid = valid && sqlite3_column_int(statement, 0) == worker
+			&& sqlite3_column_int(statement, 1) == sequence && text
+			&& std::string(reinterpret_cast<const char*>(text))
+				== expected;
+		++rows;
+	}
+	const auto finalize = sqlite3_finalize(statement);
+	Require(valid && rows == kWorkers * kWritesPerWorker
+		&& code == SQLITE_DONE && finalize == SQLITE_OK,
+		"VFS changed a worker/sequence/payload tuple");
+	auto ok = false;
+	const auto check = [](void *context, int columns, char **values, char **) {
+		const auto result = columns == 1 && values && values[0]
+			&& std::string(values[0]) == "ok";
+		*static_cast<bool*>(context) = result;
+		return result ? 0 : 1;
+	};
+	Require(sqlite3_exec(db, "PRAGMA integrity_check", check, &ok, nullptr)
+		== SQLITE_OK && ok, "encrypted VFS integrity_check failed");
 }
 
 } // namespace
@@ -228,7 +248,17 @@ int main() {
 		Require(
 			Count(db) == kWorkers * kWritesPerWorker,
 			"concurrent encrypted VFS stress lost rows");
-		sqlite3_close(db);
+		Verify(db);
+		Exec(db, "BEGIN IMMEDIATE");
+		Exec(db, "INSERT INTO Writes VALUES(99, 0, 'synthetic:rollback')");
+		Exec(db, "ROLLBACK");
+		Require(Count(db) == kWorkers * kWritesPerWorker,
+			"VFS rollback left a committed row");
+		Require(sqlite3_close(db) == SQLITE_OK, "could not close VFS database");
+		db = Open(path);
+		Verify(db);
+		Require(sqlite3_close(db) == SQLITE_OK,
+			"could not close reopened VFS database");
 		std::cout
 			<< "PASS encrypted VFS concurrent readers, writers, and reopen lifecycle ("
 			<< kWorkers * kWritesPerWorker << " commits)\n";

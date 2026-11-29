@@ -11,6 +11,9 @@
 #include "ayu/utils/file_perms.h"
 #include "ayu/utils/network_privacy.h"
 #include "ayu/ayu_settings.h"
+#if defined _DEBUG || defined TDESKTOP_RELEASE_TEST_HARNESS
+#include "test/test_fresh_startup_fixture.h"
+#endif // _DEBUG || TDESKTOP_RELEASE_TEST_HARNESS
 #include "ayu/fresh_settings_attach.h"
 
 #include "lang_auto.h"
@@ -643,6 +646,9 @@ void AyuSettings::attachVault() {
 	if (!FreshStorage::DatabaseMigrated()) {
 		return;
 	}
+#if defined _DEBUG || defined TDESKTOP_RELEASE_TEST_HARNESS
+	Test::PrepareFreshStartupAccountFixture();
+#endif // _DEBUG || TDESKTOP_RELEASE_TEST_HARNESS
 	auto &settings = getInstance();
 	const auto path = getAccountsPath();
 	if (const auto bytes = FreshVault::ReadFile(path, true)) {
@@ -746,6 +752,9 @@ void AyuSettings::attachVault() {
 	}
 	applyForcedGhost();
 	save();
+#if defined _DEBUG || defined TDESKTOP_RELEASE_TEST_HARNESS
+	Test::ObserveFreshStartupAccountAttach();
+#endif // _DEBUG || TDESKTOP_RELEASE_TEST_HARNESS
 }
 
 void AyuSettings::save() {

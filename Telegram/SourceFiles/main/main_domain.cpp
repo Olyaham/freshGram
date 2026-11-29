@@ -8,6 +8,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_domain.h"
 
 #include "ayu/data/ayu_database.h"
+#if defined _DEBUG || defined TDESKTOP_RELEASE_TEST_HARNESS
+#include "test/test_fresh_startup_fixture.h"
+#endif // _DEBUG || TDESKTOP_RELEASE_TEST_HARNESS
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "core/crash_reports.h"
@@ -200,6 +203,9 @@ void Domain::activateAfterStarting() {
 	Expects(started());
 
 	if (_local->syncAndVerifyLocalKey()) {
+#if defined _DEBUG || defined TDESKTOP_RELEASE_TEST_HARNESS
+		Test::PrepareFreshStartupDatabaseFixture();
+#endif // _DEBUG || TDESKTOP_RELEASE_TEST_HARNESS
 		AyuDatabase::initialize();
 	} else {
 		LOG(("[freshGram] Database disabled: local key persistence could not be verified."));

@@ -35,11 +35,12 @@
 #include "storage/storage_domain.h"
 
 #include <QtCore/QFileInfo>
-#include <QtCore/QRegularExpression>
+#include <QtCore/QSaveFile>
 
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <system_error>
 #include <thread>
 
@@ -286,6 +287,7 @@ std::atomic<bool> DatabaseReady = false;
 std::atomic<int> PurgeDays = 0;
 bool FinishLegacyMigrationPending = false;
 bool SnapshotImportPending = false;
+sqlite3 *LegacyStagedOn = nullptr;
 
 constexpr auto kBusyTimeoutMs = 5000;
 constexpr auto kSqliteBusy = 5;
@@ -606,19 +608,79 @@ void trimRevisions(const EditedMessage &message, int maxRevisions) {
 	return "./tdata/freshdata.sqlite.recovery_required";
 }
 
-[[nodiscard]] bool markRecoveryRequired() {
-	auto file = QFile(recoveryRequiredPath());
-	if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+[[nodiscard]] bool writeRecoveryState(
+		int index,
+		bool pendingRestore,
+		int pendingBackupIndex) {
+	if (index < 0) {
 		return false;
 	}
-	const auto written = file.write("recovery required\n");
-	file.close();
-	if (written != 18) {
+	const auto contents = QByteArray::fromStdString(
+		FreshDatabaseState::FormatRecoveryState(
+			index,
+			pendingRestore,
+			pendingBackupIndex));
+	if (contents.isEmpty()) {
+		return false;
+	}
+	auto file = QSaveFile(recoveryRequiredPath());
+	if (!file.open(QIODevice::WriteOnly)
+		|| !file.setPermissions(
+			QFileDevice::ReadOwner | QFileDevice::WriteOwner)
+		|| file.write(contents) != contents.size()
+		|| !file.commit()) {
 		return false;
 	}
 	if (!AyuUtils::RestrictFile(recoveryRequiredPath())) {
 		LOG(("[freshGram] Database recovery marker was written, but its "
-			"permissions could not be restricted."));
+				"permissions could not be restricted."));
+	}
+	return true;
+}
+
+[[nodiscard]] std::optional<FreshDatabaseState::RecoveryState>
+recoveryAttemptState() {
+	auto file = QFile(recoveryRequiredPath());
+	if (!file.open(QIODevice::ReadOnly)) {
+		return std::nullopt;
+	}
+	const auto contents = file.readAll();
+	return FreshDatabaseState::ParseRecoveryState(
+		std::string_view(contents.constData(), std::size_t(contents.size())));
+}
+
+[[nodiscard]] bool markRecoveryRequired() {
+	if (QFile::exists(recoveryRequiredPath())) {
+		return true;
+	}
+	return writeRecoveryState(0, false, -1);
+}
+
+struct RecoveryProgress {
+	int *nextIndex = nullptr;
+	bool *pendingRestore = nullptr;
+	int *pendingBackupIndex = nullptr;
+};
+
+bool RecordRecoveryState(
+		int index,
+		bool pendingRestore,
+		int pendingBackupIndex,
+		void *context) {
+	if (!writeRecoveryState(index, pendingRestore, pendingBackupIndex)) {
+		return false;
+	}
+	if (context) {
+		const auto progress = static_cast<RecoveryProgress*>(context);
+		if (progress->nextIndex) {
+			*progress->nextIndex = index;
+		}
+		if (progress->pendingRestore) {
+			*progress->pendingRestore = pendingRestore;
+		}
+		if (progress->pendingBackupIndex) {
+			*progress->pendingBackupIndex = pendingBackupIndex;
+		}
 	}
 	return true;
 }
@@ -716,18 +778,55 @@ struct Statement {
 
 void sealLegacyCopies(const QString &directory, const QString &pattern) {
 	for (const auto &info : QDir(directory).entryInfoList(QStringList() << pattern, QDir::Files)) {
-		if (const auto plain = FreshVault::ReadFile(info.absoluteFilePath())) {
-			auto name = info.completeBaseName();
-			if (name.startsWith(u"ayudata_"_q)) {
-				name = u"freshdata_"_q + name.mid(8);
-			}
-			const auto target = info.dir().filePath(name + ".enc");
-			if (FreshVault::WriteSealedFile(target, *plain)) {
-				QFile::remove(info.absoluteFilePath());
-				QFile::remove(info.absoluteFilePath() + "-wal");
-				QFile::remove(info.absoluteFilePath() + "-shm");
-			}
+		const auto sourcePath = info.absoluteFilePath().toUtf8();
+		const auto snapshot = FreshLegacyCopy::SnapshotFile(sourcePath.constData());
+		if (!snapshot.ok) {
+			LOG(("[freshGram] Could not snapshot legacy SQLite copy '%1': %2. "
+				"Source and sidecars are retained.")
+				.arg(info.absoluteFilePath())
+				.arg(QString::fromStdString(snapshot.error)));
+			continue;
 		}
+		const auto plain = QByteArray(
+			reinterpret_cast<const char*>(snapshot.bytes.data()),
+			qsizetype(snapshot.bytes.size()));
+		auto name = info.completeBaseName();
+		if (name.startsWith(u"ayudata_"_q)) {
+			name = u"freshdata_"_q + name.mid(8);
+		}
+		const auto target = info.dir().filePath(name + ".enc");
+		if (QFile::exists(target)) {
+			LOG(("[freshGram] Encrypted legacy copy already exists at '%1'; "
+				"source remains untouched.").arg(target));
+			continue;
+		}
+		if (!FreshVault::WriteSealedFile(target, plain)) {
+			LOG(("[freshGram] Could not seal legacy SQLite copy '%1'; "
+				"source remains untouched.").arg(info.absoluteFilePath()));
+			continue;
+		}
+		const auto reopened = FreshVault::ReadFile(target, true);
+		auto verifyError = std::string();
+		if (!reopened
+			|| *reopened != plain
+			|| !FreshLegacyCopy::VerifyImage(
+				snapshot.bytes.data(),
+				snapshot.bytes.size(),
+				verifyError)) {
+			LOG(("[freshGram] Encrypted legacy SQLite copy '%1' did not verify: %2. "
+				"Source remains untouched.")
+				.arg(target)
+				.arg(QString::fromStdString(
+					verifyError.empty() ? "round-trip mismatch" : verifyError)));
+			continue;
+		}
+		// The snapshot is stable even if a legacy writer is still active, but
+		// the caller cannot prove exclusive ownership of that source. Keep the
+		// original database and sidecars until a production restore verifies
+		// the replacement; never unlink a live or concurrently changing source.
+		LOG(("[freshGram] Sealed legacy SQLite copy '%1' was verified; "
+			"the source and sidecars remain until production restore verification.")
+			.arg(target));
 	}
 }
 
@@ -878,6 +977,9 @@ constexpr auto kCacheMaximum = qint64(128) * 1024 * 1024;
 }
 
 void setupConnection(sqlite3 *db) {
+	if (MemoryHandle != db) {
+		LegacyStagedOn = nullptr;
+	}
 	MemoryHandle = db;
 	const auto exec = [&](const char *sql) {
 		sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
@@ -941,16 +1043,6 @@ void checkMainFile() {
 	}
 }
 
-void execOrThrow(sqlite3 *db, const char *sql) {
-	char *error = nullptr;
-	const auto code = sqlite3_exec(db, sql, nullptr, nullptr, &error);
-	if (code != SQLITE_OK) {
-		const auto message = error ? std::string(error) : std::string(sqlite3_errmsg(db));
-		sqlite3_free(error);
-		throw std::runtime_error(message);
-	}
-}
-
 // Fills the new file from the attached old database in one transaction.
 // The transaction is deferred: an immediate one locks every attached schema
 // for writing, and the read-only old snapshot refuses that.
@@ -970,26 +1062,25 @@ void copyAttached(sqlite3 *db) {
 		.arg(result.milliseconds, 0, 'f', 0));
 }
 
-void stageSnapshot(QByteArray &plain) {
+void stageSnapshot(QByteArray &plain, bool &stagedLegacySource) {
 	const auto loaded = FreshVault::ReadFile(snapshotPath(), true);
 	if (!loaded || loaded->isEmpty()) {
 		throwSqlite(kSqliteNotADatabase);
 	}
 	plain = *loaded;
-	execOrThrow(MemoryHandle, "ATTACH DATABASE ':memory:' AS legacy");
-	const auto size = sqlite3_int64(plain.size());
-	// The old image is read in place, nothing of it is changed or copied.
-	const auto code = sqlite3_deserialize(
+	const auto result = FreshLegacyCopy::StageFromImage(
 		MemoryHandle,
-		"legacy",
-		reinterpret_cast<unsigned char*>(const_cast<char*>(plain.constData())),
-		size,
-		size,
-		SQLITE_DESERIALIZE_READONLY);
-	if (code != SQLITE_OK) {
-		auto ignored = std::string();
-		FreshLegacyCopy::DetachStaged(MemoryHandle, ignored);
-		throwSqlite(code);
+		reinterpret_cast<const unsigned char*>(plain.constData()),
+		std::size_t(plain.size()));
+	stagedLegacySource = result.attached;
+	if (result.attached) {
+		LegacyStagedOn = MemoryHandle;
+	}
+	if (!result.ok) {
+		if (result.sqliteCode) {
+			throwSqlite(result.sqliteCode);
+		}
+		throw std::runtime_error(result.error);
 	}
 }
 
@@ -1026,11 +1117,15 @@ void finishSnapshotImport() {
 	}
 }
 
-void stageLegacyFile() {
+void stageLegacyFile(bool &stagedLegacySource) {
 	const auto path = legacyPath().toUtf8();
 	const auto result = FreshLegacyCopy::StageFromFile(
 		MemoryHandle,
 		path.constData());
+	stagedLegacySource = result.attached;
+	if (result.attached) {
+		LegacyStagedOn = MemoryHandle;
+	}
 	if (!result.ok) {
 		throw std::runtime_error(result.error);
 	}
@@ -1068,6 +1163,14 @@ void prepareStorage() {
 	if (!MemoryHandle) {
 		throw std::runtime_error("The database handle is missing.");
 	}
+	if (LegacyStagedOn == MemoryHandle) {
+		auto error = std::string();
+		if (!FreshLegacyCopy::DetachStaged(MemoryHandle, error)) {
+			throw std::runtime_error(
+				"Could not detach the previous staged migration source: " + error);
+		}
+		LegacyStagedOn = nullptr;
+	}
 	const auto inspected = FreshDatabaseSchema::Inspect(
 		MemoryHandle,
 		kLatestVersion);
@@ -1095,13 +1198,6 @@ void prepareStorage() {
 	auto snapshot = QByteArray();
 	const auto snapshotStarted = std::chrono::steady_clock::now();
 	auto stagedLegacySource = false;
-	if (hasSnapshot) {
-		stageSnapshot(snapshot);
-		stagedLegacySource = true;
-	} else if (hasLegacy) {
-		stageLegacyFile();
-		stagedLegacySource = true;
-	}
 	const auto detachStagedSource = [&] {
 		if (!stagedLegacySource) {
 			return;
@@ -1112,8 +1208,16 @@ void prepareStorage() {
 				"Could not detach the staged migration source: " + error);
 		}
 		stagedLegacySource = false;
+		if (LegacyStagedOn == MemoryHandle) {
+			LegacyStagedOn = nullptr;
+		}
 	};
 	try {
+		if (hasSnapshot) {
+			stageSnapshot(snapshot, stagedLegacySource);
+		} else if (hasLegacy) {
+			stageLegacyFile(stagedLegacySource);
+		}
 		FreshMigrationStep::RunTransaction(
 			[&] { storage.begin_transaction(); },
 			[&] {
@@ -1205,7 +1309,34 @@ void initialize() {
 
 	auto retriedBusy = false;
 	auto restoreIndex = 0;
+	auto pendingRestore = false;
+	auto pendingBackupIndex = -1;
+	auto recoveryProgress = RecoveryProgress{
+		.nextIndex = &restoreIndex,
+		.pendingRestore = &pendingRestore,
+		.pendingBackupIndex = &pendingBackupIndex,
+	};
+	const auto abandonPendingRestore = [&] {
+		if (!pendingRestore) {
+			return true;
+		}
+		if (!writeRecoveryState(restoreIndex, false, -1)) {
+			return false;
+		}
+		pendingRestore = false;
+		pendingBackupIndex = -1;
+		return true;
+	};
 	if (QFile::exists(recoveryRequiredPath())) {
+		const auto savedState = recoveryAttemptState();
+		if (!savedState) {
+			LOG(("[freshGram] Database recovery state is malformed; "
+				"storage stays closed and all sources remain untouched."));
+			return;
+		}
+		restoreIndex = savedState->nextBackupIndex;
+		pendingRestore = savedState->pendingRestore;
+		pendingBackupIndex = savedState->pendingBackupIndex;
 		// A previous process failed while the database handle was open. Move
 		// its files aside only now, then attempt a verified backup. If there is
 		// no backup, leave the marker and fail closed on every later start.
@@ -1214,7 +1345,23 @@ void initialize() {
 			return;
 		}
 		QFile::remove(brokenPath());
-		if (!FreshDatabaseBackup::restore(restoreIndex)) {
+		if (pendingRestore
+			&& !FreshDatabaseState::MayResumePendingRestore(
+				pendingRestore,
+				FreshDatabaseBackup::verifyRestored())) {
+			restoreIndex = FreshDatabaseState::RecoveryIndexForRetry(
+				*savedState,
+				false);
+			if (!abandonPendingRestore()) {
+				LOG(("[freshGram] Database recovery state could not reject the "
+					"missing or invalid pending restore."));
+				return;
+			}
+		}
+		if (!pendingRestore && !FreshDatabaseBackup::restore(
+				restoreIndex,
+				RecordRecoveryState,
+				&recoveryProgress)) {
 			LOG(("[freshGram] Database recovery has no verified backup; storage stays closed."));
 			return;
 		}
@@ -1293,6 +1440,11 @@ void initialize() {
 					if (!markRecoveryRequired()) {
 						LOG(("[freshGram] Database recovery marker could not be written; source files remain untouched."));
 					}
+					if (!abandonPendingRestore()) {
+						LOG(("[freshGram] Database recovery could not advance past "
+							"the failed pending restore."));
+						break;
+					}
 					if (FreshDatabaseState::AfterCorruption(
 							true,
 							false,
@@ -1310,7 +1462,15 @@ void initialize() {
 					LOG(("[freshGram] Database recovery could not preserve the current files."));
 					break;
 				}
-				const auto restored = FreshDatabaseBackup::restore(restoreIndex);
+				if (!abandonPendingRestore()) {
+					LOG(("[freshGram] Database recovery could not advance past "
+						"the failed pending restore."));
+					break;
+				}
+				const auto restored = FreshDatabaseBackup::restore(
+					restoreIndex,
+					RecordRecoveryState,
+					&recoveryProgress);
 				const auto action = FreshDatabaseState::AfterCorruption(
 					false,
 					preserved,
@@ -1322,9 +1482,17 @@ void initialize() {
 					break;
 				}
 			}
+			if (!abandonPendingRestore()) {
+				LOG(("[freshGram] Database recovery could not clear the pending "
+					"restore after initialization failed."));
+			}
 			break;
 		} catch (const std::exception &ex) {
 			LOG(("[freshGram] Database initialization failed: %1").arg(ex.what()));
+			if (!abandonPendingRestore()) {
+				LOG(("[freshGram] Database recovery could not clear the pending "
+					"restore after initialization failed."));
+			}
 			break;
 		}
 	}

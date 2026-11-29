@@ -1,0 +1,32 @@
+#pragma once
+
+#include <type_traits>
+#include <utility>
+
+namespace gsl {
+
+template<typename Callback>
+class final_action {
+public:
+	explicit final_action(Callback callback)
+	: _callback(std::move(callback)) {
+	}
+
+	final_action(const final_action &) = delete;
+	final_action &operator=(const final_action &) = delete;
+
+	~final_action() {
+		_callback();
+	}
+
+private:
+	Callback _callback;
+};
+
+template<typename Callback>
+[[nodiscard]] auto finally(Callback &&callback) {
+	return final_action<std::decay_t<Callback>>(
+		std::forward<Callback>(callback));
+}
+
+} // namespace gsl
