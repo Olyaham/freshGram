@@ -7,6 +7,22 @@
 
 namespace FreshSettingsAttach {
 
+class Authorization {
+public:
+	void invalidate() {
+		_mayWrite = false;
+	}
+	void authorize() {
+		_mayWrite = true;
+	}
+	[[nodiscard]] bool mayWrite() const {
+		return _mayWrite;
+	}
+
+private:
+	bool _mayWrite = false;
+};
+
 // Build replacement state off to the side. The caller commits it only after
 // every value has been deserialized successfully.
 template <typename Prepare>
@@ -20,6 +36,21 @@ template <typename Prepare>
 	} catch (...) {
 		return std::nullopt;
 	}
+}
+
+template <typename Prepare, typename Commit>
+[[nodiscard]] bool TryAttach(
+		Authorization &authorization,
+		Prepare &&prepare,
+		Commit &&commit) {
+	authorization.invalidate();
+	auto staged = TryPrepare(std::forward<Prepare>(prepare));
+	if (!staged) {
+		return false;
+	}
+	std::forward<Commit>(commit)(std::move(*staged));
+	authorization.authorize();
+	return true;
 }
 
 } // namespace FreshSettingsAttach

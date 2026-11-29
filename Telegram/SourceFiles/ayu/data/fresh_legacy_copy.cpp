@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <exception>
 #include <set>
 #include <string>
 #include <vector>
@@ -63,6 +64,117 @@ struct Column {
 	}
 	sqlite3_finalize(statement);
 	return result;
+}
+
+[[nodiscard]] std::string SqliteError(sqlite3 *db, const char *operation) {
+	return std::string(operation) + ": " + sqlite3_errmsg(db);
+}
+
+[[nodiscard]] bool Exec(
+		sqlite3 *db,
+		const char *sql,
+		std::string &error) {
+	char *message = nullptr;
+	if (sqlite3_exec(db, sql, nullptr, nullptr, &message) == SQLITE_OK) {
+		return true;
+	}
+	error = message ? message : sqlite3_errmsg(db);
+	sqlite3_free(message);
+	return false;
+}
+
+class AttachedLegacy {
+public:
+	explicit AttachedLegacy(sqlite3 *db) : _db(db) {
+	}
+
+	~AttachedLegacy() {
+		if (_attached) {
+			sqlite3_exec(_db, "DETACH DATABASE legacy", nullptr, nullptr, nullptr);
+		}
+	}
+
+	[[nodiscard]] bool Attach(std::string &error) {
+		if (!Exec(_db, "ATTACH DATABASE ':memory:' AS legacy", error)) {
+			return false;
+		}
+		_attached = true;
+		return true;
+	}
+
+private:
+	sqlite3 *_db = nullptr;
+	bool _attached = false;
+};
+
+class ReadOnlySource {
+public:
+	~ReadOnlySource() {
+		if (_db) {
+			sqlite3_close(_db);
+		}
+	}
+
+	[[nodiscard]] bool Open(const char *path, std::string &error) {
+		const auto code = sqlite3_open_v2(
+			path,
+			&_db,
+			SQLITE_OPEN_READONLY,
+			nullptr);
+		if (code == SQLITE_OK) {
+			return true;
+		}
+		error = _db
+			? SqliteError(_db, "Could not open legacy database read-only")
+			: "Could not allocate the legacy database handle";
+		return false;
+	}
+
+	[[nodiscard]] sqlite3 *get() const {
+		return _db;
+	}
+
+private:
+	sqlite3 *_db = nullptr;
+};
+
+[[nodiscard]] bool CopyDatabase(
+		sqlite3 *destination,
+		sqlite3 *source,
+		std::string &error) {
+	auto backup = sqlite3_backup_init(
+		destination,
+		"legacy",
+		source,
+		"main");
+	if (!backup) {
+		error = SqliteError(destination, "Could not stage legacy database");
+		return false;
+	}
+	auto code = SQLITE_OK;
+	const auto deadline = Clock::now() + std::chrono::seconds(5);
+	while (true) {
+		code = sqlite3_backup_step(backup, 256);
+		if (code == SQLITE_DONE) {
+			break;
+		} else if (code == SQLITE_OK) {
+			continue;
+		} else if ((code == SQLITE_BUSY || code == SQLITE_LOCKED)
+			&& Clock::now() < deadline) {
+			sqlite3_sleep(10);
+			continue;
+		}
+		break;
+	}
+	const auto finish = sqlite3_backup_finish(backup);
+	if (code != SQLITE_DONE) {
+		error = SqliteError(destination, "Could not stage legacy database");
+		return false;
+	} else if (finish != SQLITE_OK) {
+		error = SqliteError(destination, "Could not finish legacy database staging");
+		return false;
+	}
+	return true;
 }
 
 // What a column that is required gets when the old row has nothing for it.
@@ -149,6 +261,85 @@ Result Run(
 	result.milliseconds = std::chrono::duration<double, std::milli>(
 		Clock::now() - started).count();
 	return result;
+}
+
+Result RunAndCommit(
+		sqlite3 *db,
+		const char *schema,
+		int schemaVersion,
+		FreshMigrationV4::OpenEnvelope openEnvelope) {
+	auto result = Result();
+	if (!Exec(db, "BEGIN", result.error)) {
+		return result;
+	}
+	try {
+		result = Run(db, schema, openEnvelope);
+		if (!result.ok) {
+			sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+			return result;
+		}
+		auto statement = static_cast<sqlite3_stmt *>(nullptr);
+		auto code = sqlite3_prepare_v2(
+			db,
+			"INSERT OR REPLACE INTO main.SchemaVersion (id, version) "
+			"VALUES (1, ?1)",
+			-1,
+			&statement,
+			nullptr);
+		if (code == SQLITE_OK) {
+			code = sqlite3_bind_int(statement, 1, schemaVersion);
+		}
+		if (code == SQLITE_OK) {
+			code = sqlite3_step(statement);
+			if (code == SQLITE_DONE) {
+				code = SQLITE_OK;
+			}
+		}
+		sqlite3_finalize(statement);
+		if (code != SQLITE_OK) {
+			result.ok = false;
+			result.error = SqliteError(db, "Could not update the schema version");
+			sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+			return result;
+		}
+		if (!Exec(db, "COMMIT", result.error)) {
+			result.ok = false;
+			sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+			return result;
+		}
+		return result;
+	} catch (const std::exception &exception) {
+		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+		result.ok = false;
+		result.error = exception.what();
+		return result;
+	} catch (...) {
+		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+		result.ok = false;
+		result.error = "Unexpected exception while importing legacy database";
+		return result;
+	}
+}
+
+Result RunFromFile(
+		sqlite3 *db,
+		const char *sourcePath,
+		int schemaVersion,
+		FreshMigrationV4::OpenEnvelope openEnvelope) {
+	auto result = Result();
+	auto source = ReadOnlySource();
+	if (!source.Open(sourcePath, result.error)) {
+		return result;
+	}
+	sqlite3_busy_timeout(source.get(), 5000);
+	auto attached = AttachedLegacy(db);
+	if (!attached.Attach(result.error)) {
+		return result;
+	}
+	if (!CopyDatabase(db, source.get(), result.error)) {
+		return result;
+	}
+	return RunAndCommit(db, "legacy", schemaVersion, openEnvelope);
 }
 
 } // namespace FreshLegacyCopy

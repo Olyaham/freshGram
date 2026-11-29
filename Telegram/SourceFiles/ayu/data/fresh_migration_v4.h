@@ -24,6 +24,13 @@ struct Result {
 	std::string error;
 };
 
+// Read-only validation that runs before schema synchronization or migrations.
+[[nodiscard]] bool Preflight(
+	sqlite3 *db,
+	const char *schema,
+	OpenEnvelope openEnvelope,
+	std::string &error);
+
 // Copies the wide message tables into the compact tables in main. Historical
 // row envelopes are authenticated and decrypted before they are copied.
 // Secret-chat envelopes are authenticated but left sealed for SecretManager.

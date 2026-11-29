@@ -52,7 +52,7 @@ namespace {
 
 constexpr auto kMaxSettingsSize = std::uintmax_t(2) * 1024 * 1024;
 
-bool AccountsAttached = false;
+FreshSettingsAttach::Authorization AccountsAttached;
 
 QString getAccountsPath() {
 	return cWorkingDir() + u"tdata/fresh_accounts.enc"_q;
@@ -636,6 +636,7 @@ void AyuSettings::applyForcedGhost() {
 }
 
 void AyuSettings::attachVault() {
+	AccountsAttached.invalidate();
 	if (!FreshVault::HasKey()) {
 		return;
 	}
@@ -651,94 +652,97 @@ void AyuSettings::attachVault() {
 			std::optional<PluginsProxy> pluginsProxy;
 			std::optional<std::vector<PluginsProxy>> pluginsProxyList;
 		};
-		auto staged = FreshSettingsAttach::TryPrepare([&] {
-			const auto p = json::parse(bytes->constBegin(), bytes->constEnd());
-			if (!p.is_object()) {
-				throw std::runtime_error("sealed accounts data is not an object");
-			}
-			auto result = StagedAccounts();
-			if (p.contains("ghostModeSettings")) {
-				if (!p["ghostModeSettings"].is_object()) {
-					throw std::runtime_error("ghostModeSettings is not an object");
+		const auto attached = FreshSettingsAttach::TryAttach(
+			AccountsAttached,
+			[&] {
+				const auto p = json::parse(bytes->constBegin(), bytes->constEnd());
+				if (!p.is_object()) {
+					throw std::runtime_error("sealed accounts data is not an object");
 				}
-				for (auto &[key, value] : p["ghostModeSettings"].items()) {
-					size_t consumed = 0;
-					const auto id = std::stoull(key, &consumed);
-					if (consumed != key.size() || !value.is_object()) {
-						throw std::runtime_error("invalid ghost account entry");
+				auto result = StagedAccounts();
+				if (p.contains("ghostModeSettings")) {
+					if (!p["ghostModeSettings"].is_object()) {
+						throw std::runtime_error("ghostModeSettings is not an object");
 					}
-					result.ghosts[uint64(id)] = ReadGhostModeSettingsData(value);
+					for (auto &[key, value] : p["ghostModeSettings"].items()) {
+						size_t consumed = 0;
+						const auto id = std::stoull(key, &consumed);
+						if (consumed != key.size() || !value.is_object()) {
+							throw std::runtime_error("invalid ghost account entry");
+						}
+						result.ghosts[uint64(id)] = ReadGhostModeSettingsData(value);
+					}
 				}
-			}
-			if (p.contains("shadowBanIds")) {
-				if (!p["shadowBanIds"].is_array()) {
-					throw std::runtime_error("shadowBanIds is not an array");
+				if (p.contains("shadowBanIds")) {
+					if (!p["shadowBanIds"].is_array()) {
+						throw std::runtime_error("shadowBanIds is not an array");
+					}
+					result.shadowBanIds = p["shadowBanIds"].get<
+						std::unordered_set<int64>>();
 				}
-				result.shadowBanIds = p["shadowBanIds"].get<
-					std::unordered_set<int64>>();
-			}
-			if (p.contains("pluginsProxy")) {
-				if (!p["pluginsProxy"].is_object()) {
-					throw std::runtime_error("pluginsProxy is not an object");
+				if (p.contains("pluginsProxy")) {
+					if (!p["pluginsProxy"].is_object()) {
+						throw std::runtime_error("pluginsProxy is not an object");
+					}
+					result.pluginsProxy = p["pluginsProxy"].get<PluginsProxy>();
 				}
-				result.pluginsProxy = p["pluginsProxy"].get<PluginsProxy>();
-			}
-			if (p.contains("pluginsProxyList")) {
-				if (!p["pluginsProxyList"].is_array()) {
-					throw std::runtime_error("pluginsProxyList is not an array");
+				if (p.contains("pluginsProxyList")) {
+					if (!p["pluginsProxyList"].is_array()) {
+						throw std::runtime_error("pluginsProxyList is not an array");
+					}
+					result.pluginsProxyList = p["pluginsProxyList"].get<
+						std::vector<PluginsProxy>>();
 				}
-				result.pluginsProxyList = p["pluginsProxyList"].get<
-					std::vector<PluginsProxy>>();
-			}
-			return result;
-		});
-		if (!staged) {
+				return result;
+			},
+			[&](StagedAccounts &&staged) {
+				const auto applyGhost = [](GhostModeAccountSettings &target, const auto &source) {
+					target._sendReadMessages = source.sendReadMessages;
+					target._sendReadStories = source.sendReadStories;
+					target._sendOnlinePackets = source.sendOnlinePackets;
+					target._sendUploadProgress = source.sendUploadProgress;
+					target._sendOfflinePacketAfterOnline = source.sendOfflinePacketAfterOnline;
+					target._markReadAfterAction = source.markReadAfterAction;
+					target._useScheduledMessages = source.useScheduledMessages;
+					target._sendWithoutSound = source.sendWithoutSound;
+					target._suggestGhostModeBeforeViewingStory = source.suggestGhostModeBeforeViewingStory;
+					target._sendReadMessagesLocked = source.sendReadMessagesLocked;
+					target._sendReadStoriesLocked = source.sendReadStoriesLocked;
+					target._sendOnlinePacketsLocked = source.sendOnlinePacketsLocked;
+					target._sendUploadProgressLocked = source.sendUploadProgressLocked;
+					target._sendOfflinePacketAfterOnlineLocked = source.sendOfflinePacketAfterOnlineLocked;
+					target._useScheduledMessagesLocked = source.useScheduledMessagesLocked;
+					target._markReadAfterActionLocked = source.markReadAfterActionLocked;
+				};
+				for (const auto &[id, account] : staged.ghosts) {
+					const auto existing = settings._ghostAccounts.find(id);
+					if (existing == settings._ghostAccounts.end()) {
+						auto created = std::make_unique<GhostModeAccountSettings>();
+						applyGhost(*created, account);
+						settings._ghostAccounts.emplace(id, std::move(created));
+					} else {
+						applyGhost(*existing->second, account);
+					}
+				}
+				if (staged.shadowBanIds) {
+					settings._shadowBanIds.swap(*staged.shadowBanIds);
+				}
+				if (staged.pluginsProxy) {
+					settings._pluginsProxy = std::move(*staged.pluginsProxy);
+				}
+				if (staged.pluginsProxyList) {
+					settings._pluginsProxyList = std::move(*staged.pluginsProxyList);
+				}
+			});
+		if (!attached) {
 			LOG(("freshGram settings: failed to parse the sealed accounts data"));
 			return;
 		}
-		const auto applyGhost = [](GhostModeAccountSettings &target, const auto &source) {
-			target._sendReadMessages = source.sendReadMessages;
-			target._sendReadStories = source.sendReadStories;
-			target._sendOnlinePackets = source.sendOnlinePackets;
-			target._sendUploadProgress = source.sendUploadProgress;
-			target._sendOfflinePacketAfterOnline = source.sendOfflinePacketAfterOnline;
-			target._markReadAfterAction = source.markReadAfterAction;
-			target._useScheduledMessages = source.useScheduledMessages;
-			target._sendWithoutSound = source.sendWithoutSound;
-			target._suggestGhostModeBeforeViewingStory = source.suggestGhostModeBeforeViewingStory;
-			target._sendReadMessagesLocked = source.sendReadMessagesLocked;
-			target._sendReadStoriesLocked = source.sendReadStoriesLocked;
-			target._sendOnlinePacketsLocked = source.sendOnlinePacketsLocked;
-			target._sendUploadProgressLocked = source.sendUploadProgressLocked;
-			target._sendOfflinePacketAfterOnlineLocked = source.sendOfflinePacketAfterOnlineLocked;
-			target._useScheduledMessagesLocked = source.useScheduledMessagesLocked;
-			target._markReadAfterActionLocked = source.markReadAfterActionLocked;
-		};
-		for (const auto &[id, account] : staged->ghosts) {
-			const auto existing = settings._ghostAccounts.find(id);
-			if (existing == settings._ghostAccounts.end()) {
-				auto created = std::make_unique<GhostModeAccountSettings>();
-				applyGhost(*created, account);
-				settings._ghostAccounts.emplace(id, std::move(created));
-			} else {
-				applyGhost(*existing->second, account);
-			}
-		}
-		if (staged->shadowBanIds) {
-			settings._shadowBanIds.swap(*staged->shadowBanIds);
-		}
-		if (staged->pluginsProxy) {
-			settings._pluginsProxy = std::move(*staged->pluginsProxy);
-		}
-		if (staged->pluginsProxyList) {
-			settings._pluginsProxyList = std::move(*staged->pluginsProxyList);
-		}
-		AccountsAttached = true;
 	} else if (QFile::exists(path)) {
 		LOG(("freshGram settings: could not read the sealed accounts data"));
 		return;
 	} else {
-		AccountsAttached = true;
+		AccountsAttached.authorize();
 	}
 	applyForcedGhost();
 	save();
@@ -749,7 +753,7 @@ void AyuSettings::save() {
 	json p = settings;
 
 	auto strip = settings._accountsVaulted;
-	if (AccountsAttached) {
+	if (AccountsAttached.mayWrite()) {
 		const auto sealed = json{
 			{ "ghostModeSettings", p["ghostModeSettings"] },
 			{ "shadowBanIds", p["shadowBanIds"] },

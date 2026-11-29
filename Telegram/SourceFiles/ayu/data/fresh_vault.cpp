@@ -116,23 +116,46 @@ bool Unseal(
 	return true;
 }
 
-bool WriteFile(const QString &path, const QByteArray &plain) {
+namespace {
+
+enum class AtomicWriteStatus {
+	Failed,
+	Committed,
+	CommittedPermissionsUnrestricted,
+};
+
+[[nodiscard]] AtomicWriteStatus WriteFileAtomically(
+		const QString &path,
+		const QByteArray &plain) {
 	const auto bytes = Seal(plain);
 	if (bytes.isEmpty()) {
-		return false;
+		return AtomicWriteStatus::Failed;
 	}
 	auto file = QSaveFile(path);
 	if (!file.open(QIODevice::WriteOnly)) {
-		return false;
+		return AtomicWriteStatus::Failed;
 	}
 	if (!file.setPermissions(
 			QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
-		return false;
+		return AtomicWriteStatus::Failed;
 	}
 	if (file.write(bytes) != bytes.size() || !file.commit()) {
-		return false;
+		return AtomicWriteStatus::Failed;
 	}
-	return AyuUtils::RestrictFile(path);
+	return AyuUtils::RestrictFile(path)
+		? AtomicWriteStatus::Committed
+		: AtomicWriteStatus::CommittedPermissionsUnrestricted;
+}
+
+} // namespace
+
+bool WriteFile(const QString &path, const QByteArray &plain) {
+	const auto result = WriteFileAtomically(path, plain);
+	if (result == AtomicWriteStatus::CommittedPermissionsUnrestricted) {
+		LOG(("freshGram: encrypted file was committed, but its permissions "
+			"could not be restricted."));
+	}
+	return result == AtomicWriteStatus::Committed;
 }
 
 bool WipeFile(const QString &path) {
@@ -294,7 +317,12 @@ bool WriteCompressedFile(const QString &path, const unsigned char *data, qint64 
 	if (file.write(tail) != tail.size() || !file.commit()) {
 		return false;
 	}
-	return AyuUtils::RestrictFile(path);
+	if (!AyuUtils::RestrictFile(path)) {
+		LOG(("freshGram: compressed file was committed, but its permissions "
+			"could not be restricted."));
+		return false;
+	}
+	return true;
 }
 
 std::optional<QByteArray> ReadFile(const QString &path, bool requireSealed) {
@@ -309,11 +337,16 @@ std::optional<QByteArray> ReadFile(const QString &path, bool requireSealed) {
 		if (!OpenLegacyMedia(path, bytes, plain)) {
 			return std::nullopt;
 		}
-		// Rewrite only after authentication. A failed atomic write leaves the
-		// original FGV file intact, while this read can still use plaintext.
-		if (!WriteFile(path, plain)) {
+		// Rewrite only after authentication. The status distinguishes a failed
+		// commit, which keeps the source, from a post-commit permission failure.
+		const auto rewritten = WriteFileAtomically(path, plain);
+		if (rewritten == AtomicWriteStatus::Failed) {
 			LOG(("freshGram: authenticated legacy FGV media could not be "
-				"rewritten; the original file was retained."));
+				"rewritten; the source was retained."));
+		} else if (rewritten
+			== AtomicWriteStatus::CommittedPermissionsUnrestricted) {
+			LOG(("freshGram: authenticated legacy FGV media was rewritten, "
+				"but its permissions could not be restricted."));
 		}
 		return plain;
 	} else if (IsCompressed(bytes)) {

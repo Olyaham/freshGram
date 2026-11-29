@@ -6,6 +6,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -25,6 +26,7 @@ struct Settings {
 
 void TestSettingsAttach() {
 	auto live = Settings();
+	auto authorization = FreshSettingsAttach::Authorization();
 	auto prepare = [&](bool injectFailure) {
 		auto staged = Settings();
 		staged.ghostMode = 9;
@@ -37,27 +39,31 @@ void TestSettingsAttach() {
 		return staged;
 	};
 
-	const auto failed = FreshSettingsAttach::TryPrepare(
-		[&] { return prepare(true); });
-	Require(!failed, "CFG-01 fault injection should reject the staged update");
-	Require(
-		live.ghostMode == 1
-			&& live.shadowBanCount == 2
-			&& live.proxy == "old-proxy"
-			&& live.proxyList == std::vector<int>({ 1, 2 }),
-		"CFG-01 partial account data changed live settings");
-
-	const auto ready = FreshSettingsAttach::TryPrepare(
-		[&] { return prepare(false); });
-	Require(ready.has_value(), "CFG-02 valid account data should stage");
-	live = std::move(*ready);
+	const auto attach = [&](bool injectFailure) {
+		return FreshSettingsAttach::TryAttach(
+			authorization,
+			[&] { return prepare(injectFailure); },
+			[&](Settings &&staged) { live = std::move(staged); });
+	};
+	Require(attach(false), "CFG-02 valid account data should attach");
+	Require(authorization.mayWrite(), "CFG-02 successful attach must authorize writes");
 	Require(
 		live.ghostMode == 9
 			&& live.shadowBanCount == 8
 			&& live.proxy == "new-proxy"
 			&& live.proxyList == std::vector<int>({ 7, 8 }),
 		"CFG-02 staged account data was not committed as one update");
-	std::cout << "PASS CFG-01/02 atomic settings staging\n";
+	Require(!attach(true), "CFG-01 fault injection should reject re-attach");
+	Require(
+		!authorization.mayWrite(),
+		"CFG-01 failed re-attach retained stale write authorization");
+	Require(
+		live.ghostMode == 9
+			&& live.shadowBanCount == 8
+			&& live.proxy == "new-proxy"
+			&& live.proxyList == std::vector<int>({ 7, 8 }),
+		"CFG-01 failed re-attach partially changed live settings");
+	std::cout << "PASS CFG-01/02 attach authorization lifecycle\n";
 }
 
 struct FakeRestoredItem {

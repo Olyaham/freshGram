@@ -12,6 +12,7 @@
 #include "ayu/data/fresh_encrypted_vfs.h"
 #include "ayu/data/fresh_legacy_copy.h"
 #include "ayu/data/fresh_database_state.h"
+#include "ayu/data/fresh_migration_step.h"
 #include "ayu/data/fresh_migration_v4.h"
 #include "ayu/data/fresh_vault.h"
 #include "ayu/utils/file_perms.h"
@@ -32,7 +33,6 @@
 #include "main/main_domain.h"
 #include "storage/storage_domain.h"
 
-#include <QtCore/QDateTime>
 #include <QtCore/QFileInfo>
 #include <QtCore/QRegularExpression>
 
@@ -612,7 +612,14 @@ void trimRevisions(const EditedMessage &message, int maxRevisions) {
 	}
 	const auto written = file.write("recovery required\n");
 	file.close();
-	return written == 18 && AyuUtils::RestrictFile(recoveryRequiredPath());
+	if (written != 18) {
+		return false;
+	}
+	if (!AyuUtils::RestrictFile(recoveryRequiredPath())) {
+		LOG(("[freshGram] Database recovery marker was written, but its "
+			"permissions could not be restricted."));
+	}
+	return true;
 }
 
 [[nodiscard]] bool renameDatabaseFiles(const QString &suffix, bool withMainFile) {
@@ -630,7 +637,10 @@ void trimRevisions(const EditedMessage &message, int maxRevisions) {
 			if (!QFile::rename(from, to)) {
 				return false;
 			}
-			AyuUtils::RestrictFile(to);
+			if (!AyuUtils::RestrictFile(to)) {
+				LOG(("[freshGram] Database files were preserved, but their "
+					"permissions could not be restricted: %1").arg(to));
+			}
 		}
 	}
 	QFile::remove(dirtyPath());
@@ -641,17 +651,11 @@ void copyDatabaseFiles(const QString &suffix) {
 	if (QFile::exists(snapshotPath())) {
 		const auto to = QString("./tdata/freshdata_%1.enc").arg(suffix);
 		if (QFile::copy(snapshotPath(), to)) {
-			AyuUtils::RestrictFile(to);
+			if (!AyuUtils::RestrictFile(to)) {
+				LOG(("[freshGram] Database backup was copied, but its permissions "
+					"could not be restricted: %1").arg(to));
+			}
 		}
-	}
-}
-
-// The copy of the snapshot before the compact tables is only needed for a while.
-void pruneMigrationBackup() {
-	const auto path = QString("./tdata/freshdata_premigration_v4.enc");
-	const auto info = QFileInfo(path);
-	if (info.exists() && info.lastModified().daysTo(QDateTime::currentDateTime()) >= 14) {
-		QFile::remove(path);
 	}
 }
 
@@ -734,6 +738,59 @@ void finishLegacyMigration() {
 	sealLegacyCopies("./tdata/fresh_backups", "freshdata_*.db");
 }
 
+[[nodiscard]] int currentSchemaVersion() {
+	auto exists = Statement(
+		"SELECT count(*) FROM main.sqlite_master "
+		"WHERE type = 'table' AND name = 'SchemaVersion'");
+	if (!exists.next()) {
+		throw std::runtime_error("Could not inspect the database schema version.");
+	}
+	if (!exists.value(0)) {
+		return 0;
+	}
+	auto version = Statement(
+		"SELECT version FROM main.SchemaVersion WHERE id = 1");
+	if (!version.next()) {
+		return 0;
+	}
+	const auto value = version.value(0);
+	if (value < 0 || value > kLatestVersion) {
+		throw std::runtime_error(
+			"Unsupported database schema version: "
+			+ std::to_string(value));
+	}
+	return int(value);
+}
+
+[[nodiscard]] bool hasDestructiveSchemaChanges() {
+	for (const auto &entry : storage.sync_schema_simulate(true)) {
+		switch (entry.second) {
+		case sync_schema_result::old_columns_removed:
+		case sync_schema_result::new_columns_added_and_old_columns_removed:
+		case sync_schema_result::dropped_and_recreated:
+			return true;
+		default:
+			break;
+		}
+	}
+	return false;
+}
+
+void preflightBeforeSchemaSync(bool migrationPending) {
+	if (!migrationPending && !hasDestructiveSchemaChanges()) {
+		return;
+	}
+	auto error = std::string();
+	if (!FreshMigrationV4::Preflight(
+			MemoryHandle,
+			"main",
+			OpenLegacyEnvelope,
+			error)) {
+		throw std::runtime_error(
+			"Database migration preflight failed: " + error);
+	}
+}
+
 }
 
 namespace AyuMigrations {
@@ -803,24 +860,22 @@ void runMigrations(decltype(storage) &storage) {
 				"Missing database migration for version "
 				+ std::to_string(v));
 		}
-		try {
-			LOG(("Migration for version: %1").arg(v));
-			storage.begin_transaction();
-
-			migration->second(storage);
-
-			storage.update_all(set(c(&SchemaVersion::version) = v), where(c(&SchemaVersion::id) == 1));
-			storage.commit();
-			LOG(("Applied migration for version: %1.").arg(v));
-		} catch (...) {
-			try {
-				storage.rollback();
-			} catch (...) {
-			}
-			LOG(("Failed to apply migration for version: %1.").arg(v));
-			AyuDatabase::backupCurrentDatabase();
-			throw;
-		}
+		LOG(("Migration for version: %1").arg(v));
+		FreshMigrationStep::Run(
+			[&] { storage.begin_transaction(); },
+			[&] { migration->second(storage); },
+			[&] {
+				storage.update_all(
+					set(c(&SchemaVersion::version) = v),
+					where(c(&SchemaVersion::id) == 1));
+			},
+			[&] { storage.commit(); },
+			[&] { storage.rollback(); },
+			[&] {
+				LOG(("Failed to apply migration for version: %1.").arg(v));
+				AyuDatabase::backupCurrentDatabase();
+			});
+		LOG(("Applied migration for version: %1.").arg(v));
 	}
 }
 
@@ -926,23 +981,13 @@ void execOrThrow(sqlite3 *db, const char *sql) {
 // The transaction is deferred: an immediate one locks every attached schema
 // for writing, and the read-only old snapshot refuses that.
 void copyAttached(sqlite3 *db) {
-	execOrThrow(db, "BEGIN");
-	const auto result = FreshLegacyCopy::Run(
+	const auto result = FreshLegacyCopy::RunAndCommit(
 		db,
 		"legacy",
+		kLatestVersion,
 		OpenLegacyEnvelope);
 	if (!result.ok) {
-		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
 		throw std::runtime_error(result.error);
-	}
-	try {
-		const auto version = QString("INSERT OR REPLACE INTO SchemaVersion (id, version) VALUES (1, %1)")
-			.arg(kLatestVersion).toUtf8();
-		execOrThrow(db, version.constData());
-		execOrThrow(db, "COMMIT");
-	} catch (...) {
-		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
-		throw;
 	}
 	LOG(("[freshGram] Database: imported %1 deleted and %2 edited messages and %3 other rows in %4 ms.")
 		.arg(result.deleted)
@@ -998,8 +1043,12 @@ void finishSnapshotImport() {
 		target = QString("./tdata/freshdata_premigration_v4_%1.enc")
 			.arg(base::unixtime::now());
 	}
+	// Keep source snapshots; age alone does not prove import completeness.
 	if (QFile::rename(snapshotPath(), target)) {
-		AyuUtils::RestrictFile(target);
+		if (!AyuUtils::RestrictFile(target)) {
+			LOG(("[freshGram] Database snapshot was imported and retained, but "
+				"its permissions could not be restricted: %1").arg(target));
+		}
 	} else {
 		LOG(("[freshGram] Database: imported snapshot remains in place."));
 	}
@@ -1007,29 +1056,15 @@ void finishSnapshotImport() {
 
 void importLegacyFile() {
 	const auto started = std::chrono::steady_clock::now();
-	{
-		// The old file may keep its changes in the log, this puts them together.
-		sqlite3 *legacy = nullptr;
-		const auto path = legacyPath().toUtf8();
-		if (sqlite3_open_v2(path.constData(), &legacy, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
-			const auto code = legacy ? sqlite3_extended_errcode(legacy) : SQLITE_CANTOPEN;
-			sqlite3_close(legacy);
-			throwSqlite(code);
-		}
-		sqlite3_busy_timeout(legacy, kBusyTimeoutMs);
-		sqlite3_exec(legacy, "PRAGMA journal_mode = DELETE", nullptr, nullptr, nullptr);
-		sqlite3_close(legacy);
+	const auto path = legacyPath().toUtf8();
+	const auto result = FreshLegacyCopy::RunFromFile(
+		MemoryHandle,
+		path.constData(),
+		kLatestVersion,
+		OpenLegacyEnvelope);
+	if (!result.ok) {
+		throw std::runtime_error(result.error);
 	}
-	const auto attach = QString("ATTACH DATABASE '%1' AS legacy")
-		.arg(legacyPath().replace('\'', "''")).toUtf8();
-	execOrThrow(MemoryHandle, attach.constData());
-	try {
-		copyAttached(MemoryHandle);
-	} catch (...) {
-		sqlite3_exec(MemoryHandle, "DETACH DATABASE legacy", nullptr, nullptr, nullptr);
-		throw;
-	}
-	sqlite3_exec(MemoryHandle, "DETACH DATABASE legacy", nullptr, nullptr, nullptr);
 	LOG(("[freshGram] Database: imported the legacy database in %1 ms.").arg(MsSince(started), 0, 'f', 0));
 	FinishLegacyMigrationPending = true;
 }
@@ -1049,6 +1084,8 @@ void prepareStorage() {
 	if (!MemoryHandle) {
 		throw std::runtime_error("The database handle is missing.");
 	}
+	const auto currentVersion = currentSchemaVersion();
+	preflightBeforeSchemaSync(currentVersion < kLatestVersion);
 	storage.sync_schema(true);
 
 	// A database without the version was just made or the import did not finish.
@@ -1070,6 +1107,7 @@ void prepareStorage() {
 	} else {
 		runMigrations(storage);
 	}
+	preflightBeforeSchemaSync(false);
 	storage.sync_schema(true);
 	const auto versionRow = storage.get_pointer<SchemaVersion>(1);
 	if (!versionRow || !FreshDatabaseState::MayPublishReady(
@@ -1084,9 +1122,14 @@ void prepareStorage() {
 void touchDirtyMarker(bool dirty) {
 	if (dirty) {
 		auto file = QFile(dirtyPath());
-		if (file.open(QIODevice::WriteOnly)) {
-			file.close();
-			AyuUtils::RestrictFile(dirtyPath());
+		if (!file.open(QIODevice::WriteOnly)) {
+			LOG(("[freshGram] Database dirty marker could not be written."));
+			return;
+		}
+		file.close();
+		if (!AyuUtils::RestrictFile(dirtyPath())) {
+			LOG(("[freshGram] Database dirty marker was written, but its "
+				"permissions could not be restricted."));
 		}
 	} else {
 		QFile::remove(dirtyPath());
@@ -1137,7 +1180,11 @@ void initialize() {
 					QString("-journal"),
 					QString("-shm"),
 					QString("-wal") }) {
-				AyuUtils::RestrictFile(sqlitePath() + extension);
+				const auto path = sqlitePath() + extension;
+				if (QFile::exists(path) && !AyuUtils::RestrictFile(path)) {
+					LOG(("[freshGram] Database is ready, but file permissions "
+						"could not be restricted: %1").arg(path));
+				}
 			}
 			const auto readyVersion = storage.get_pointer<SchemaVersion>(1);
 			if (!readyVersion || !FreshDatabaseState::MayPublishReady(
@@ -1170,7 +1217,6 @@ void initialize() {
 			}
 			crl::async([] {
 				FreshVault::SealFilesIn("./tdata/fresh_media");
-				pruneMigrationBackup();
 				[[maybe_unused]] const auto created = FreshDatabaseBackup::create();
 			});
 			FreshDatabaseBackup::startPeriodic();

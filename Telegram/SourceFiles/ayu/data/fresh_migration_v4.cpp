@@ -212,13 +212,12 @@ constexpr auto kFgvHeaderSize = size_t(4 + 12 + 16);
 		}
 		return result;
 	}
-	// The historical TEXT writer used ayu1: around Base64(FGV), including
-	// for FGV2. ayu2: has no confirmed writer/context and must fail closed.
-	const auto hasFgv1Prefix = (size >= 5)
+	// Both historical TEXT prefixes wrap the same context-bound FGV envelope.
+	const auto hasAyu1Prefix = (size >= 5)
 		&& !std::memcmp(data, "ayu1:", 5);
-	const auto hasUnknownPrefix = (size >= 5)
+	const auto hasAyu2Prefix = (size >= 5)
 		&& !std::memcmp(data, "ayu2:", 5);
-	if ((!hasFgv1Prefix && !hasUnknownPrefix)
+	if ((!hasAyu1Prefix && !hasAyu2Prefix)
 		|| size < 11
 		|| !HasBase64FgvMagic(data + 5, size - 5)) {
 		return result;
@@ -229,7 +228,7 @@ constexpr auto kFgvHeaderSize = size_t(4 + 12 + 16);
 	const auto fullEnvelopeSize = size >= 5 + 44;
 	if (fullEnvelopeSize) {
 		result.present = true;
-		result.supported = hasFgv1Prefix;
+		result.supported = true;
 	}
 	auto decoded = std::vector<unsigned char>();
 	if (!DecodeBase64(data + 5, size - 5, decoded)
@@ -239,7 +238,7 @@ constexpr auto kFgvHeaderSize = size_t(4 + 12 + 16);
 	}
 	result.bytes = std::move(decoded);
 	result.present = true;
-	result.supported = hasFgv1Prefix;
+	result.supported = true;
 	return result;
 }
 
@@ -358,6 +357,7 @@ private:
 			std::pair("postAuthor", true),
 			std::pair("fwdName", true),
 			std::pair("fwdPostAuthor", true),
+			std::pair("hqThumbPath", true),
 			std::pair("mimeType", true),
 			std::pair("textEntities", false),
 			std::pair("documentSerialized", false),
@@ -748,7 +748,7 @@ constexpr auto kCommonTarget =
 		+ ", " + c.number("replyPeerId")
 		+ ", " + c.openBlob(table, "replySerialized")
 		+ ", " + c.openBlob(table, "replyMarkupSerialized")
-		+ ", " + c.text("hqThumbPath")
+		+ ", " + c.openText(table, "hqThumbPath")
 		+ ", " + c.openBlob(table, "thumbsSerialized")
 		+ ", " + c.openBlob(table, "documentAttributesSerialized")
 		+ ", " + c.openText(table, "mimeType");
@@ -987,7 +987,7 @@ constexpr auto kCommonTarget =
 			+ c.number("replyPeerId") + " AS replyPeerId, "
 			+ c.openBlob("EditedMessage", "replySerialized") + " AS replySerialized, "
 			+ c.openBlob("EditedMessage", "replyMarkupSerialized") + " AS replyMarkupSerialized, "
-			+ c.text("hqThumbPath") + " AS hqThumbPath, "
+			+ c.openText("EditedMessage", "hqThumbPath") + " AS hqThumbPath, "
 			+ c.openBlob("EditedMessage", "thumbsSerialized") + " AS thumbsSerialized, "
 			+ c.openBlob("EditedMessage", "documentAttributesSerialized")
 			+ " AS documentAttributesSerialized, "
@@ -1018,6 +1018,19 @@ constexpr auto kCommonTarget =
 
 } // namespace
 
+bool Preflight(
+		sqlite3 *db,
+		const char *schemaName,
+		OpenEnvelope openEnvelope,
+		std::string &error) {
+	error.clear();
+	return ValidateLegacyEnvelopes(
+		db,
+		schemaName ? schemaName : "main",
+		openEnvelope,
+		error);
+}
+
 Result Run(
 		sqlite3 *db,
 		const char *schemaName,
@@ -1025,7 +1038,7 @@ Result Run(
 	const auto started = Clock::now();
 	const auto schema = std::string(schemaName ? schemaName : "main");
 	auto result = Result();
-	if (!ValidateLegacyEnvelopes(db, schema, openEnvelope, result.error)) {
+	if (!Preflight(db, schema.c_str(), openEnvelope, result.error)) {
 		return result;
 	}
 	const auto hasDeleted = TableExists(db, schema, "DeletedMessage");
