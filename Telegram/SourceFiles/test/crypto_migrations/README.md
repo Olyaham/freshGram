@@ -7,6 +7,11 @@ validation, legacy secret-chat import, and pre-copy rejection without opening
 a real profile. The AYV1 decoder includes the production AES-IGE decryption
 and storage verification functions extracted at configure time.
 
+The suite also tests fail-closed SQLite metadata inspection, whole-sequence
+rollback across schema/data changes with reopen checks, and encrypted-VFS
+concurrency. `tools/fg-quality.sh fuzz` builds a production-linked libFuzzer
+target for migration row parsing and database-copy helpers.
+
 Run outside the repository build tree:
 
 ```sh

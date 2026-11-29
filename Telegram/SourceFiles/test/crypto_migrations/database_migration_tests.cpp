@@ -1,8 +1,10 @@
 #include "core/application.h"
 
 #include "ayu/data/fresh_legacy_copy.h"
+#include "ayu/data/fresh_database_schema.h"
 #include "ayu/data/fresh_migration_v4.h"
 #include "ayu/data/fresh_migration_step.h"
+#include "ayu/data/fresh_sqlite_metadata.h"
 #include "ayu/data/fresh_vault.h"
 #include "ayu/data/message_rows.h"
 #include "ayu/libs/sqlite/sqlite3.h"
@@ -842,58 +844,117 @@ void TestWrongSecretContextFailsBeforeCopy() {
 	std::cout << "PASS wrong SecretChat context rejected before copy\n";
 }
 
-void TestMigrationStepRollbackPreservesDatabase() {
-	auto temporary = QTemporaryDir();
-	Require(temporary.isValid(),
-			"could not create a migration-step fixture directory");
-	const auto path = temporary.path() + "/migration.sqlite";
-	auto db = static_cast<sqlite3 *>(nullptr);
-	Require(sqlite3_open(path.toUtf8().constData(), &db) == SQLITE_OK,
-			"could not create a migration-step database");
-	try {
-		Exec(db,
-			"CREATE TABLE SchemaVersion (id INTEGER PRIMARY KEY, version INTEGER);"
-			"INSERT INTO SchemaVersion VALUES (1, 2);"
-			"CREATE TABLE Data (id INTEGER PRIMARY KEY, value TEXT);"
-			"INSERT INTO Data VALUES (1, 'original');");
-		auto preservationCalls = 0;
-		auto failed = false;
+void TestMigrationSequenceRollbackPreservesDatabase() {
+	enum class Fault {
+		None,
+		AfterInitialSchemaSync,
+		AfterV3,
+		AfterV4,
+		AfterFinalSchemaSync,
+		AtCommit,
+	};
+	const auto cases = std::vector<Fault>{
+		Fault::None,
+		Fault::AfterInitialSchemaSync,
+		Fault::AfterV3,
+		Fault::AfterV4,
+		Fault::AfterFinalSchemaSync,
+		Fault::AtCommit,
+	};
+	for (const auto fault : cases) {
+		auto temporary = QTemporaryDir();
+		Require(temporary.isValid(),
+				"could not create a migration-state fixture directory");
+		const auto path = temporary.path() + "/migration.sqlite";
+		auto db = static_cast<sqlite3 *>(nullptr);
+		Require(sqlite3_open(path.toUtf8().constData(), &db) == SQLITE_OK,
+				"could not create a migration-state database");
 		try {
-			FreshMigrationStep::Run(
-				[&] { Exec(db, "BEGIN"); },
-				[&] {
-					Exec(db, "UPDATE Data SET value = 'partial' WHERE id = 1");
-					Exec(db, "CREATE TABLE PartialMigration (value TEXT)");
-					throw std::runtime_error("injected migration failure");
-				},
-				[&] { Exec(db, "UPDATE SchemaVersion SET version = 3 WHERE id = 1"); },
-				[&] { Exec(db, "COMMIT"); },
-				[&] { Exec(db, "ROLLBACK"); },
-				[&] { ++preservationCalls; });
-		} catch (const std::runtime_error &error) {
-			failed = std::string(error.what()) == "injected migration failure";
+			Exec(db,
+				"CREATE TABLE SchemaVersion (id INTEGER PRIMARY KEY, version INTEGER);"
+				"INSERT INTO SchemaVersion VALUES (1, 2);"
+				"CREATE TABLE Data (id INTEGER PRIMARY KEY, value TEXT);"
+				"INSERT INTO Data VALUES (1, 'original');");
+			auto preservationCalls = 0;
+			auto failed = false;
+			try {
+				FreshMigrationStep::RunTransaction(
+					[&] { Exec(db, "BEGIN"); },
+					[&] {
+						Exec(db,
+							"CREATE TABLE SchemaSyncBefore (value TEXT);"
+							"INSERT INTO SchemaSyncBefore VALUES ('pending');");
+						if (fault == Fault::AfterInitialSchemaSync) {
+							throw std::runtime_error("injected initial sync fault");
+						}
+						for (auto version = 3; version <= 4; ++version) {
+							Exec(db, "UPDATE Data SET value = 'versioned'");
+							const auto sql = "CREATE TABLE Migration"
+								+ std::to_string(version) + " (value TEXT)";
+							Exec(db, sql.c_str());
+							const auto update = "UPDATE SchemaVersion SET version = "
+								+ std::to_string(version) + " WHERE id = 1";
+							Exec(db, update.c_str());
+							if ((version == 3 && fault == Fault::AfterV3)
+								|| (version == 4 && fault == Fault::AfterV4)) {
+								throw std::runtime_error("injected migration fault");
+							}
+						}
+						Exec(db,
+							"CREATE TABLE SchemaSyncAfter (value TEXT);"
+							"INSERT INTO SchemaSyncAfter VALUES ('pending');");
+						if (fault == Fault::AfterFinalSchemaSync) {
+							throw std::runtime_error("injected final sync fault");
+						}
+					},
+					[&] {
+						if (fault == Fault::AtCommit) {
+							throw std::runtime_error("injected commit fault");
+						}
+						Exec(db, "COMMIT");
+					},
+					[&] { Exec(db, "ROLLBACK"); },
+					[&] { ++preservationCalls; });
+			} catch (const std::runtime_error &) {
+				failed = true;
+			}
+			const auto shouldFail = (fault != Fault::None);
+			Require(failed == shouldFail,
+					"state-machine fault injection returned an unexpected result");
+			Require(preservationCalls == (shouldFail ? 1 : 0),
+					"rollback did not invoke preservation exactly once");
+			sqlite3_close(db);
+			db = nullptr;
+			Require(sqlite3_open(path.toUtf8().constData(), &db) == SQLITE_OK,
+					"could not reopen migration database after restart");
+			const auto inspected = FreshDatabaseSchema::Inspect(db, 4);
+			Require(
+				inspected.kind == FreshDatabaseSchema::Kind::Versioned,
+				"reopened database did not retain a valid schema state");
+			const auto expectedVersion = shouldFail ? 2 : 4;
+			Require(inspected.version == expectedVersion,
+					"reopened database has an unexpected schema version");
+			const auto expectedValue = shouldFail ? "original" : "versioned";
+			const auto valueQuery = "SELECT count(*) FROM Data WHERE value = '"
+				+ std::string(expectedValue) + "'";
+			Require(
+				ScalarInt(db, valueQuery.c_str()) == 1,
+				"restart observed a partially committed data migration");
+			Require(
+				ScalarInt(
+					db,
+					"SELECT count(*) FROM sqlite_master WHERE type = 'table' "
+					"AND name IN ('SchemaSyncBefore', 'Migration3', 'Migration4', "
+					"'SchemaSyncAfter')") == (shouldFail ? 0 : 4),
+				"restart observed partially committed schema synchronization");
+		} catch (...) {
+			sqlite3_close(db);
+			throw;
 		}
-		Require(failed, "migration failure was not propagated");
-		Require(preservationCalls == 1,
-				"migration failure did not trigger source preservation");
-		Require(
-			ScalarInt(db, "SELECT version FROM SchemaVersion WHERE id = 1") == 2,
-			"failed migration advanced the schema version");
-		Require(
-			ScalarInt(db, "SELECT count(*) FROM Data WHERE value = 'original'") == 1,
-			"failed migration changed source rows");
-		Require(
-			ScalarInt(
-				db,
-				"SELECT count(*) FROM sqlite_master "
-				"WHERE type = 'table' AND name = 'PartialMigration'") == 0,
-			"failed migration left a partially created table");
-	} catch (...) {
 		sqlite3_close(db);
-		throw;
 	}
-	sqlite3_close(db);
-	std::cout << "PASS failed migration step rolls back source and version\n";
+	std::cout
+		<< "PASS stateful migration restart and rollback at sync/V3/V4/commit boundaries\n";
 }
 
 void TestLegacyFileFailureRollsBackAndPreservesSource() {
@@ -951,9 +1012,16 @@ void TestLegacyFileFailureRollsBackAndPreservesSource() {
 			"CREATE TABLE Other (value TEXT UNIQUE);");
 		CreateCompactDeletedTable(target);
 		const auto sourcePath = path.toUtf8();
-		const auto result = FreshLegacyCopy::RunFromFile(
+		const auto staged = FreshLegacyCopy::StageFromFile(
 			target,
-			sourcePath.constData(),
+			sourcePath.constData());
+		Require(staged.ok, "legacy source could not be staged before the transaction");
+		// Production wraps schema sync, import and V1-V4 in one outer
+		// transaction; the staging attachment remains until that owner finishes.
+		Exec(target, "BEGIN");
+		const auto result = FreshLegacyCopy::RunAndCommit(
+			target,
+			"legacy",
 			4,
 			OpenEnvelope);
 		Require(!result.ok,
@@ -965,11 +1033,24 @@ void TestLegacyFileFailureRollsBackAndPreservesSource() {
 			result.error.find("Failed to copy Other") != std::string::npos,
 			"legacy import failed before the injected transactional copy error");
 		Require(
+			sqlite3_get_autocommit(target) == 0,
+			"legacy import unexpectedly ended the caller-owned transaction");
+		Require(
+			ScalarInt(
+				target,
+				"SELECT count(*) FROM pragma_database_list WHERE name = 'legacy'") == 1,
+			"legacy source was detached before the caller finished its transaction");
+		Require(
 			ReadFile(path) == sourceBytes,
 			"failed legacy import modified the source database file");
 		Require(
 			ReadFile(walPath) == sourceWalBytes,
 			"failed legacy import modified the source WAL file");
+		Exec(target, "ROLLBACK");
+		auto detachError = std::string();
+		Require(
+			FreshLegacyCopy::DetachStaged(target, detachError),
+			"could not detach legacy source after caller rollback");
 		Require(
 			ScalarInt(target, "SELECT version FROM SchemaVersion WHERE id = 1") == 2,
 			"failed legacy import advanced the target schema version");
@@ -989,6 +1070,412 @@ void TestLegacyFileFailureRollsBackAndPreservesSource() {
 	std::cout << "PASS failed legacy import rolls back target and preserves source\n";
 }
 
+void TestLegacyFileCopyUsesSchemaDefaults() {
+	auto temporary = QTemporaryDir();
+	Require(temporary.isValid(),
+			"could not create a legacy-default fixture directory");
+	const auto path = temporary.path() + "/legacy-defaults.db";
+	const auto sourcePath = path.toUtf8();
+	auto source = static_cast<sqlite3 *>(nullptr);
+	Require(sqlite3_open(path.toUtf8().constData(), &source) == SQLITE_OK,
+			"could not create a legacy-default source");
+	try {
+		Exec(
+			source,
+			"CREATE TABLE Other (id INTEGER PRIMARY KEY, from_source TEXT);"
+			"INSERT INTO Other VALUES (7, NULL);");
+	} catch (...) {
+		sqlite3_close(source);
+		throw;
+	}
+	sqlite3_close(source);
+
+	auto target = static_cast<sqlite3 *>(nullptr);
+	Require(sqlite3_open(":memory:", &target) == SQLITE_OK,
+			"could not create a legacy-default target");
+	try {
+		Exec(
+			target,
+			"CREATE TABLE SchemaVersion (id INTEGER PRIMARY KEY, version INTEGER);"
+			"INSERT INTO SchemaVersion VALUES (1, 2);"
+			"CREATE TABLE Other ("
+			"id INTEGER PRIMARY KEY,"
+			"from_source TEXT NOT NULL,"
+			"body TEXT NOT NULL,"
+			"label VARCHAR(16) NOT NULL,"
+			"note CLOB NOT NULL,"
+			"payload BLOB NOT NULL,"
+			"item_count INTEGER NOT NULL,"
+			"optional TEXT);");
+
+		auto error = std::string();
+		Require(!FreshLegacyCopy::DetachStaged(nullptr, error),
+				"detaching a null database handle unexpectedly succeeded");
+		Require(
+			!FreshLegacyCopy::StageFromFile(nullptr, sourcePath.constData()).ok,
+			"staging accepted a null database handle");
+		Require(
+			!FreshLegacyCopy::StageFromFile(target, nullptr).ok,
+			"staging accepted a null source path");
+		Require(
+			!FreshLegacyCopy::StageFromFile(target, "").ok,
+			"staging accepted an empty source path");
+		const auto missing = temporary.path() + "/missing.db";
+		Require(
+			!FreshLegacyCopy::StageFromFile(
+				target,
+				missing.toUtf8().constData()).ok,
+			"staging accepted a missing source database");
+		const auto corrupt = temporary.path() + "/corrupt.db";
+		WriteFile(corrupt, QByteArray("synthetic invalid SQLite file"));
+		const auto corruptStage = FreshLegacyCopy::StageFromFile(
+			target,
+			corrupt.toUtf8().constData());
+		Require(!corruptStage.ok,
+				"staging accepted a non-SQLite database image");
+		Require(
+			ScalarInt(
+				target,
+				"SELECT count(*) FROM pragma_database_list "
+				"WHERE name = 'legacy'") == 0,
+			"failed source staging leaked its temporary attachment");
+
+		Exec(target, "ATTACH DATABASE ':memory:' AS legacy");
+		const auto alreadyAttached = FreshLegacyCopy::StageFromFile(
+			target,
+			sourcePath.constData());
+		Require(!alreadyAttached.ok && !alreadyAttached.error.empty(),
+				"staging silently replaced an existing legacy attachment");
+		Exec(target, "DETACH DATABASE legacy");
+
+		const auto result = FreshLegacyCopy::RunFromFile(
+			target,
+			sourcePath.constData(),
+			4,
+			OpenEnvelope);
+		Require(result.ok,
+				"legacy copy with schema-compatible defaults failed");
+		Require(result.others == 1,
+				"legacy copy did not report the imported row");
+		Require(
+			ScalarInt(
+				target,
+				"SELECT count(*) FROM Other WHERE id = 7 "
+				"AND from_source = '' AND body = '' AND label = '' "
+				"AND note = '' AND payload = X'' AND item_count = 0 "
+				"AND optional IS NULL") == 1,
+			"legacy copy did not apply typed defaults to missing or NULL fields");
+		Require(
+			ScalarInt(
+				target,
+				"SELECT version FROM SchemaVersion WHERE id = 1") == 4,
+			"successful legacy copy did not publish its schema version");
+		Require(
+			ScalarInt(
+				target,
+				"SELECT count(*) FROM pragma_database_list "
+				"WHERE name = 'legacy'") == 0,
+			"successful file import left its staging attachment open");
+
+		Exec(target, "BEGIN");
+		const auto nested = FreshLegacyCopy::RunFromFile(
+			target,
+			sourcePath.constData(),
+			4,
+			OpenEnvelope);
+		Require(!nested.ok
+				&& nested.error.find("requires autocommit") != std::string::npos,
+				"file import accepted a caller-owned transaction");
+		Exec(target, "ROLLBACK");
+	} catch (...) {
+		sqlite3_close(target);
+		throw;
+	}
+	sqlite3_close(target);
+	std::cout << "PASS legacy file copy applies typed defaults and owns its transaction\n";
+}
+
+int DenyMetadataPragma(
+		void *,
+		int action,
+		const char *,
+		const char *,
+		const char *,
+		const char *) {
+	return (action == SQLITE_PRAGMA) ? SQLITE_DENY : SQLITE_OK;
+}
+
+int DenyTableListRead(
+		void *,
+		int action,
+		const char *table,
+		const char *column,
+		const char *,
+		const char *) {
+	return (action == SQLITE_READ
+		&& table
+		&& column
+		&& std::string(table) == "sqlite_master"
+		&& std::string(column) == "name")
+		? SQLITE_DENY
+		: SQLITE_OK;
+}
+
+int DenySchemaVersionRead(
+		void *,
+		int action,
+		const char *table,
+		const char *column,
+		const char *,
+		const char *) {
+	return (action == SQLITE_READ
+		&& table
+		&& column
+		&& std::string(table) == "SchemaVersion"
+		&& std::string(column) == "version")
+		? SQLITE_DENY
+		: SQLITE_OK;
+}
+
+int DenyCountFunction(
+		void *,
+		int action,
+		const char *,
+		const char *function,
+		const char *,
+		const char *) {
+	return (action == SQLITE_FUNCTION
+		&& function
+		&& std::string(function) == "count")
+		? SQLITE_DENY
+		: SQLITE_OK;
+}
+
+struct CountFunctionInterrupt {
+	bool seen = false;
+};
+
+int MarkCountFunction(
+		void *context,
+		int action,
+		const char *,
+		const char *function,
+		const char *,
+		const char *) {
+	if (action == SQLITE_FUNCTION
+		&& function
+		&& std::string(function) == "count") {
+		static_cast<CountFunctionInterrupt *>(context)->seen = true;
+	}
+	return SQLITE_OK;
+}
+
+int InterruptAfterCountFunction(void *context) {
+	return static_cast<CountFunctionInterrupt *>(context)->seen ? 1 : 0;
+}
+
+int InterruptSqlite(void *) {
+	return 1;
+}
+
+void TestSqliteMetadataErrorsAreNotAbsence() {
+	auto db = static_cast<sqlite3 *>(nullptr);
+	Require(sqlite3_open(":memory:", &db) == SQLITE_OK,
+			"could not create SQLite metadata fixture");
+	try {
+		Exec(db, "CREATE TABLE MetadataFixture (id INTEGER, value TEXT)");
+		const auto tables = FreshSqliteMetadata::TablesOf(db, "main");
+		Require(tables.ok(), "table metadata query failed unexpectedly");
+		Require(tables.value == std::vector<std::string>{"MetadataFixture"},
+				"table metadata query returned an unexpected table list");
+
+		const auto columns = FreshSqliteMetadata::ColumnsOf(
+			db,
+			"main",
+			"MetadataFixture");
+		Require(columns.ok() && columns.value,
+				"existing table metadata was not reported");
+		Require(columns.value->size() == 2,
+				"existing table returned incomplete column metadata");
+		const auto absent = FreshSqliteMetadata::ColumnsOf(
+			db,
+			"main",
+			"MissingFixture");
+		Require(absent.ok() && !absent.value,
+				"an absent table was not distinguished from a query error");
+		Exec(db, "CREATE TABLE DeletedMessage ("
+			"fakeId INTEGER PRIMARY KEY, userId INTEGER, dialogId INTEGER, "
+			"messageId INTEGER, text TEXT)");
+
+		Require(
+			sqlite3_set_authorizer(db, DenyMetadataPragma, nullptr) == SQLITE_OK,
+			"could not install metadata failure injection");
+		const auto denied = FreshSqliteMetadata::ColumnsOf(
+			db,
+			"main",
+			"MetadataFixture");
+		Require(!denied.ok() && !denied.error.empty(),
+				"PRAGMA failure was mistaken for an absent table");
+		auto migrationError = std::string();
+		Require(
+			!FreshMigrationV4::Preflight(
+				db,
+				"main",
+				OpenEnvelope,
+				migrationError),
+			"migration preflight accepted unreadable column metadata");
+		Require(!migrationError.empty(),
+				"migration preflight did not preserve the metadata error");
+		sqlite3_set_authorizer(db, nullptr, nullptr);
+
+		Require(
+			sqlite3_set_authorizer(db, DenyTableListRead, nullptr) == SQLITE_OK,
+			"could not install table-list failure injection");
+		const auto deniedTables = FreshSqliteMetadata::TablesOf(db, "main");
+		Require(!deniedTables.ok() && !deniedTables.error.empty(),
+				"table-list read failure was mistaken for an empty schema");
+		sqlite3_set_authorizer(db, nullptr, nullptr);
+
+		sqlite3_progress_handler(db, 1, InterruptSqlite, nullptr);
+		const auto interrupted = FreshSqliteMetadata::TablesOf(db, "main");
+		sqlite3_progress_handler(db, 0, nullptr, nullptr);
+		Require(!interrupted.ok() && !interrupted.error.empty(),
+				"sqlite3_step failure was mistaken for end-of-results");
+
+		CreateCompactDeletedTable(db);
+		Require(
+			sqlite3_set_authorizer(db, DenyMetadataPragma, nullptr) == SQLITE_OK,
+			"could not reinstall metadata failure injection");
+		const auto copy = FreshLegacyCopy::Run(db, "main", OpenEnvelope);
+		Require(!copy.ok && !copy.error.empty(),
+				"legacy import reported success after metadata failure");
+		sqlite3_set_authorizer(db, nullptr, nullptr);
+	} catch (...) {
+		sqlite3_close(db);
+		throw;
+	}
+	sqlite3_close(db);
+	std::cout << "PASS SQLite metadata errors fail closed\n";
+}
+
+void TestUnversionedDatabaseIsUnknownNotFresh() {
+	auto db = static_cast<sqlite3 *>(nullptr);
+	Require(sqlite3_open(":memory:", &db) == SQLITE_OK,
+			"could not create schema-state fixture");
+	try {
+		auto result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(result.kind == FreshDatabaseSchema::Kind::Fresh,
+				"an empty SQLite database was not classified as fresh");
+
+		Require(
+			sqlite3_set_authorizer(db, DenyCountFunction, nullptr) == SQLITE_OK,
+			"could not deny unversioned object-count metadata");
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(
+			result.kind == FreshDatabaseSchema::Kind::Unknown
+				&& result.error.find("Could not inspect unversioned") != std::string::npos,
+			"a failed unversioned prepare was mistaken for an empty database");
+		sqlite3_set_authorizer(db, nullptr, nullptr);
+
+		auto interrupt = CountFunctionInterrupt();
+		Require(
+			sqlite3_set_authorizer(db, MarkCountFunction, &interrupt) == SQLITE_OK,
+			"could not observe unversioned object-count preparation");
+		sqlite3_progress_handler(
+			db,
+			1,
+			InterruptAfterCountFunction,
+			&interrupt);
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		sqlite3_progress_handler(db, 0, nullptr, nullptr);
+		sqlite3_set_authorizer(db, nullptr, nullptr);
+		Require(
+			interrupt.seen
+				&& result.kind == FreshDatabaseSchema::Kind::Unknown
+				&& result.error.find("Could not read unversioned") != std::string::npos,
+			"an interrupted unversioned step was mistaken for an empty database");
+
+		Exec(
+			db,
+			"CREATE TABLE HistoricalMessage (id INTEGER PRIMARY KEY, body TEXT);"
+			"INSERT INTO HistoricalMessage VALUES (7, 'preserve-me')");
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(result.kind == FreshDatabaseSchema::Kind::Unknown,
+				"an unversioned database containing data was treated as fresh");
+		Require(
+			result.error.find("no SchemaVersion") != std::string::npos,
+			"unversioned database failed for an unexpected reason");
+		Require(
+			ScalarInt(
+				db,
+				"SELECT count(*) FROM HistoricalMessage "
+				"WHERE id = 7 AND body = 'preserve-me'") == 1,
+			"schema inspection modified unversioned historical data");
+
+		Exec(db,
+			"CREATE TABLE SchemaVersion (id INTEGER PRIMARY KEY, version INTEGER);");
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(result.kind == FreshDatabaseSchema::Kind::Unknown,
+				"SchemaVersion without a row was treated as fresh");
+		Exec(db, "INSERT INTO SchemaVersion VALUES (1, 2)");
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(result.kind == FreshDatabaseSchema::Kind::Versioned
+				&& result.version == 2,
+				"a valid version row was not recognized");
+
+		Require(
+			sqlite3_set_authorizer(db, DenySchemaVersionRead, nullptr) == SQLITE_OK,
+			"could not deny schema-version metadata reads");
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(
+			result.kind == FreshDatabaseSchema::Kind::Unknown
+				&& result.error.find("prepare schema version") != std::string::npos,
+			"a denied schema-version query was not reported as unknown");
+		sqlite3_set_authorizer(db, nullptr, nullptr);
+
+		Exec(db, "UPDATE SchemaVersion SET version = 'not-an-integer' WHERE id = 1");
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(result.kind == FreshDatabaseSchema::Kind::Unknown
+				&& result.error.find("not an integer") != std::string::npos,
+				"a non-integer schema version was accepted");
+		Exec(db, "UPDATE SchemaVersion SET version = -1 WHERE id = 1");
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(result.kind == FreshDatabaseSchema::Kind::Unknown
+				&& result.error.find("Unsupported") != std::string::npos,
+				"a negative schema version was accepted");
+		Exec(db, "UPDATE SchemaVersion SET version = 5 WHERE id = 1");
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(result.kind == FreshDatabaseSchema::Kind::Unknown
+				&& result.error.find("Unsupported") != std::string::npos,
+				"a schema version newer than the client was accepted");
+
+		Require(
+			sqlite3_set_authorizer(db, DenyTableListRead, nullptr) == SQLITE_OK,
+			"could not deny schema-object metadata reads");
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(result.kind == FreshDatabaseSchema::Kind::Unknown
+				&& !result.error.empty(),
+				"a denied schema-object query was mistaken for an empty database");
+		sqlite3_set_authorizer(db, nullptr, nullptr);
+
+		Exec(
+			db,
+			"DROP TABLE SchemaVersion;"
+			"CREATE TABLE SchemaVersion (id INTEGER, version INTEGER);"
+			"INSERT INTO SchemaVersion VALUES (1, 2), (1, 3);");
+		result = FreshDatabaseSchema::Inspect(db, 4);
+		Require(
+			result.kind == FreshDatabaseSchema::Kind::Unknown
+				&& result.error.find("finish schema version") != std::string::npos,
+			"multiple schema-version rows were not rejected");
+	} catch (...) {
+		sqlite3_close(db);
+		throw;
+	}
+	sqlite3_close(db);
+	std::cout << "PASS unversioned historical schema fails closed\n";
+}
+
 } // namespace
 
 void RunDatabaseMigrationTests() {
@@ -1004,6 +1491,9 @@ void RunDatabaseMigrationTests() {
 	TestHistoricalAyu2WrongContextFailsBeforeCopy();
 	TestLegacyCopyKeepsAuthenticatedSecretRows();
 	TestWrongSecretContextFailsBeforeCopy();
-	TestMigrationStepRollbackPreservesDatabase();
+	TestMigrationSequenceRollbackPreservesDatabase();
 	TestLegacyFileFailureRollsBackAndPreservesSource();
+	TestLegacyFileCopyUsesSchemaDefaults();
+	TestSqliteMetadataErrorsAreNotAbsence();
+	TestUnversionedDatabaseIsUnknownNotFresh();
 }

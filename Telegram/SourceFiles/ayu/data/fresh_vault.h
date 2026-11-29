@@ -1,6 +1,9 @@
 // This file is part of freshGram.
 #pragma once
 
+#include <QtCore/QByteArray>
+#include <QtCore/QString>
+
 #include <cstddef>
 #include <memory>
 #include <optional>

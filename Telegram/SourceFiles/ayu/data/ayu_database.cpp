@@ -9,6 +9,7 @@
 #include "ayu/ayu_settings.h"
 #include "ayu/data/fresh_database_backup.h"
 #include "ayu/data/fresh_database_report.h"
+#include "ayu/data/fresh_database_schema.h"
 #include "ayu/data/fresh_encrypted_vfs.h"
 #include "ayu/data/fresh_legacy_copy.h"
 #include "ayu/data/fresh_database_state.h"
@@ -738,30 +739,6 @@ void finishLegacyMigration() {
 	sealLegacyCopies("./tdata/fresh_backups", "freshdata_*.db");
 }
 
-[[nodiscard]] int currentSchemaVersion() {
-	auto exists = Statement(
-		"SELECT count(*) FROM main.sqlite_master "
-		"WHERE type = 'table' AND name = 'SchemaVersion'");
-	if (!exists.next()) {
-		throw std::runtime_error("Could not inspect the database schema version.");
-	}
-	if (!exists.value(0)) {
-		return 0;
-	}
-	auto version = Statement(
-		"SELECT version FROM main.SchemaVersion WHERE id = 1");
-	if (!version.next()) {
-		return 0;
-	}
-	const auto value = version.value(0);
-	if (value < 0 || value > kLatestVersion) {
-		throw std::runtime_error(
-			"Unsupported database schema version: "
-			+ std::to_string(value));
-	}
-	return int(value);
-}
-
 [[nodiscard]] bool hasDestructiveSchemaChanges() {
 	for (const auto &entry : storage.sync_schema_simulate(true)) {
 		switch (entry.second) {
@@ -834,12 +811,12 @@ void runMigrations(decltype(storage) &storage) {
 		{4, AyuMigrations::migrateToV4},
 	};
 
-	int currentVersion = 0;
-	if (auto versionRow = storage.get_pointer<SchemaVersion>(1)) {
-		currentVersion = versionRow->version;
-	} else {
-		storage.insert(SchemaVersion{1, 0});
+	const auto versionRow = storage.get_pointer<SchemaVersion>(1);
+	if (!versionRow) {
+		throw std::runtime_error(
+			"SchemaVersion row disappeared during migration.");
 	}
+	auto currentVersion = versionRow->version;
 
 	if (currentVersion < 0 || currentVersion > kLatestVersion) {
 		throw std::runtime_error(
@@ -861,20 +838,17 @@ void runMigrations(decltype(storage) &storage) {
 				+ std::to_string(v));
 		}
 		LOG(("Migration for version: %1").arg(v));
-		FreshMigrationStep::Run(
-			[&] { storage.begin_transaction(); },
-			[&] { migration->second(storage); },
-			[&] {
-				storage.update_all(
-					set(c(&SchemaVersion::version) = v),
-					where(c(&SchemaVersion::id) == 1));
-			},
-			[&] { storage.commit(); },
-			[&] { storage.rollback(); },
-			[&] {
-				LOG(("Failed to apply migration for version: %1.").arg(v));
-				AyuDatabase::backupCurrentDatabase();
-			});
+		migration->second(storage);
+		storage.update_all(
+			set(c(&SchemaVersion::version) = v),
+			where(c(&SchemaVersion::id) == 1));
+		const auto saved = storage.get_pointer<SchemaVersion>(1);
+		if (!saved || saved->version != v) {
+			throw std::runtime_error(
+				"Could not save schema version "
+				+ std::to_string(v));
+		}
+		currentVersion = v;
 		LOG(("Applied migration for version: %1.").arg(v));
 	}
 }
@@ -996,38 +970,36 @@ void copyAttached(sqlite3 *db) {
 		.arg(result.milliseconds, 0, 'f', 0));
 }
 
-void importSnapshot() {
-	const auto started = std::chrono::steady_clock::now();
-	const auto plain = FreshVault::ReadFile(snapshotPath(), true);
-	if (!plain || plain->isEmpty()) {
+void stageSnapshot(QByteArray &plain) {
+	const auto loaded = FreshVault::ReadFile(snapshotPath(), true);
+	if (!loaded || loaded->isEmpty()) {
 		throwSqlite(kSqliteNotADatabase);
 	}
+	plain = *loaded;
 	execOrThrow(MemoryHandle, "ATTACH DATABASE ':memory:' AS legacy");
-	const auto size = sqlite3_int64(plain->size());
+	const auto size = sqlite3_int64(plain.size());
 	// The old image is read in place, nothing of it is changed or copied.
 	const auto code = sqlite3_deserialize(
 		MemoryHandle,
 		"legacy",
-		reinterpret_cast<unsigned char*>(const_cast<char*>(plain->constData())),
+		reinterpret_cast<unsigned char*>(const_cast<char*>(plain.constData())),
 		size,
 		size,
 		SQLITE_DESERIALIZE_READONLY);
 	if (code != SQLITE_OK) {
-		sqlite3_exec(MemoryHandle, "DETACH DATABASE legacy", nullptr, nullptr, nullptr);
+		auto ignored = std::string();
+		FreshLegacyCopy::DetachStaged(MemoryHandle, ignored);
 		throwSqlite(code);
 	}
-	try {
-		copyAttached(MemoryHandle);
-	} catch (...) {
-		sqlite3_exec(MemoryHandle, "DETACH DATABASE legacy", nullptr, nullptr, nullptr);
-		throw;
-	}
-	sqlite3_exec(MemoryHandle, "DETACH DATABASE legacy", nullptr, nullptr, nullptr);
+}
+
+void importSnapshot(
+		qint64 size,
+		std::chrono::steady_clock::time_point started) {
+	copyAttached(MemoryHandle);
 	LOG(("[freshGram] Database: moved the snapshot, %1 MB, in %2 ms.")
 		.arg(size / 1048576.0, 0, 'f', 1)
 		.arg(MsSince(started), 0, 'f', 0));
-	// Keep the source in place until the caller has verified the resulting schema.
-	SnapshotImportPending = true;
 }
 
 void finishSnapshotImport() {
@@ -1054,19 +1026,31 @@ void finishSnapshotImport() {
 	}
 }
 
+void stageLegacyFile() {
+	const auto path = legacyPath().toUtf8();
+	const auto result = FreshLegacyCopy::StageFromFile(
+		MemoryHandle,
+		path.constData());
+	if (!result.ok) {
+		throw std::runtime_error(result.error);
+	}
+}
+
 void importLegacyFile() {
 	const auto started = std::chrono::steady_clock::now();
-	const auto path = legacyPath().toUtf8();
-	const auto result = FreshLegacyCopy::RunFromFile(
+	const auto result = FreshLegacyCopy::RunAndCommit(
 		MemoryHandle,
-		path.constData(),
+		"legacy",
 		kLatestVersion,
 		OpenLegacyEnvelope);
 	if (!result.ok) {
 		throw std::runtime_error(result.error);
 	}
-	LOG(("[freshGram] Database: imported the legacy database in %1 ms.").arg(MsSince(started), 0, 'f', 0));
-	FinishLegacyMigrationPending = true;
+	LOG(("[freshGram] Database: imported %1 deleted and %2 edited messages and %3 other rows in %4 ms.")
+		.arg(result.deleted)
+		.arg(result.edited)
+		.arg(result.others)
+		.arg(MsSince(started), 0, 'f', 0));
 }
 
 void prepareStorage() {
@@ -1084,38 +1068,101 @@ void prepareStorage() {
 	if (!MemoryHandle) {
 		throw std::runtime_error("The database handle is missing.");
 	}
-	const auto currentVersion = currentSchemaVersion();
-	preflightBeforeSchemaSync(currentVersion < kLatestVersion);
-	storage.sync_schema(true);
-
-	// A database without the version was just made or the import did not finish.
-	const auto fresh = !storage.get_pointer<SchemaVersion>(1);
-	if (fresh) {
-		if (QFile::exists(snapshotPath())) {
-			importSnapshot();
-		} else if (QFile::exists(legacyPath())) {
-			importLegacyFile();
-		} else {
-			if (!FreshDatabaseState::MayCreateEmptyDatabase(
-					QFile::exists(recoveryRequiredPath()),
-					false)) {
-				throw std::runtime_error(
-					"Database recovery is required; refusing to create an empty database.");
-			}
-			storage.insert(SchemaVersion{1, kLatestVersion});
-		}
-	} else {
-		runMigrations(storage);
+	const auto inspected = FreshDatabaseSchema::Inspect(
+		MemoryHandle,
+		kLatestVersion);
+	if (inspected.kind == FreshDatabaseSchema::Kind::Unknown) {
+		throw std::runtime_error(
+			"Database schema is unknown; refusing to sync or migrate it: "
+			+ inspected.error);
 	}
-	preflightBeforeSchemaSync(false);
-	storage.sync_schema(true);
-	const auto versionRow = storage.get_pointer<SchemaVersion>(1);
-	if (!versionRow || !FreshDatabaseState::MayPublishReady(
-			versionRow->version,
-			kLatestVersion,
+	const auto fresh = (inspected.kind == FreshDatabaseSchema::Kind::Fresh);
+	const auto currentVersion = fresh ? 0 : inspected.version;
+	preflightBeforeSchemaSync(!fresh && currentVersion < kLatestVersion);
+
+	const auto hasSnapshot = fresh && QFile::exists(snapshotPath());
+	const auto hasLegacy = fresh && !hasSnapshot && QFile::exists(legacyPath());
+	if (fresh
+		&& !hasSnapshot
+		&& !hasLegacy
+		&& !FreshDatabaseState::MayCreateEmptyDatabase(
+			QFile::exists(recoveryRequiredPath()),
 			false)) {
 		throw std::runtime_error(
-			"Database schema did not reach the supported version.");
+			"Database recovery is required; refusing to create an empty database.");
+	}
+
+	auto snapshot = QByteArray();
+	const auto snapshotStarted = std::chrono::steady_clock::now();
+	auto stagedLegacySource = false;
+	if (hasSnapshot) {
+		stageSnapshot(snapshot);
+		stagedLegacySource = true;
+	} else if (hasLegacy) {
+		stageLegacyFile();
+		stagedLegacySource = true;
+	}
+	const auto detachStagedSource = [&] {
+		if (!stagedLegacySource) {
+			return;
+		}
+		auto error = std::string();
+		if (!FreshLegacyCopy::DetachStaged(MemoryHandle, error)) {
+			throw std::runtime_error(
+				"Could not detach the staged migration source: " + error);
+		}
+		stagedLegacySource = false;
+	};
+	try {
+		FreshMigrationStep::RunTransaction(
+			[&] { storage.begin_transaction(); },
+			[&] {
+				// sync_schema() executes DDL directly. Keep both passes and every
+				// migration/version update in the same SQLite transaction.
+				storage.sync_schema(true);
+				if (fresh) {
+					if (hasSnapshot) {
+						importSnapshot(snapshot.size(), snapshotStarted);
+					} else if (hasLegacy) {
+						importLegacyFile();
+					} else {
+						storage.insert(SchemaVersion{1, kLatestVersion});
+					}
+				} else {
+					runMigrations(storage);
+				}
+				preflightBeforeSchemaSync(false);
+				storage.sync_schema(true);
+				const auto versionRow = storage.get_pointer<SchemaVersion>(1);
+				if (!versionRow || !FreshDatabaseState::MayPublishReady(
+						versionRow->version,
+						kLatestVersion,
+						false)) {
+					throw std::runtime_error(
+						"Database schema did not reach the supported version.");
+				}
+			},
+			[&] { storage.commit(); },
+			[&] { storage.rollback(); },
+			[&] {
+				LOG(("[freshGram] Database migration transaction rolled back; preserving the source."));
+				AyuDatabase::backupCurrentDatabase();
+			});
+	} catch (...) {
+		try {
+			detachStagedSource();
+		} catch (const std::exception &exception) {
+			LOG(("[freshGram] Could not detach the staged source after rollback: %1.")
+				.arg(QString::fromUtf8(exception.what())));
+		}
+		throw;
+	}
+	detachStagedSource();
+	if (hasSnapshot) {
+		// Keep the source until the committed target has been verified.
+		SnapshotImportPending = true;
+	} else if (hasLegacy) {
+		FinishLegacyMigrationPending = true;
 	}
 }
 

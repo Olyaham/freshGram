@@ -8,21 +8,18 @@ namespace FreshMigrationStep {
 template <
 	typename Begin,
 	typename Apply,
-	typename SaveVersion,
 	typename Commit,
 	typename Rollback,
 	typename Preserve>
-void Run(
+void RunTransaction(
 		Begin &&begin,
 		Apply &&apply,
-		SaveVersion &&saveVersion,
 		Commit &&commit,
 		Rollback &&rollback,
 		Preserve &&preserve) {
 	try {
 		begin();
 		apply();
-		saveVersion();
 		commit();
 	} catch (...) {
 		const auto failure = std::current_exception();

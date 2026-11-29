@@ -9,9 +9,9 @@ test_root="$repo/Telegram/SourceFiles/test"
 
 mode=${1:-pr}
 case "$mode" in
-	pr|plain|asan|tsan-smoke|coverage) ;;
+	pr|plain|asan|tsan|tsan-smoke|coverage|fuzz|mull) ;;
 	*)
-		echo "Usage: $0 [pr|plain|asan|tsan-smoke|coverage]" >&2
+		echo "Usage: $0 [pr|plain|asan|tsan|tsan-smoke|coverage|fuzz|mull]" >&2
 		exit 2
 		;;
 esac
@@ -125,6 +125,9 @@ record_environment() {
 		if command -v llvm-symbolizer >/dev/null 2>&1; then
 			llvm-symbolizer --version | sed -n '1,2p'
 		fi
+		if command -v mull-runner >/dev/null 2>&1; then
+			mull-runner --version | sed -n '1,8p'
+		fi
 	} | tee "$out/environment.txt"
 }
 
@@ -156,7 +159,7 @@ verify_commands() {
 		2> "$out/logs/${profile}.${suite}.commands.stderr.log"
 	"$PYTHON" - "$profile" "$suite" "$build/compile_commands.json" "$commands" <<'PY'
 import json
-import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -171,7 +174,10 @@ targets = {
         "freshgram_ayu_migration_test",
         "freshgram_ayu_state_contract_test",
     ),
-    "crypto_migrations": ("crypto_migration_tests",),
+    "crypto_migrations": (
+        "crypto_migration_tests",
+        "freshgram_vfs_concurrency_test",
+    ),
 }[suite]
 required = {
     "plain": (),
@@ -204,24 +210,42 @@ for entry in compilation:
             raise SystemExit(f"plain compile command unexpectedly contains {flag}")
 
 for target in targets:
-    matches = [
-        command for command in commands
-        if target in command and re.search(r"(?:^|\s)-o(?:\s|=)", command)
-    ]
+    matches = []
+    for command in commands:
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            continue
+        outputs = []
+        compile_only = "-c" in argv or "-S" in argv or "-E" in argv
+        for index, token in enumerate(argv):
+            if token == "-o" and index + 1 < len(argv):
+                outputs.append(argv[index + 1])
+            elif token.startswith("-o="):
+                outputs.append(token[3:])
+        # Match the concrete executable output, not any compile command that
+        # happens to mention the target and has an object-file -o argument.
+        if not compile_only and any(Path(output).name == target for output in outputs):
+            matches.append((command, argv))
     if not matches:
-        raise SystemExit(f"no actual Ninja link command found for {target}")
-    if not any(all(flag in command for flag in link_required) for command in matches):
+        raise SystemExit(f"no executable link command found for output {target}")
+    if not any(
+        all(flag in command for flag in link_required)
+        for command, _ in matches
+    ):
         raise SystemExit(
-            f"{profile} link command for {target} missing {link_required}: {matches}"
+            f"{profile} executable link for {target} missing "
+            f"{link_required}: {[command for command, _ in matches]}"
         )
     if profile == "plain" and any(
-        any(flag in command for flag in forbidden) for command in matches
+        any(flag in command for flag in forbidden)
+        for command, _ in matches
     ):
-        raise SystemExit(f"plain link command for {target} is instrumented")
+        raise SystemExit(f"plain executable link for {target} is instrumented")
 
 print(
     f"Verified {len(compilation)} compile commands and {len(targets)} "
-    f"link commands: profile={profile}, suite={suite}"
+    f"executable link commands: profile={profile}, suite={suite}"
 )
 PY
 }
@@ -244,8 +268,94 @@ if len(cases) != expected:
 failures = root.findall(".//failure") + root.findall(".//error")
 if failures:
     raise SystemExit(f"JUnit contains {len(failures)} failure/error nodes")
-print(f"JUnit: {len(cases)} tests, 0 failures: {path}")
+skipped = root.findall(".//skipped") + [
+    case for case in cases
+    if not case.findall(".//skipped")
+    and case.attrib.get("status", "").lower() in {"skip", "skipped", "notrun"}
+]
+if skipped:
+    raise SystemExit(f"JUnit contains {len(skipped)} skipped/not-run tests")
+print(f"JUnit: {len(cases)} tests, 0 failures, 0 skipped: {path}")
 Path(path).with_name("test-count.txt").write_text(f"{len(cases)}\n")
+PY
+}
+
+coverage_gate() {
+	local suite=$1
+	local lcov=$2
+	local report="$3/coverage-gate.txt"
+	"$PYTHON" - "$suite" "$lcov" <<'PY' | tee "$report"
+import sys
+from pathlib import Path
+
+suite, report = sys.argv[1:]
+rules = {
+    "ayu_migration": {
+        "ayu/data/fresh_database_state.h": (90, 65, 90),
+        "ayu/fresh_settings_attach.h": (85, 0, 85),
+    },
+    "crypto_migrations": {
+        "ayu/data/fresh_migration_v4.cpp": (78, 55, 90),
+        "ayu/data/fresh_legacy_copy.cpp": (58, 38, 75),
+        "ayu/data/fresh_database_schema.h": (75, 50, 90),
+        "ayu/data/fresh_sqlite_metadata.h": (72, 48, 90),
+        "ayu/data/fresh_migration_step.h": (85, 0, 100),
+        "ayu/data/fresh_vault.cpp": (38, 25, 55),
+        "ayu/secret/secret_vault.cpp": (65, 40, 70),
+        "ayu/data/message_rows.cpp": (50, 45, 60),
+    },
+}
+if suite not in rules:
+    raise SystemExit(f"no critical coverage policy for suite {suite}")
+
+records = {}
+current = None
+for raw in Path(report).read_text().splitlines():
+    if raw.startswith("SF:"):
+        current = raw[3:]
+        record = records.setdefault(
+            current,
+            {"LF": 0, "LH": 0, "BRF": 0, "BRH": 0, "FNF": 0, "FNH": 0},
+        )
+    elif raw == "end_of_record":
+        current = None
+    elif current and ":" in raw:
+        key, value = raw.split(":", 1)
+        if key in {"LF", "LH", "BRF", "BRH", "FNF", "FNH"}:
+            record[key] += int(value)
+
+for suffix, (line_min, branch_min, function_min) in rules[suite].items():
+    matches = [
+        item for path, item in records.items()
+        if path.replace("\\", "/").endswith(suffix)
+    ]
+    if len(matches) != 1:
+        raise SystemExit(
+            f"coverage gate expected exactly one LCOV record ending in "
+            f"{suffix}, found {len(matches)}"
+        )
+    item = matches[0]
+    if not item["LF"]:
+        raise SystemExit(f"coverage gate has no executable lines for {suffix}")
+    line_pct = 100.0 * item["LH"] / item["LF"]
+    function_pct = (
+        100.0 * item["FNH"] / item["FNF"]
+        if item["FNF"]
+        else 0.0
+    )
+    branch_pct = 100.0 * item["BRH"] / item["BRF"] if item["BRF"] else 0.0
+    print(
+        f"{suffix}: lines={line_pct:.2f}% (min {line_min}%), "
+        f"branches={branch_pct:.2f}% (min {branch_min}%), "
+        f"functions={function_pct:.2f}% (min {function_min}%)"
+    )
+    if (
+        line_pct < line_min
+        or (branch_min and not item["BRF"])
+        or branch_pct < branch_min
+        or function_pct < function_min
+    ):
+        raise SystemExit(f"critical coverage threshold failed for {suffix}")
 PY
 }
 
@@ -401,8 +511,11 @@ run_cpp_suite() {
 			local expected=2
 			;;
 		crypto_migrations)
-			local -a bins=("$build/crypto_migration_tests")
-			local expected=1
+			local -a bins=(
+				"$build/crypto_migration_tests"
+				"$build/freshgram_vfs_concurrency_test"
+			)
+			local expected=2
 			;;
 	esac
 	for bin in "${bins[@]}"; do
@@ -466,6 +579,7 @@ run_cpp_suite() {
 			> "$build/coverage.lcov" \
 			2> "$out/logs/$tag.coverage-export.stderr.log"
 		cat "$build/coverage.txt"
+		coverage_gate "$suite" "$build/coverage.lcov" "$build"
 	fi
 }
 
@@ -491,10 +605,201 @@ run_js_suite() {
 	test_count "$build/results.xml" 3
 }
 
+verify_fuzzer_commands() {
+	local build=$1
+	local commands="$build/ninja-commands.txt"
+	"$NINJA" -C "$build" -t commands > "$commands"
+	"$PYTHON" - "$build/compile_commands.json" "$commands" "$build/freshgram_migration_fuzz" <<'PY'
+import json
+import shlex
+import sys
+from pathlib import Path
+
+compile_path, commands_path, executable = sys.argv[1:]
+compilation = json.loads(Path(compile_path).read_text())
+required_compile = "-fsanitize=fuzzer-no-link,address,undefined"
+required_link = "-fsanitize=fuzzer,address,undefined"
+fuzzer_compilation = []
+for entry in compilation:
+    command = entry.get("command")
+    if command is None:
+        command = shlex.join(entry["arguments"])
+    if "freshgram_migration_fuzz.dir" not in command:
+        continue
+    fuzzer_compilation.append(command)
+    if required_compile not in command:
+        raise SystemExit(f"production fuzz compile missing {required_compile}: {command}")
+if not fuzzer_compilation:
+    raise SystemExit("compile database contains no migration-fuzzer commands")
+
+link_commands = []
+for command in Path(commands_path).read_text().splitlines():
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        continue
+    if "-c" in argv:
+        continue
+    outputs = [
+        argv[index + 1]
+        for index, token in enumerate(argv[:-1])
+        if token == "-o"
+    ]
+    if any(Path(output).name == Path(executable).name for output in outputs):
+        link_commands.append(command)
+if len(link_commands) != 1 or required_link not in link_commands[0]:
+    raise SystemExit(
+        f"expected one ASan/UBSan/libFuzzer executable link, got {link_commands}"
+    )
+print(
+    f"Verified {len(fuzzer_compilation)} production/test compile commands and "
+    "the ASan/UBSan/libFuzzer link."
+)
+PY
+}
+
+run_fuzz() {
+	local build="$out/fuzz-build"
+	local corpus="$out/fuzz-corpus"
+	local artifacts="$out/fuzz-artifacts"
+	local flags='-g -O1 -fno-omit-frame-pointer -fno-optimize-sibling-calls'
+	mkdir -p "$build" "$corpus" "$artifacts"
+	"$PYTHON" - "$corpus/seed" <<'PY'
+import sys
+from pathlib import Path
+Path(sys.argv[1]).write_bytes(b"\x00")
+PY
+	run_logged fuzz.configure "$CMAKE" \
+		-S "$test_root/crypto_migrations" \
+		-B "$build" \
+		-G Ninja \
+		-DCMAKE_BUILD_TYPE=Debug \
+		-DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+		-DCMAKE_CXX_COMPILER="$CXX" \
+		-DCMAKE_MAKE_PROGRAM="$NINJA" \
+		-DCMAKE_CXX_FLAGS_DEBUG="$flags" \
+		-DPython3_EXECUTABLE="$(command -v "$PYTHON")" \
+		-DFG_BUILD_FUZZER=ON
+	run_logged fuzz.build "$CMAKE" --build "$build" \
+		--target freshgram_migration_fuzz \
+		--parallel "${FG_JOBS:-2}" --verbose
+	verify_fuzzer_commands "$build"
+	run_logged fuzz.run "$build/freshgram_migration_fuzz" \
+		-max_total_time="${FG_FUZZ_SECONDS:-120}" \
+		-max_len=65536 \
+		-artifact_prefix="$artifacts/" \
+		-print_final_stats=1 \
+		"$corpus"
+	"$PYTHON" - "$out/fuzz-summary.txt" "$corpus" "$artifacts" <<'PY'
+import sys
+from pathlib import Path
+
+summary, corpus, artifacts = map(Path, sys.argv[1:])
+corpus_files = sum(path.is_file() for path in corpus.rglob("*"))
+artifact_files = sum(path.is_file() for path in artifacts.rglob("*"))
+summary.write_text(
+    f"corpus_files={corpus_files}\n"
+    f"artifact_files={artifact_files}\n"
+)
+print(summary.read_text(), end="")
+PY
+}
+
+run_mull() {
+	local runner=${MULL_RUNNER:-mull-runner}
+	if ! command -v "$runner" >/dev/null 2>&1; then
+		echo "Mull is unavailable: install a compiler-matched mull-runner/plugin; gate not run." >&2
+		return 2
+	fi
+	local clang_major
+	clang_major=$("$CXX" --version | sed -n '1s/.*clang version \([0-9][0-9]*\).*/\1/p')
+	local plugin=${MULL_PLUGIN:-/usr/lib/mull-ir-frontend-$clang_major}
+	if [[ -z "$clang_major" || ! -f "$plugin" ]]; then
+		echo "Mull plugin for Clang $clang_major is unavailable at $plugin; gate not run." >&2
+		return 2
+	fi
+	local version
+	version=$("$runner" --version)
+	if ! grep -Fq "$plugin" <<< "$version"; then
+		echo "Mull runner does not report the selected plugin $plugin; gate not run." >&2
+		printf '%s\n' "$version" >&2
+		return 2
+	fi
+	local build="$out/mull-build"
+	local flags="-g -O1 -fno-omit-frame-pointer -grecord-command-line -fpass-plugin=$plugin"
+	mkdir -p "$build" "$out/mull-report"
+	cat > "$out/mull.yml" <<'YAML'
+includePaths:
+  - ".*Telegram/SourceFiles/ayu/data/fresh_migration_v4\\.cpp$"
+  - ".*Telegram/SourceFiles/ayu/data/fresh_legacy_copy\\.cpp$"
+  - ".*Telegram/SourceFiles/ayu/data/message_rows\\.cpp$"
+  - ".*Telegram/SourceFiles/ayu/data/fresh_database_schema\\.h$"
+  - ".*Telegram/SourceFiles/ayu/data/fresh_sqlite_metadata\\.h$"
+excludePaths:
+  - ".*Telegram/SourceFiles/test/.*"
+YAML
+	run_logged mull.configure env MULL_CONFIG="$out/mull.yml" "$CMAKE" \
+		-S "$test_root/crypto_migrations" \
+		-B "$build" \
+		-G Ninja \
+		-DCMAKE_BUILD_TYPE=Debug \
+		-DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+		-DCMAKE_CXX_COMPILER="$CXX" \
+		-DCMAKE_MAKE_PROGRAM="$NINJA" \
+		-DCMAKE_CXX_FLAGS_DEBUG="$flags" \
+		-DPython3_EXECUTABLE="$(command -v "$PYTHON")"
+	run_logged mull.build env MULL_CONFIG="$out/mull.yml" "$CMAKE" \
+		--build "$build" --target crypto_migration_tests \
+		--parallel "${FG_JOBS:-2}" --verbose
+	"$NINJA" -C "$build" -t commands > "$build/ninja-commands.txt"
+	"$PYTHON" - "$build/compile_commands.json" "$build/ninja-commands.txt" \
+		"$plugin" <<'PY'
+import json
+import shlex
+import sys
+from pathlib import Path
+
+compile_path, commands_path, plugin = sys.argv[1:]
+compilation = json.loads(Path(compile_path).read_text())
+if not compilation:
+    raise SystemExit("Mull compile database is empty")
+for entry in compilation:
+    command = entry.get("command")
+    if command is None:
+        command = shlex.join(entry["arguments"])
+    if "-grecord-command-line" not in command or f"-fpass-plugin={plugin}" not in command:
+        raise SystemExit(f"Mull instrumentation missing from compile command: {command}")
+print(f"Verified Mull plugin instrumentation for {len(compilation)} translation units.")
+PY
+	local min_score=${FG_MULL_MIN_SCORE:-50}
+	run_logged mull.run env MULL_CONFIG="$out/mull.yml" "$runner" \
+		--workers "${FG_JOBS:-2}" \
+		--timeout "${FG_MULL_TIMEOUT_MS:-5000}" \
+		--reporters IDE \
+		--reporters SQLite \
+		--report-dir "$out/mull-report" \
+		--report-name migrations \
+		--report-patch-base "$repo" \
+		--mutation-score-threshold "$min_score" \
+		"$build/crypto_migration_tests"
+	printf 'Mutation score threshold: %s%%\nPlugin: %s\n' \
+		"$min_score" "$plugin" | tee "$out/mull-summary.txt"
+}
+
+if [[ "$mode" == fuzz ]]; then
+	run_fuzz
+	echo "PASS: production-linked migration fuzz run; corpus and findings are in $out."
+	exit 0
+elif [[ "$mode" == mull ]]; then
+	run_mull
+	echo "PASS: Mull mutation gate completed at the configured score threshold."
+	exit 0
+fi
+
 if [[ "$mode" == asan || "$mode" == pr ]]; then
 	run_asan_canary
 fi
-if [[ "$mode" == tsan-smoke ]]; then
+if [[ "$mode" == tsan || "$mode" == tsan-smoke ]]; then
 	run_tsan_canary
 fi
 
@@ -502,7 +807,7 @@ profiles=("$mode")
 if [[ "$mode" == pr ]]; then
 	profiles=(plain asan)
 fi
-if [[ "$mode" == tsan-smoke ]]; then
+if [[ "$mode" == tsan || "$mode" == tsan-smoke ]]; then
 	profiles=(tsan)
 fi
 
@@ -513,7 +818,9 @@ for profile in "${profiles[@]}"; do
 done
 run_js_suite
 
-if [[ "$mode" == tsan-smoke ]]; then
+if [[ "$mode" == tsan ]]; then
+	echo 'PASS: TSan canary plus concurrent encrypted-VFS read/write/reopen workload; no full-client queue/IPC claim.'
+elif [[ "$mode" == tsan-smoke ]]; then
 	echo 'PASS: TSan instrumentation smoke only; no race-freedom claim.'
 else
 	echo "PASS: selected standalone test suites. No full-client validation implied."

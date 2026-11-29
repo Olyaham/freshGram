@@ -1,6 +1,7 @@
 // This is the source code of freshGram.
 #include "ayu/data/fresh_legacy_copy.h"
 
+#include "ayu/data/fresh_sqlite_metadata.h"
 #include "ayu/data/fresh_migration_v4.h"
 #include "ayu/libs/sqlite/sqlite3.h"
 
@@ -17,53 +18,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-struct Column {
-	std::string name;
-	std::string type;
-	bool notNull = false;
-	bool primaryKey = false;
-};
-
 [[nodiscard]] std::string Quote(const std::string &name) {
-	return "\"" + name + "\"";
-}
-
-[[nodiscard]] std::vector<Column> ColumnsOf(
-		sqlite3 *db,
-		const std::string &schema,
-		const std::string &table) {
-	auto result = std::vector<Column>();
-	sqlite3_stmt *statement = nullptr;
-	const auto sql = "PRAGMA " + schema + ".table_info(" + Quote(table) + ")";
-	if (sqlite3_prepare_v2(db, sql.c_str(), -1, &statement, nullptr) != SQLITE_OK) {
-		return result;
-	}
-	while (sqlite3_step(statement) == SQLITE_ROW) {
-		auto column = Column();
-		column.name = reinterpret_cast<const char*>(sqlite3_column_text(statement, 1));
-		const auto type = sqlite3_column_text(statement, 2);
-		column.type = type ? reinterpret_cast<const char*>(type) : "";
-		column.notNull = sqlite3_column_int(statement, 3) != 0;
-		column.primaryKey = sqlite3_column_int(statement, 5) != 0;
-		result.push_back(std::move(column));
-	}
-	sqlite3_finalize(statement);
-	return result;
-}
-
-[[nodiscard]] std::vector<std::string> TablesOf(sqlite3 *db, const std::string &schema) {
-	auto result = std::vector<std::string>();
-	sqlite3_stmt *statement = nullptr;
-	const auto sql = "SELECT name FROM " + schema + ".sqlite_master WHERE type = 'table' "
-		"AND name NOT LIKE 'sqlite_%' ORDER BY name";
-	if (sqlite3_prepare_v2(db, sql.c_str(), -1, &statement, nullptr) != SQLITE_OK) {
-		return result;
-	}
-	while (sqlite3_step(statement) == SQLITE_ROW) {
-		result.push_back(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0)));
-	}
-	sqlite3_finalize(statement);
-	return result;
+	return FreshSqliteMetadata::QuoteIdentifier(name);
 }
 
 [[nodiscard]] std::string SqliteError(sqlite3 *db, const char *operation) {
@@ -100,6 +56,10 @@ public:
 		}
 		_attached = true;
 		return true;
+	}
+
+	void Release() {
+		_attached = false;
 	}
 
 private:
@@ -217,22 +177,37 @@ Result Run(
 		"EditedMessage",
 		"SchemaVersion",
 	};
-	for (const auto &table : TablesOf(db, schema)) {
+	const auto tables = FreshSqliteMetadata::TablesOf(db, schema);
+	if (!tables.ok()) {
+		result.error = tables.error;
+		return result;
+	}
+	for (const auto &table : tables.value) {
 		if (skipped.contains(table)) {
 			continue;
 		}
-		const auto target = ColumnsOf(db, "main", table);
-		if (target.empty()) {
+		const auto target = FreshSqliteMetadata::ColumnsOf(db, "main", table);
+		if (!target.ok()) {
+			result.error = target.error;
+			return result;
+		} else if (!target.value) {
 			continue;
 		}
-		const auto source = ColumnsOf(db, schema, table);
+		const auto source = FreshSqliteMetadata::ColumnsOf(db, schema, table);
+		if (!source.ok()) {
+			result.error = source.error;
+			return result;
+		} else if (!source.value) {
+			result.error = "Source table disappeared while staging: " + table;
+			return result;
+		}
 		auto has = std::set<std::string>();
-		for (const auto &column : source) {
+		for (const auto &column : *source.value) {
 			has.insert(column.name);
 		}
 		auto names = std::string();
 		auto values = std::string();
-		for (const auto &column : target) {
+		for (const auto &column : *target.value) {
 			const auto name = Quote(column.name);
 			auto value = std::string();
 			if (has.contains(column.name)) {
@@ -269,13 +244,16 @@ Result RunAndCommit(
 		int schemaVersion,
 		FreshMigrationV4::OpenEnvelope openEnvelope) {
 	auto result = Result();
-	if (!Exec(db, "BEGIN", result.error)) {
+	const auto ownsTransaction = sqlite3_get_autocommit(db) != 0;
+	if (ownsTransaction && !Exec(db, "BEGIN", result.error)) {
 		return result;
 	}
 	try {
 		result = Run(db, schema, openEnvelope);
 		if (!result.ok) {
-			sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+			if (ownsTransaction) {
+				sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+			}
 			return result;
 		}
 		auto statement = static_cast<sqlite3_stmt *>(nullptr);
@@ -299,22 +277,28 @@ Result RunAndCommit(
 		if (code != SQLITE_OK) {
 			result.ok = false;
 			result.error = SqliteError(db, "Could not update the schema version");
-			sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+			if (ownsTransaction) {
+				sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+			}
 			return result;
 		}
-		if (!Exec(db, "COMMIT", result.error)) {
+		if (ownsTransaction && !Exec(db, "COMMIT", result.error)) {
 			result.ok = false;
 			sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
 			return result;
 		}
 		return result;
 	} catch (const std::exception &exception) {
-		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+		if (ownsTransaction) {
+			sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+		}
 		result.ok = false;
 		result.error = exception.what();
 		return result;
 	} catch (...) {
-		sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+		if (ownsTransaction) {
+			sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+		}
 		result.ok = false;
 		result.error = "Unexpected exception while importing legacy database";
 		return result;
@@ -327,6 +311,32 @@ Result RunFromFile(
 		int schemaVersion,
 		FreshMigrationV4::OpenEnvelope openEnvelope) {
 	auto result = Result();
+	if (!sqlite3_get_autocommit(db)) {
+		result.error =
+			"RunFromFile requires autocommit; stage the source before the caller transaction";
+		return result;
+	}
+	const auto staged = StageFromFile(db, sourcePath);
+	if (!staged.ok) {
+		return staged;
+	}
+	result = RunAndCommit(db, "legacy", schemaVersion, openEnvelope);
+	auto detachError = std::string();
+	if (!DetachStaged(db, detachError)) {
+		result.ok = false;
+		result.error = result.error.empty()
+			? detachError
+			: result.error + "; " + detachError;
+	}
+	return result;
+}
+
+Result StageFromFile(sqlite3 *db, const char *sourcePath) {
+	auto result = Result();
+	if (!db || !sourcePath || !*sourcePath) {
+		result.error = "A database handle and legacy source path are required";
+		return result;
+	}
 	auto source = ReadOnlySource();
 	if (!source.Open(sourcePath, result.error)) {
 		return result;
@@ -339,7 +349,17 @@ Result RunFromFile(
 	if (!CopyDatabase(db, source.get(), result.error)) {
 		return result;
 	}
-	return RunAndCommit(db, "legacy", schemaVersion, openEnvelope);
+	attached.Release();
+	result.ok = true;
+	return result;
+}
+
+bool DetachStaged(sqlite3 *db, std::string &error) {
+	if (!db) {
+		error = "Could not detach a staged legacy database without a handle";
+		return false;
+	}
+	return Exec(db, "DETACH DATABASE legacy", error);
 }
 
 } // namespace FreshLegacyCopy

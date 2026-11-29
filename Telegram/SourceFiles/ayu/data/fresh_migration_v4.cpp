@@ -1,6 +1,7 @@
 // This is the source code of freshGram.
 #include "ayu/data/fresh_migration_v4.h"
 
+#include "ayu/data/fresh_sqlite_metadata.h"
 #include "ayu/data/message_rows.h"
 #include "ayu/libs/sqlite/sqlite3.h"
 
@@ -73,19 +74,35 @@ private:
 		error = statement.error();
 		return -1;
 	}
-	if (sqlite3_step(statement.get()) != SQLITE_ROW) {
-		error = sqlite3_errmsg(db);
+	auto code = sqlite3_step(statement.get());
+	if (code != SQLITE_ROW) {
+		error = "Could not read scalar query (SQLite "
+			+ std::to_string(code) + "): " + sqlite3_errmsg(db);
 		return -1;
 	}
-	return sqlite3_column_int64(statement.get(), 0);
+	const auto result = sqlite3_column_int64(statement.get(), 0);
+	code = sqlite3_step(statement.get());
+	if (code != SQLITE_DONE) {
+		error = "Could not finish scalar query (SQLite "
+			+ std::to_string(code) + "): " + sqlite3_errmsg(db);
+		return -1;
+	}
+	return result;
 }
 
-[[nodiscard]] bool TableExists(sqlite3 *db, const std::string &schema, const std::string &name) {
-	auto error = std::string();
-	return Scalar(
-		db,
-		"SELECT count(*) FROM " + schema + ".sqlite_master WHERE type = 'table' AND name = '" + name + "'",
-		error) == 1;
+[[nodiscard]] bool TableExists(
+		sqlite3 *db,
+		const std::string &schema,
+		const std::string &name,
+		bool &exists,
+		std::string &error) {
+	const auto result = FreshSqliteMetadata::TableExists(db, schema, name);
+	if (!result.ok()) {
+		error = result.error;
+		return false;
+	}
+	exists = result.value;
+	return true;
 }
 
 struct Envelope {
@@ -295,13 +312,26 @@ public:
 		const std::string &table,
 		const std::string &prefix = std::string())
 	: _prefix(prefix) {
-		const auto statement = Statement(db, "PRAGMA " + schema + ".table_info(" + Quote(table) + ")");
-		while (statement.ok() && sqlite3_step(statement.get()) == SQLITE_ROW) {
-			_names.insert(reinterpret_cast<const char*>(
-				sqlite3_column_text(statement.get(), 1)));
+		const auto result = FreshSqliteMetadata::ColumnsOf(db, schema, table);
+		if (!result.ok()) {
+			_error = result.error;
+			return;
+		} else if (!result.value) {
+			_error = "Table metadata was requested for missing table "
+				+ schema + "." + table + ".";
+			return;
+		}
+		for (const auto &column : *result.value) {
+			_names.insert(column.name);
 		}
 	}
 
+	[[nodiscard]] bool ok() const {
+		return _error.empty();
+	}
+	[[nodiscard]] const std::string &error() const {
+		return _error;
+	}
 	[[nodiscard]] bool has(const std::string &name) const {
 		return _names.contains(name);
 	}
@@ -340,6 +370,7 @@ public:
 private:
 	std::string _prefix;
 	std::set<std::string> _names;
+	std::string _error;
 };
 
 [[nodiscard]] bool CheckMessageEnvelopes(
@@ -349,6 +380,10 @@ private:
 		FreshMigrationV4::OpenEnvelope openEnvelope,
 		std::string &error) {
 	const auto c = Columns(db, schema, table, "r.");
+	if (!c.ok()) {
+		error = c.error();
+		return false;
+	}
 	auto fields = std::vector<std::pair<std::string, bool>>();
 	// This is the exact field set from the historical message SealRow writer.
 	for (const auto &field : {
@@ -601,6 +636,10 @@ private:
 		FreshMigrationV4::OpenEnvelope openEnvelope,
 		std::string &error) {
 	const auto c = Columns(db, schema, table, "r.");
+	if (!c.ok()) {
+		error = c.error();
+		return false;
+	}
 	if (!c.has(column)) {
 		return true;
 	}
@@ -673,14 +712,21 @@ private:
 		FreshMigrationV4::OpenEnvelope openEnvelope,
 		std::string &error) {
 	for (const auto &table : { std::string("DeletedMessage"), std::string("EditedMessage") }) {
-		if (!TableExists(db, schema, table)) {
+		auto exists = false;
+		if (!TableExists(db, schema, table, exists, error)) {
+			return false;
+		} else if (!exists) {
 			continue;
 		}
 		if (!CheckMessageEnvelopes(db, schema, table, openEnvelope, error)) {
 			return false;
 		}
 	}
-	if (TableExists(db, schema, "SecretChat")
+	auto secretChatExists = false;
+	if (!TableExists(db, schema, "SecretChat", secretChatExists, error)) {
+		return false;
+	}
+	if (secretChatExists
 		&& !CheckSecretEnvelopeColumn(
 			db,
 			schema,
@@ -690,7 +736,11 @@ private:
 			error)) {
 		return false;
 	}
-	if (TableExists(db, schema, "SecretMessage")
+	auto secretMessageExists = false;
+	if (!TableExists(db, schema, "SecretMessage", secretMessageExists, error)) {
+		return false;
+	}
+	if (secretMessageExists
 		&& !CheckSecretEnvelopeColumn(
 			db,
 			schema,
@@ -882,6 +932,10 @@ constexpr auto kCommonTarget =
 		long long &count,
 		std::string &error) {
 	const auto c = Columns(db, schema, "DeletedMessage", "d.");
+	if (!c.ok()) {
+		error = c.error();
+		return false;
+	}
 	const auto source = Source(schema, "DeletedMessage");
 	// The last copy of every message and its place in the order of the key.
 	if (!Exec(
@@ -924,7 +978,13 @@ constexpr auto kCommonTarget =
 		}
 	}
 	const auto expected = Scalar(db, "SELECT count(*) FROM temp.fresh_keep_deleted", error);
+	if (expected < 0) {
+		return false;
+	}
 	count = Scalar(db, "SELECT count(*) FROM main.DeletedMessageV2", error);
+	if (count < 0) {
+		return false;
+	}
 	if (!Exec(db, "DROP TABLE temp.fresh_keep_deleted", error)) {
 		return false;
 	}
@@ -943,6 +1003,13 @@ constexpr auto kCommonTarget =
 		std::string &error) {
 	const auto c = Columns(db, schema, "EditedMessage");
 	const auto d = Columns(db, schema, "EditedMessage", "d.");
+	if (!c.ok()) {
+		error = c.error();
+		return false;
+	} else if (!d.ok()) {
+		error = d.error();
+		return false;
+	}
 	const auto source = Source(schema, "EditedMessage");
 	// The revisions in the order of the message and of the old identifier.
 	if (!Exec(
@@ -1004,7 +1071,13 @@ constexpr auto kCommonTarget =
 		}
 	}
 	const auto expected = Scalar(db, "SELECT count(*) FROM temp.fresh_keep_edited", error);
+	if (expected < 0) {
+		return false;
+	}
 	count = Scalar(db, "SELECT count(*) FROM main.EditedMessageV2", error);
+	if (count < 0) {
+		return false;
+	}
 	if (!Exec(db, "DROP TABLE temp.fresh_keep_edited", error)) {
 		return false;
 	}
@@ -1041,8 +1114,12 @@ Result Run(
 	if (!Preflight(db, schema.c_str(), openEnvelope, result.error)) {
 		return result;
 	}
-	const auto hasDeleted = TableExists(db, schema, "DeletedMessage");
-	const auto hasEdited = TableExists(db, schema, "EditedMessage");
+	auto hasDeleted = false;
+	auto hasEdited = false;
+	if (!TableExists(db, schema, "DeletedMessage", hasDeleted, result.error)
+		|| !TableExists(db, schema, "EditedMessage", hasEdited, result.error)) {
+		return result;
+	}
 	if (!hasDeleted && !hasEdited) {
 		result.ok = true;
 		return result;

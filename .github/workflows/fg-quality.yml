@@ -7,6 +7,7 @@ on:
       - 'Telegram/Resources/bot_webview_shell_html/**'
       - 'tools/fg-quality.*'
       - '.github/workflows/fg-quality.yml'
+      - '.github/workflows/fg-quality-extended.yml'
   workflow_dispatch:
 
 permissions:
@@ -14,7 +15,7 @@ permissions:
 
 jobs:
   pr-gates:
-    name: Plain, ASan/UBSan/LSan and Node
+    name: Plain, ASan/UBSan/LSan, coverage and Node
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Ubuntu 24.04 amd64 image manifest, resolved 2026-11-29.
@@ -84,6 +85,8 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           tools/fg-quality.sh pr
+      - name: Enforce critical migration coverage floors
+        run: tools/fg-quality.sh coverage
       - name: Upload quality evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

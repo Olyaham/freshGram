@@ -1,0 +1,128 @@
+name: FreshGram extended quality
+
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extended-gates:
+    name: TSan, libFuzzer and Mull
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    container:
+      image: ubuntu:24.04@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
+    env:
+      CXX: clang++-18
+      MULL_PLUGIN: /usr/lib/mull-ir-frontend-18
+      FG_QUALITY_OUT: ${{ runner.temp }}/fg-quality
+      FG_EXPECT_CLANG_VERSION: 18.1.3
+      FG_EXPECT_CMAKE_VERSION: 3.28.3
+      FG_EXPECT_NINJA_VERSION: 1.11.1
+      FG_EXPECT_NODE_VERSION: 26.13.1
+      FG_EXPECT_PYTHON_VERSION: 3.12.3
+      FG_FUZZ_SECONDS: 3600
+      FG_MULL_MIN_SCORE: 50
+      FG_MULL_TIMEOUT_MS: 5000
+    steps:
+      - name: Freeze Ubuntu package snapshot
+        run: |
+          cat > /etc/apt/sources.list.d/ubuntu.sources <<'EOF'
+          Types: deb
+          URIs: https://snapshot.ubuntu.com/ubuntu/20261128T000000Z
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          Check-Valid-Until: no
+          EOF
+          apt-get update
+      - name: Install pinned build dependencies
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates \
+            clang-18=1:18.1.3-1 \
+            cmake=3.28.3-1build7 \
+            curl \
+            git \
+            libclang-rt-18-dev=1:18.1.3-1 \
+            libsqlite3-dev=3.45.1-1ubuntu2.8 \
+            libssl-dev=3.0.13-0ubuntu3.16 \
+            llvm-18=1:18.1.3-1 \
+            llvm-18-tools=1:18.1.3-1 \
+            ninja-build=1.11.1-2 \
+            pkg-config \
+            python3=3.12.3-0ubuntu2.1 \
+            qt6-base-dev=6.4.2+dfsg-21.1build5
+          for tool in llvm-profdata llvm-cov llvm-symbolizer; do
+            ln -s "$(command -v "${tool}-18")" "/usr/local/bin/$tool"
+          done
+          mkdir -p "$FG_QUALITY_OUT"
+          dpkg-query -W -f='${Package}=${Version}\n' \
+            clang-18 cmake libclang-rt-18-dev libsqlite3-dev libssl-dev \
+            llvm-18 llvm-18-tools ninja-build python3 qt6-base-dev \
+            > "$FG_QUALITY_OUT/packages.txt"
+      - name: Install checksum-pinned Mull 0.36.0
+        run: |
+          curl --fail --location --silent --show-error \
+            https://github.com/mull-project/mull/releases/download/0.36.0/Mull-0.36.0-ubuntu-amd64-24.04.deb \
+            --output /tmp/Mull-0.36.0-ubuntu-amd64-24.04.deb
+          curl --fail --location --silent --show-error \
+            https://github.com/mull-project/mull/releases/download/0.36.0/Mull-18-0.36.0-LLVM-18.1.3-ubuntu-amd64-24.04.deb \
+            --output /tmp/Mull-18-0.36.0-LLVM-18.1.3-ubuntu-amd64-24.04.deb
+          echo 'a978ea47f3bf8f8d66cb7df657551b2da69456ebfc92a752db127a68f9380796  /tmp/Mull-0.36.0-ubuntu-amd64-24.04.deb' \
+            | sha256sum --check
+          echo 'e37ddcd8fa91e40c164cafa56587371483d0358d145c5f55fec8e8335c925d34  /tmp/Mull-18-0.36.0-LLVM-18.1.3-ubuntu-amd64-24.04.deb' \
+            | sha256sum --check
+          DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            /tmp/Mull-0.36.0-ubuntu-amd64-24.04.deb \
+            /tmp/Mull-18-0.36.0-LLVM-18.1.3-ubuntu-amd64-24.04.deb
+          mull-runner --version
+      - name: Install pinned Node runtime
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26.13.1
+      - name: Check out exact source revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Record source and tool provenance
+        run: |
+          {
+            printf 'Source SHA: %s\n' "$GITHUB_SHA"
+            printf 'Image: ubuntu:24.04@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a\n'
+            printf 'Ubuntu package snapshot: 20261128T000000Z\n'
+            cat "$FG_QUALITY_OUT/packages.txt"
+            printf 'Node: %s\n' "$(node --version)"
+            mull-runner --version
+          } > "$FG_QUALITY_OUT/extended-provenance.txt"
+      - name: Run concurrent TSan workload
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tools/fg-quality.sh tsan
+      - name: Run production-linked libFuzzer campaign
+        run: tools/fg-quality.sh fuzz
+      - name: Run Mull production mutation gate
+        run: tools/fg-quality.sh mull
+      - name: Upload extended quality evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: freshgram-extended-quality-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/fg-quality/extended-provenance.txt
+            ${{ runner.temp }}/fg-quality/packages.txt
+            ${{ runner.temp }}/fg-quality/run.*/run.log
+            ${{ runner.temp }}/fg-quality/run.*/environment.txt
+            ${{ runner.temp }}/fg-quality/run.*/logs/**
+            ${{ runner.temp }}/fg-quality/run.*/**/compile_commands.json
+            ${{ runner.temp }}/fg-quality/run.*/**/ninja-commands.txt
+            ${{ runner.temp }}/fg-quality/run.*/**/results.xml
+            ${{ runner.temp }}/fg-quality/run.*/**/coverage.txt
+            ${{ runner.temp }}/fg-quality/run.*/fuzz-corpus/**
+            ${{ runner.temp }}/fg-quality/run.*/fuzz-artifacts/**
+            ${{ runner.temp }}/fg-quality/run.*/fuzz-summary.txt
+            ${{ runner.temp }}/fg-quality/run.*/mull.yml
+            ${{ runner.temp }}/fg-quality/run.*/mull-report/**
+            ${{ runner.temp }}/fg-quality/run.*/mull-summary.txt
+          if-no-files-found: warn

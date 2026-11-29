@@ -21,9 +21,7 @@ execute_process(
     COMMAND_ERROR_IS_FATAL ANY
 )
 
-add_executable(crypto_migration_tests
-    migration_tests.cpp
-    database_migration_tests.cpp
+set(crypto_migration_sources
     "${src_loc}/ayu/secret/secret_crypto.cpp"
     "${src_loc}/ayu/secret/secret_vault.cpp"
     "${src_loc}/ayu/data/fresh_vault.cpp"
@@ -33,6 +31,11 @@ add_executable(crypto_migration_tests
     "${src_loc}/ayu/features/recognition/transcription_secrets.cpp"
     stubs/storage_file_utilities.cpp
     "${ayv1_decoder}"
+)
+add_executable(crypto_migration_tests
+    migration_tests.cpp
+    database_migration_tests.cpp
+    ${crypto_migration_sources}
 )
 target_include_directories(crypto_migration_tests PRIVATE
     stubs
@@ -52,3 +55,55 @@ target_link_libraries(
 )
 
 add_test(NAME crypto_migration_formats COMMAND crypto_migration_tests)
+
+add_executable(freshgram_vfs_concurrency_test
+    vfs_concurrency_test.cpp
+    "${src_loc}/ayu/data/fresh_encrypted_vfs.cpp"
+)
+target_include_directories(freshgram_vfs_concurrency_test PRIVATE
+    stubs
+    "${src_loc}"
+)
+target_compile_features(freshgram_vfs_concurrency_test PRIVATE cxx_std_20)
+target_link_libraries(
+    freshgram_vfs_concurrency_test
+    PRIVATE
+        Qt6::Core
+        OpenSSL::Crypto
+        SQLite3::SQLite3
+)
+add_test(
+    NAME freshgram_encrypted_vfs_concurrency
+    COMMAND freshgram_vfs_concurrency_test
+)
+
+option(FG_BUILD_FUZZER "Build the production-linked migration libFuzzer target" OFF)
+if(FG_BUILD_FUZZER)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "FG_BUILD_FUZZER requires Clang/libFuzzer")
+    endif()
+    add_executable(freshgram_migration_fuzz
+        migration_fuzz.cpp
+        ${crypto_migration_sources}
+    )
+    target_include_directories(freshgram_migration_fuzz PRIVATE
+        stubs
+        "${src_loc}"
+        "${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    target_link_libraries(
+        freshgram_migration_fuzz
+        PRIVATE
+            Qt6::Core
+            OpenSSL::Crypto
+            SQLite3::SQLite3
+    )
+    target_compile_options(freshgram_migration_fuzz PRIVATE
+        -fsanitize=fuzzer-no-link,address,undefined
+        -fno-sanitize-recover=all
+    )
+    target_link_options(freshgram_migration_fuzz PRIVATE
+        -fsanitize=fuzzer,address,undefined
+        -fno-sanitize-recover=all
+    )
+endif()
